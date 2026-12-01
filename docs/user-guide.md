@@ -303,7 +303,17 @@ Each connected account shows:
 - **Provider badge** — Gmail, Outlook, or IMAP
 - **Default star** ⭐ — clicking sets this account as the default
 - **Test button** 🔄 — tests the connection
+- **Reconnect button** 🔗 — re-authorizes the existing account without deleting it
 - **Remove button** 🗑️ — removes the account (agent can no longer access it)
+
+**Reconnecting an account** repairs a connection that stopped working (an
+expired or revoked token, or a changed app password) while keeping the same
+account row. Google and Microsoft accounts reopen the OAuth consent popup;
+IMAP, ERPNext, and GitHub accounts reopen their setup form with the saved
+non-secret settings already filled in, so you only re-enter the password, API
+secret, or token. The account keeps its label, default flag, and connected
+email address — use **Remove** and **Connect Account** if you want to connect a
+different account instead.
 
 You can have **multiple accounts** for the same tool type (e.g., Work Gmail + Personal Gmail). When you have multiple accounts, use the `account_label` parameter to tell the agent which one to use.
 
@@ -401,7 +411,7 @@ The file will download automatically. The filename is derived from the session t
 ```json
 {
   "version": 1,
-  "app_version": "3.16.3",
+  "app_version": "3.17.0",
   "commit": "abc1234",
   "exported_at": "2026-06-12T16:14:13+00:00",
   "application": "ph-agent-hub",

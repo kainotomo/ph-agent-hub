@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.17.0] — 2026-11-30
+
+### Added
+- **A connected account can be re-authorized in place (#676)** — Account
+  Settings showed a **Reconnect** action only when the backend had already
+  marked the credential `expired`, which never happened, so an expired Gmail or
+  Outlook token left the account unusable until it was deleted and created
+  again. Every connected account now carries a **Reconnect** action: Google and
+  Microsoft accounts re-run the OAuth consent flow and the callback updates the
+  existing row (merged tokens, `active` status) instead of inserting a
+  duplicate, while IMAP, ERPNext, and GitHub accounts reopen their setup form
+  prefilled with the saved non-secret settings and save over the same
+  credential. The consent request now resolves the tool from the credential, so
+  Calendar and Tasks reconnect asks for their own scopes instead of the Gmail
+  fallback, and a denied or cancelled consent returns to the settings popup as
+  a readable message rather than a raw JSON validation error. The settings API
+  also exposes a provider-whitelisted `public_config` (never passwords, API
+  secrets, or tokens) for those prefilled forms, and a connection test now
+  keeps the status badge truthful without downgrading an account on transient
+  network errors. ([#676])
+
 ## [3.16.3] — 2026-11-28
 
 ### Fixed
@@ -1010,3 +1031,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [#669]: https://github.com/kainotomo/ph-agent-hub/issues/669
 [#672]: https://github.com/kainotomo/ph-agent-hub/issues/672
 [#674]: https://github.com/kainotomo/ph-agent-hub/issues/674
+[#676]: https://github.com/kainotomo/ph-agent-hub/issues/676

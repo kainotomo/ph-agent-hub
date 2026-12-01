@@ -22,6 +22,8 @@ from src.services.credential_service import (
     get_default_credential,
     update_credential,
     update_oauth_tokens,
+    public_config_for,
+    reconnect_credential,
     delete_credential,
     delete_user_credentials,
     test_connection as svc_test_connection,
@@ -327,6 +329,116 @@ class TestUpdateOauthTokens:
         """Should raise NotFoundError when credential does not exist."""
         with pytest.raises(NotFoundError, match="Credential not found"):
             await update_oauth_tokens(db_session, str(uuid.uuid4()), {"access_token": "x"})
+
+
+class TestPublicConfigFor:
+    """Tests for public_config_for (non-secret config exposure)."""
+
+    async def test_imap_whitelist_excludes_secrets(self, test_credential: UserToolCredential):
+        """Only whitelisted IMAP settings are returned."""
+        test_credential.provider = "imap"
+        test_credential.credentials = json.dumps({
+            "imap_host": "imap.example.com",
+            "imap_port": 993,
+            "smtp_host": "smtp.example.com",
+            "smtp_port": 587,
+            "username": "user@example.com",
+            "password": "super-secret",
+        })
+
+        config = public_config_for(test_credential)
+
+        assert config == {
+            "imap_host": "imap.example.com",
+            "imap_port": 993,
+            "smtp_host": "smtp.example.com",
+            "smtp_port": 587,
+            "username": "user@example.com",
+        }
+        assert "password" not in config
+
+    async def test_oauth_provider_has_no_public_config(self, test_credential: UserToolCredential):
+        """OAuth providers expose no credential fields."""
+        test_credential.provider = "gmail"
+        test_credential.credentials = json.dumps({"access_token": "secret"})
+
+        assert public_config_for(test_credential) == {}
+
+    async def test_missing_or_invalid_credentials(self, test_credential: UserToolCredential):
+        """Missing, malformed, or non-object credentials yield an empty dict."""
+        test_credential.provider = "erpnext"
+        test_credential.credentials = None
+        assert public_config_for(test_credential) == {}
+
+        test_credential.credentials = "not-json"
+        assert public_config_for(test_credential) == {}
+
+        test_credential.credentials = json.dumps(["not", "a", "dict"])
+        assert public_config_for(test_credential) == {}
+
+
+class TestReconnectCredential:
+    """Tests for reconnect_credential (in-place re-authorization)."""
+
+    async def test_merges_tokens_and_keeps_refresh_token(
+        self, db_session: AsyncSession, test_credential: UserToolCredential, test_user: User
+    ):
+        """New tokens replace old ones but a missing refresh_token is preserved."""
+        test_credential.oauth_tokens = json.dumps({
+            "access_token": "old-access",
+            "refresh_token": "old-refresh",
+            "expires_at": 1,
+        })
+        test_credential.status = "expired"
+        await db_session.flush()
+
+        updated = await reconnect_credential(
+            db_session,
+            credential_id=test_credential.id,
+            user_id=test_user.id,
+            oauth_tokens={"access_token": "new-access", "expires_at": 9999999999},
+        )
+
+        tokens = json.loads(updated.oauth_tokens)
+        assert tokens["access_token"] == "new-access"
+        assert tokens["refresh_token"] == "old-refresh"
+        assert tokens["expires_at"] == 9999999999
+        assert updated.status == "active"
+
+    async def test_fills_only_missing_email(
+        self, db_session: AsyncSession, test_credential: UserToolCredential, test_user: User
+    ):
+        """The provider email fills an empty address but never overwrites one."""
+        updated = await reconnect_credential(
+            db_session,
+            credential_id=test_credential.id,
+            user_id=test_user.id,
+            oauth_tokens={"access_token": "new"},
+            email_address="other@example.com",
+        )
+        assert updated.email_address == "test@example.com"
+
+        test_credential.email_address = None
+        await db_session.flush()
+        updated = await reconnect_credential(
+            db_session,
+            credential_id=test_credential.id,
+            user_id=test_user.id,
+            oauth_tokens={"access_token": "newer"},
+            email_address="other@example.com",
+        )
+        assert updated.email_address == "other@example.com"
+        assert updated.label == "Test Gmail"
+
+    async def test_other_user_raises(self, db_session: AsyncSession, test_credential: UserToolCredential, second_user: User):
+        """A different user cannot reconnect someone else's credential."""
+        with pytest.raises(NotFoundError, match="Credential not found"):
+            await reconnect_credential(
+                db_session,
+                credential_id=test_credential.id,
+                user_id=second_user.id,
+                oauth_tokens={"access_token": "stolen"},
+            )
 
 
 class TestDeleteCredential:

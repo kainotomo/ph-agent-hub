@@ -20,6 +20,7 @@ export interface CredentialData {
   email_address: string | null;
   is_default: boolean;
   status: string;
+  public_config?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
 }
@@ -120,10 +121,20 @@ export function testRawImap(host: string, port: number, username: string, passwo
 // OAuth
 // ---------------------------------------------------------------------------
 
-export function getGoogleOAuthUrl(tool_id: string): Promise<OAuthUrlResponse> {
-  return api<OAuthUrlResponse>(`/credentials/oauth/google/url${qs({ tool_id })}`);
+export function getGoogleOAuthUrl(
+  tool_id: string,
+  credential_id?: string,
+): Promise<OAuthUrlResponse> {
+  return api<OAuthUrlResponse>(
+    `/credentials/oauth/google/url${qs({ tool_id, credential_id })}`,
+  );
 }
 
-export function getMicrosoftOAuthUrl(tool_id: string): Promise<OAuthUrlResponse> {
-  return api<OAuthUrlResponse>(`/credentials/oauth/microsoft/url${qs({ tool_id })}`);
+export function getMicrosoftOAuthUrl(
+  tool_id: string,
+  credential_id?: string,
+): Promise<OAuthUrlResponse> {
+  return api<OAuthUrlResponse>(
+    `/credentials/oauth/microsoft/url${qs({ tool_id, credential_id })}`,
+  );
 }

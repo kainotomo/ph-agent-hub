@@ -390,6 +390,8 @@ async def store_oauth_state(
     user_id: str,
     tool_id: str,
     ttl: int = OAUTH_STATE_TTL,
+    *,
+    credential_id: str | None = None,
 ) -> None:
     """Store an OAuth state nonce in Redis with a TTL.
 
@@ -398,16 +400,21 @@ async def store_oauth_state(
         user_id: The authenticated user who initiated the OAuth flow.
         tool_id: The tool type being connected (e.g. ``email_tool``).
         ttl: TTL in seconds (default 600 = 10 minutes).
+        credential_id: When reconnecting an existing credential, its id, so
+            the callback can update that row instead of creating a new one.
     """
     import json
     import time
 
     r = await get_redis()
-    payload = json.dumps({
+    payload_data = {
         "user_id": user_id,
         "tool_id": tool_id,
         "created_at": time.time(),
-    })
+    }
+    if credential_id:
+        payload_data["credential_id"] = credential_id
+    payload = json.dumps(payload_data)
     await r.setex(f"{OAUTH_STATE_PREFIX}{nonce}", ttl, payload)
 
 

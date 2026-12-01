@@ -19,6 +19,34 @@ from ..db.orm.user_tool_credentials import UserToolCredential
 
 
 # ---------------------------------------------------------------------------
+# Public (non-secret) configuration
+# ---------------------------------------------------------------------------
+
+_PUBLIC_CONFIG_FIELDS: dict[str, tuple[str, ...]] = {
+    "imap": ("imap_host", "imap_port", "smtp_host", "smtp_port", "username"),
+    "erpnext": ("base_url",),
+}
+
+
+def public_config_for(credential: UserToolCredential) -> dict:
+    """Return whitelisted non-secret settings for the account edit form.
+
+    Only fields explicitly listed per provider are returned, so passwords,
+    API secrets, and OAuth tokens can never leak through the API.
+    """
+    allowed = _PUBLIC_CONFIG_FIELDS.get(credential.provider, ())
+    if not allowed or not credential.credentials:
+        return {}
+    try:
+        data = json.loads(credential.credentials)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: data[key] for key in allowed if key in data}
+
+
+# ---------------------------------------------------------------------------
 # Create
 # ---------------------------------------------------------------------------
 
@@ -185,6 +213,47 @@ async def update_oauth_tokens(
     cred = await get_credential_by_id(db, credential_id)
     cred.oauth_tokens = json.dumps(oauth_tokens)
     cred.status = "active"
+    cred.updated_at = datetime.now(timezone.utc)
+    await db.commit()
+    await db.refresh(cred)
+    return cred
+
+
+async def reconnect_credential(
+    db: AsyncSession,
+    credential_id: str,
+    user_id: str,
+    oauth_tokens: dict,
+    email_address: str | None = None,
+) -> UserToolCredential:
+    """Replace OAuth tokens on an existing credential after re-authorization.
+
+    Ownership is verified, the new tokens are merged over the stored ones
+    (so a ``refresh_token`` the provider did not re-issue is preserved), the
+    credential is marked active, and the email address is filled only when it
+    was previously empty.  The label and default flag are left untouched.
+    """
+    cred = await get_credential_by_id(db, credential_id, user_id=user_id)
+
+    existing: dict = {}
+    if cred.oauth_tokens:
+        try:
+            existing = json.loads(cred.oauth_tokens)
+        except (TypeError, ValueError):
+            existing = {}
+    if not isinstance(existing, dict):
+        existing = {}
+
+    merged = dict(existing)
+    for key, value in oauth_tokens.items():
+        if value in (None, ""):
+            continue
+        merged[key] = value
+
+    cred.oauth_tokens = json.dumps(merged)
+    cred.status = "active"
+    if email_address and not cred.email_address:
+        cred.email_address = email_address
     cred.updated_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(cred)

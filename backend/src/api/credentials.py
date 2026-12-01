@@ -8,7 +8,7 @@
 import json
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select as _select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,8 @@ from ..services.credential_service import (
     delete_credential as _svc_delete_credential,
     test_connection as _svc_test_connection,
     test_raw_imap_connection as _svc_test_raw_imap,
+    public_config_for as _svc_public_config_for,
+    reconnect_credential as _svc_reconnect_credential,
 )
 from ..db.orm.user_tool_credentials import UserToolCredential
 
@@ -45,6 +47,7 @@ class CredentialResponse(BaseModel):
     email_address: str | None
     is_default: bool
     status: str
+    public_config: dict = Field(default_factory=dict)
     created_at: str
     updated_at: str
 
@@ -112,8 +115,85 @@ def _cred_to_response(
         email_address=cred.email_address,
         is_default=cred.is_default,
         status=cred.status,
+        public_config=_svc_public_config_for(cred),
         created_at=cred.created_at.isoformat() if cred.created_at else "",
         updated_at=cred.updated_at.isoformat() if cred.updated_at else "",
+    )
+
+
+async def _resolve_tool_key(
+    db: AsyncSession,
+    raw: str,
+    tenant_id: str,
+) -> str:
+    """Resolve a tool id or tool-type token to a scopes-map key.
+
+    Accepts an already-normalised key (``email_tool``), a tool UUID, or a
+    bare tool type (``email``) and always returns one of the keys in
+    ``GOOGLE_SCOPES``.  Unknown values fall back to the email scopes, which
+    matches the pre-existing behaviour.
+    """
+    if raw in GOOGLE_SCOPES:
+        return raw
+
+    result = await db.execute(
+        _select(ToolORM).where(
+            ToolORM.id == raw,
+            ToolORM.tenant_id == tenant_id,
+        )
+    )
+    tool = result.scalars().first()
+    if tool is not None:
+        candidate = f"{tool.type}_tool"
+        if candidate in GOOGLE_SCOPES:
+            return candidate
+
+    candidate = f"{raw}_tool"
+    if candidate in GOOGLE_SCOPES:
+        return candidate
+    return "email_tool"
+
+
+async def _validate_oauth_credential(
+    db: AsyncSession,
+    credential_id: str,
+    user_id: str,
+    providers: tuple[str, ...],
+) -> UserToolCredential:
+    """Load a credential for re-authorization and verify its provider family.
+
+    Raises ``NotFoundError`` when the credential is not owned by the user and
+    ``ValidationError`` when the provider does not match the OAuth provider
+    whose consent URL is being generated.
+    """
+    credential = await _svc_get_credential_by_id(
+        db, credential_id, user_id=user_id
+    )
+    if credential.provider not in providers:
+        raise ValidationError(
+            "This account does not use this sign-in provider. "
+            "Reconnect it with the provider it was created with."
+        )
+    return credential
+
+
+def _settings_redirect(connected: bool, **params: str) -> "RedirectResponse":
+    """Redirect to the account settings page with a machine-readable outcome.
+
+    Response bodies from an OAuth popup must always be a redirect, never raw
+    JSON: the settings page turns these query params into a toast message.
+    """
+    from urllib.parse import urlencode
+
+    from fastapi.responses import RedirectResponse
+
+    from ..core.config import settings
+
+    frontend_url = settings.FRONTEND_URL or "http://localhost:3000"
+    query = {"connected": "true" if connected else "false", **params}
+    return RedirectResponse(
+        url=f"{frontend_url}/settings?{urlencode(query)}",
+        status_code=302,
     )
 
 
@@ -294,6 +374,26 @@ async def test_credential_connection(
         db, credential_id, user_id=current_user.id
     )
     result = await _svc_test_connection(cred, db=db)
+
+    # Keep the account badge truthful.  A successful test re-enables the
+    # account; an explicit auth failure tells the user to reconnect.  Other
+    # failures (network, provider outage) leave the status untouched so a
+    # transient error cannot hide a working account from the agent.
+    result_message = (result.get("message") or "").lower()
+    if result.get("ok"):
+        new_status = "active"
+    elif "expired" in result_message or "reconnect" in result_message:
+        new_status = "expired"
+    else:
+        new_status = None
+    if new_status and cred.status != new_status:
+        await _svc_update_credential(
+            db,
+            credential_id=cred.id,
+            user_id=current_user.id,
+            status=new_status,
+        )
+
     return TestConnectionResponse(**result)
 
 
@@ -305,7 +405,12 @@ async def test_credential_connection(
 @router.get("/oauth/google/url", response_model=OAuthUrlResponse)
 async def google_oauth_url(
     tool_id: str = Query(..., description="Which tool to connect (email/calendar/tasks)"),
+    credential_id: str | None = Query(
+        None,
+        description="Reconnect this existing credential instead of creating a new one",
+    ),
     current_user: UserORM = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Generate a Google OAuth consent URL for the specified tool type.
 
@@ -313,6 +418,10 @@ async def google_oauth_url(
     - email_tool: Gmail read + send
     - calendar_tool: Calendar read/write
     - tasks_tool: Tasks read/write
+
+    When ``credential_id`` is supplied the flow re-authorizes that existing
+    account: ownership and provider are verified, scopes come from the
+    credential's own tool, and the callback updates the row in place.
     """
     from ..core.config import settings
 
@@ -323,14 +432,26 @@ async def google_oauth_url(
             "Ask your administrator to set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET."
         )
 
+    if credential_id:
+        credential = await _validate_oauth_credential(
+            db, credential_id, current_user.id, ("gmail", "google")
+        )
+        tool_key = await _resolve_tool_key(
+            db, credential.tool_id, current_user.tenant_id
+        )
+    else:
+        tool_key = await _resolve_tool_key(db, tool_id, current_user.tenant_id)
+
     redirect_uri = f"{settings.API_BASE_URL}/api/credentials/oauth/google/callback"
-    scopes = _google_scopes_for_tool(tool_id)
+    scopes = _google_scopes_for_tool(tool_key)
 
     from ..core.redis import store_oauth_state
 
     import uuid
     nonce = str(uuid.uuid4())
-    await store_oauth_state(nonce, current_user.id, tool_id)
+    await store_oauth_state(
+        nonce, current_user.id, tool_key, credential_id=credential_id
+    )
 
     params = {
         "client_id": client_id,
@@ -351,9 +472,19 @@ async def google_oauth_url(
 @router.get("/oauth/microsoft/url", response_model=OAuthUrlResponse)
 async def microsoft_oauth_url(
     tool_id: str = Query(..., description="Which tool to connect (email/calendar/tasks)"),
+    credential_id: str | None = Query(
+        None,
+        description="Reconnect this existing credential instead of creating a new one",
+    ),
     current_user: UserORM = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Generate a Microsoft OAuth consent URL for the specified tool type."""
+    """Generate a Microsoft OAuth consent URL for the specified tool type.
+
+    When ``credential_id`` is supplied the flow re-authorizes that existing
+    account: ownership and provider are verified, scopes come from the
+    credential's own tool, and the callback updates the row in place.
+    """
     from ..core.config import settings
 
     client_id = settings.MS_CLIENT_ID
@@ -363,14 +494,26 @@ async def microsoft_oauth_url(
             "Ask your administrator to set MS_CLIENT_ID and MS_CLIENT_SECRET."
         )
 
+    if credential_id:
+        credential = await _validate_oauth_credential(
+            db, credential_id, current_user.id, ("outlook", "microsoft")
+        )
+        tool_key = await _resolve_tool_key(
+            db, credential.tool_id, current_user.tenant_id
+        )
+    else:
+        tool_key = await _resolve_tool_key(db, tool_id, current_user.tenant_id)
+
     redirect_uri = f"{settings.API_BASE_URL}/api/credentials/oauth/microsoft/callback"
-    scopes = _microsoft_scopes_for_tool(tool_id)
+    scopes = _microsoft_scopes_for_tool(tool_key)
 
     from ..core.redis import store_oauth_state
 
     import uuid
     nonce = str(uuid.uuid4())
-    await store_oauth_state(nonce, current_user.id, tool_id)
+    await store_oauth_state(
+        nonce, current_user.id, tool_key, credential_id=credential_id
+    )
 
     params = {
         "client_id": client_id,
@@ -394,14 +537,35 @@ async def microsoft_oauth_url(
 
 @router.get("/oauth/google/callback")
 async def google_oauth_callback(
-    code: str,
-    state: str,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Handle Google OAuth redirect. Exchange code for tokens, store credential."""
+    """Handle Google OAuth redirect. Exchange code for tokens, store credential.
+
+    A denied or cancelled consent redirects back to the settings page with
+    ``connected=false`` instead of showing raw JSON in the OAuth popup.  When
+    the state carries a ``credential_id`` the existing credential is
+    re-authorized in place; otherwise a new credential is created as before.
+    """
     from ..core.config import settings
     from ..core.oauth import exchange_google_code
     from ..core.redis import get_oauth_state
+
+    if error:
+        return _settings_redirect(
+            False,
+            error=error_description or error or "Authorization was cancelled",
+        )
+    if not state:
+        raise ValidationError(
+            "Invalid or expired OAuth state. "
+            "Please try connecting your account again."
+        )
+    if not code:
+        return _settings_redirect(False, error="Authorization was cancelled")
 
     state_data = await get_oauth_state(state)
     if state_data is None:
@@ -411,6 +575,7 @@ async def google_oauth_callback(
         )
     user_id = state_data["user_id"]
     tool_id = state_data["tool_id"]
+    credential_id = state_data.get("credential_id")
 
     redirect_uri = f"{settings.API_BASE_URL}/api/credentials/oauth/google/callback"
 
@@ -431,6 +596,30 @@ async def google_oauth_callback(
             email = decoded.get("email", "")
         except Exception:
             pass
+
+    if credential_id:
+        try:
+            cred = await _svc_reconnect_credential(
+                db,
+                credential_id=credential_id,
+                user_id=user_id,
+                oauth_tokens={
+                    "access_token": tokens.get("access_token", ""),
+                    "refresh_token": tokens.get("refresh_token", ""),
+                    "expires_at": tokens.get("expires_at", 0),
+                },
+                email_address=email or None,
+            )
+        except NotFoundError:
+            return _settings_redirect(
+                False, error="Account not found. Please try reconnecting again."
+            )
+        return _settings_redirect(
+            True,
+            reconnected="true",
+            provider="google",
+            label=cred.label,
+        )
 
     # Resolve tool_id (e.g. "email_tool") to the actual tool UUID from the tools table
     tool_type = tool_id.replace("_tool", "")
@@ -480,24 +669,44 @@ async def google_oauth_callback(
     )
 
     # Redirect to frontend settings page
-    from fastapi.responses import RedirectResponse
-    frontend_url = settings.FRONTEND_URL or "http://localhost:3000"
-    return RedirectResponse(
-        url=f"{frontend_url}/settings?connected=true&provider=google&label={email or 'Gmail'}",
-        status_code=302,
+    return _settings_redirect(
+        True,
+        provider="google",
+        label=email or "Gmail",
     )
 
 
 @router.get("/oauth/microsoft/callback")
 async def microsoft_oauth_callback(
-    code: str,
-    state: str,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    error_description: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
-    """Handle Microsoft OAuth redirect. Exchange code for tokens, store credential."""
+    """Handle Microsoft OAuth redirect. Exchange code for tokens, store credential.
+
+    A denied or cancelled consent redirects back to the settings page with
+    ``connected=false`` instead of showing raw JSON in the OAuth popup.  When
+    the state carries a ``credential_id`` the existing credential is
+    re-authorized in place; otherwise a new credential is created as before.
+    """
     from ..core.config import settings
     from ..core.oauth import exchange_microsoft_code
     from ..core.redis import get_oauth_state
+
+    if error:
+        return _settings_redirect(
+            False,
+            error=error_description or error or "Authorization was cancelled",
+        )
+    if not state:
+        raise ValidationError(
+            "Invalid or expired OAuth state. "
+            "Please try connecting your account again."
+        )
+    if not code:
+        return _settings_redirect(False, error="Authorization was cancelled")
 
     state_data = await get_oauth_state(state)
     if state_data is None:
@@ -507,6 +716,7 @@ async def microsoft_oauth_callback(
         )
     user_id = state_data["user_id"]
     tool_id = state_data["tool_id"]
+    credential_id = state_data.get("credential_id")
 
     redirect_uri = f"{settings.API_BASE_URL}/api/credentials/oauth/microsoft/callback"
 
@@ -518,6 +728,30 @@ async def microsoft_oauth_callback(
     )
 
     email = tokens.get("email", "")
+
+    if credential_id:
+        try:
+            cred = await _svc_reconnect_credential(
+                db,
+                credential_id=credential_id,
+                user_id=user_id,
+                oauth_tokens={
+                    "access_token": tokens.get("access_token", ""),
+                    "refresh_token": tokens.get("refresh_token", ""),
+                    "expires_at": tokens.get("expires_at", 0),
+                },
+                email_address=email or None,
+            )
+        except NotFoundError:
+            return _settings_redirect(
+                False, error="Account not found. Please try reconnecting again."
+            )
+        return _settings_redirect(
+            True,
+            reconnected="true",
+            provider="microsoft",
+            label=cred.label,
+        )
 
     # Resolve tool_id (e.g. "email_tool") to the actual tool UUID from the tools table
     tool_type = tool_id.replace("_tool", "")
@@ -566,11 +800,10 @@ async def microsoft_oauth_callback(
         is_default=True,
     )
 
-    from fastapi.responses import RedirectResponse
-    frontend_url = settings.FRONTEND_URL or "http://localhost:3000"
-    return RedirectResponse(
-        url=f"{frontend_url}/settings?connected=true&provider=microsoft&label={email or 'Outlook'}",
-        status_code=302,
+    return _settings_redirect(
+        True,
+        provider="microsoft",
+        label=email or "Outlook",
     )
 
 

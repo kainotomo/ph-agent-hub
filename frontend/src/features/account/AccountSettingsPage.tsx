@@ -126,19 +126,39 @@ export function AccountSettingsPage() {
   const [imapModal, setImapModal] = useState(false);
   const [erpnextModal, setErpnextModal] = useState(false);
   const [githubModal, setGithubModal] = useState(false);
+  const [editingCredential, setEditingCredential] = useState<CredentialData | null>(null);
 
-  // Handle OAuth callback redirect in popup window
+  // Handle OAuth callback redirect (popup or direct navigation)
   useEffect(() => {
     const connected = searchParams.get("connected");
     if (connected === "true") {
+      const reconnected = searchParams.get("reconnected") === "true";
       // If we're in a popup window, close it and notify the opener
       if (window.opener) {
-        window.opener.postMessage({ type: "oauth-connected" }, window.location.origin);
+        window.opener.postMessage(
+          { type: "oauth-connected", reconnected },
+          window.location.origin,
+        );
         window.close();
       } else {
         // Direct navigation — just refresh credentials
         queryClient.invalidateQueries({ queryKey: ["credentials"] });
-        message.success("Account connected successfully");
+        message.success(
+          reconnected
+            ? "Account reconnected successfully"
+            : "Account connected successfully",
+        );
+      }
+    } else if (connected === "false") {
+      const error = searchParams.get("error") || "Account connection failed";
+      if (window.opener) {
+        window.opener.postMessage(
+          { type: "oauth-error", error },
+          window.location.origin,
+        );
+        window.close();
+      } else {
+        message.error(error);
       }
     }
   }, [searchParams, queryClient]);
@@ -146,9 +166,17 @@ export function AccountSettingsPage() {
   // Listen for OAuth popup completion from child windows
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
+      // Only accept messages from our own origin.
+      if (event.origin !== window.location.origin) return;
       if (event.data?.type === "oauth-connected") {
         queryClient.invalidateQueries({ queryKey: ["credentials"] });
-        message.success("Account connected successfully");
+        message.success(
+          event.data.reconnected
+            ? "Account reconnected successfully"
+            : "Account connected successfully",
+        );
+      } else if (event.data?.type === "oauth-error") {
+        message.error(event.data.error || "Account connection failed");
       }
     }
     window.addEventListener("message", handleMessage);
@@ -239,6 +267,13 @@ export function AccountSettingsPage() {
                               onClick={() => handleTest(cred)}
                               title="Test connection"
                             />,
+                            <Button
+                              key="reconnect"
+                              type="text"
+                              icon={<LinkOutlined />}
+                              onClick={() => handleReconnect(cred)}
+                              title="Reconnect account"
+                            />,
                             <Popconfirm
                               key="delete"
                               title={`Remove "${cred.label}"?`}
@@ -269,16 +304,6 @@ export function AccountSettingsPage() {
                                 <Tag color={PROVIDER_LABELS[cred.provider]?.color || "default"}>
                                   {PROVIDER_LABELS[cred.provider]?.label || cred.provider}
                                 </Tag>
-                                {cred.status === "expired" && (
-                                  <Button
-                                    size="small"
-                                    type="link"
-                                    icon={<LinkOutlined />}
-                                    onClick={() => handleReconnect(cred)}
-                                  >
-                                    Reconnect
-                                  </Button>
-                                )}
                               </Space>
                             }
                             description={cred.email_address || "No email address"}
@@ -300,14 +325,17 @@ export function AccountSettingsPage() {
           onClose={() => setConnectModal({ ...connectModal, open: false })}
           onIMAP={() => {
             setConnectModal({ ...connectModal, open: false });
+            setEditingCredential(null);
             setImapModal(true);
           }}
           onERPNext={() => {
             setConnectModal({ ...connectModal, open: false });
+            setEditingCredential(null);
             setErpnextModal(true);
           }}
           onGitHub={() => {
             setConnectModal({ ...connectModal, open: false });
+            setEditingCredential(null);
             setGithubModal(true);
           }}
         />
@@ -315,9 +343,14 @@ export function AccountSettingsPage() {
         {/* Manual IMAP Setup Modal */}
         <ManualSetupModal
           open={imapModal}
-          onClose={() => setImapModal(false)}
+          credential={editingCredential}
+          onClose={() => {
+            setImapModal(false);
+            setEditingCredential(null);
+          }}
           onSaved={() => {
             setImapModal(false);
+            setEditingCredential(null);
             queryClient.invalidateQueries({ queryKey: ["credentials"] });
           }}
         />
@@ -325,9 +358,14 @@ export function AccountSettingsPage() {
         {/* ERPNext Setup Modal */}
         <ErpnextSetupModal
           open={erpnextModal}
-          onClose={() => setErpnextModal(false)}
+          credential={editingCredential}
+          onClose={() => {
+            setErpnextModal(false);
+            setEditingCredential(null);
+          }}
           onSaved={() => {
             setErpnextModal(false);
+            setEditingCredential(null);
             queryClient.invalidateQueries({ queryKey: ["credentials"] });
           }}
         />
@@ -335,9 +373,14 @@ export function AccountSettingsPage() {
         {/* GitHub Setup Modal */}
         <GithubSetupModal
           open={githubModal}
-          onClose={() => setGithubModal(false)}
+          credential={editingCredential}
+          onClose={() => {
+            setGithubModal(false);
+            setEditingCredential(null);
+          }}
           onSaved={() => {
             setGithubModal(false);
+            setEditingCredential(null);
             queryClient.invalidateQueries({ queryKey: ["credentials"] });
           }}
         />
@@ -367,6 +410,8 @@ export function AccountSettingsPage() {
       } else {
         message.warning(result.message);
       }
+      // The server may have corrected the credential status.
+      queryClient.invalidateQueries({ queryKey: ["credentials"] });
     } catch (err: unknown) {
       message.error(err instanceof Error ? err.message : "Connection test failed");
     }
@@ -383,25 +428,43 @@ export function AccountSettingsPage() {
   }
 
   async function handleReconnect(cred: CredentialData) {
-    // Reconnection triggers the OAuth flow
     if (cred.provider === "imap") {
+      setEditingCredential(cred);
       setImapModal(true);
-    } else if (cred.provider === "gmail" || cred.provider === "google") {
-      try {
-        const { url } = await getGoogleOAuthUrl(cred.tool_id);
-        window.open(url, "_blank", "width=600,height=700");
-      } catch {
-        message.error("Failed to start OAuth flow");
-      }
-    } else {
-      try {
-        const { url } = await getMicrosoftOAuthUrl(cred.tool_id);
-        window.open(url, "_blank", "width=600,height=700");
-      } catch {
-        message.error("Failed to start OAuth flow");
-      }
+      return;
     }
-    // The page will refresh via the OAuth callback redirect
+    if (cred.provider === "erpnext") {
+      setEditingCredential(cred);
+      setErpnextModal(true);
+      return;
+    }
+    if (cred.provider === "github") {
+      setEditingCredential(cred);
+      setGithubModal(true);
+      return;
+    }
+
+    // OAuth reconnects must pass the credential id so the callback updates
+    // this row instead of creating a duplicate; the tool key lets the server
+    // select calendar/tasks scopes rather than the Gmail fallback.
+    const toolKey = `${cred.tool_type || "email"}_tool`;
+    try {
+      if (cred.provider === "gmail" || cred.provider === "google") {
+        const { url } = await getGoogleOAuthUrl(toolKey, cred.id);
+        openOAuthWindow(url);
+      } else if (cred.provider === "outlook" || cred.provider === "microsoft") {
+        const { url } = await getMicrosoftOAuthUrl(toolKey, cred.id);
+        openOAuthWindow(url);
+      } else {
+        message.error(
+          `Reconnect is not supported for "${cred.provider}" accounts`,
+        );
+      }
+    } catch (err: unknown) {
+      message.error(
+        err instanceof Error ? err.message : "Failed to start OAuth flow",
+      );
+    }
   }
 }
 
@@ -528,41 +591,72 @@ function ManualSetupModal({
   open,
   onClose,
   onSaved,
+  credential,
 }: {
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
+  credential?: CredentialData | null;
 }) {
   const [form] = Form.useForm();
   const [testing, setTesting] = useState(false);
   const [creating, setCreating] = useState(false);
+  const isEdit = Boolean(credential);
+
+  // Prefill the saved non-secret settings when reconnecting; the password is
+  // never returned by the API, so it must be entered again.
+  useEffect(() => {
+    if (!open) return;
+    form.resetFields();
+    if (!credential) return;
+    const config = credential.public_config || {};
+    form.setFieldsValue({
+      label: credential.label,
+      email: credential.email_address || "",
+      imap_host: config.imap_host ?? "",
+      imap_port: config.imap_port ? String(config.imap_port) : "993",
+      smtp_host: config.smtp_host ?? "",
+      smtp_port: config.smtp_port ? String(config.smtp_port) : "587",
+    });
+  }, [open, credential, form]);
 
   const handleSave = async () => {
     try {
       const values = await form.validateFields();
       setCreating(true);
 
-      // Look up the email tool ID
-      const { tool_id } = await getToolIdByType("email");
+      const email = values.email ?? credential?.email_address ?? "";
+      const credentialValues = {
+        imap_host: values.imap_host,
+        imap_port: parseInt(values.imap_port, 10),
+        username: email,
+        password: values.password,
+        smtp_host: values.smtp_host,
+        smtp_port: parseInt(values.smtp_port, 10),
+      };
 
-      // Create the credential with IMAP details
-      await createCredential({
-        tool_id,
-        label: values.label,
-        provider: "imap",
-        email_address: values.email,
-        credentials: {
-          imap_host: values.imap_host,
-          imap_port: parseInt(values.imap_port, 10),
-          username: values.email,
-          password: values.password,
-          smtp_host: values.smtp_host,
-          smtp_port: parseInt(values.smtp_port, 10),
-        },
-        is_default: true,
-      });
+      if (credential) {
+        await updateCredential(credential.id, {
+          label: values.label,
+          credentials: credentialValues,
+        });
+        message.success(`"${values.label}" reconnected`);
+      } else {
+        // Look up the email tool ID
+        const { tool_id } = await getToolIdByType("email");
 
-      message.success(`"${values.label}" connected successfully`);
+        // Create the credential with IMAP details
+        await createCredential({
+          tool_id,
+          label: values.label,
+          provider: "imap",
+          email_address: email,
+          credentials: credentialValues,
+          is_default: true,
+        });
+
+        message.success(`"${values.label}" connected successfully`);
+      }
       onSaved();
     } catch (err: unknown) {
       if (err instanceof Error) {
@@ -598,12 +692,12 @@ function ManualSetupModal({
 
   return (
     <Modal
-      title="✉️ Manual Email Setup (IMAP)"
+      title={isEdit ? "🔗 Reconnect Email Account (IMAP)" : "✉️ Manual Email Setup (IMAP)"}
       open={open}
       onCancel={onClose}
       onOk={handleSave}
       confirmLoading={creating}
-      okText="Save Account"
+      okText={isEdit ? "Save Changes" : "Save Account"}
       width={480}
     >
       <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
@@ -622,8 +716,13 @@ function ManualSetupModal({
             { required: true, message: "Enter your email address" },
             { type: "email", message: "Enter a valid email" },
           ]}
+          extra={
+            isEdit
+              ? "To change the email address, remove this account and connect a new one."
+              : undefined
+          }
         >
-          <Input placeholder="you@example.com" />
+          <Input placeholder="you@example.com" disabled={isEdit} />
         </Form.Item>
 
         <Row gutter={16}>
@@ -664,7 +763,11 @@ function ManualSetupModal({
           name="password"
           label="Password / App Password"
           rules={[{ required: true, message: "Enter your password or app password" }]}
-          extra="Use an app password for Gmail/Outlook if you have 2FA enabled"
+          extra={
+            isEdit
+              ? "Stored passwords are never displayed — enter the current app password to reconnect."
+              : "Use an app password for Gmail/Outlook if you have 2FA enabled"
+          }
         >
           <Input.Password placeholder="App password" />
         </Form.Item>
@@ -690,10 +793,12 @@ function ErpnextSetupModal({
   open,
   onClose,
   onSaved,
+  credential,
 }: {
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
+  credential?: CredentialData | null;
 }) {
   const [form] = Form.useForm();
   const [creating, setCreating] = useState(false);
@@ -701,54 +806,75 @@ function ErpnextSetupModal({
   const [loadingTools, setLoadingTools] = useState(false);
   // When there's exactly one tool, store its ID directly (no dropdown needed)
   const [singleToolId, setSingleToolId] = useState<string | null>(null);
+  const isEdit = Boolean(credential);
 
-  // Fetch available ERPNext tools when modal opens
+  // Fetch available ERPNext tools when the modal opens, or prefill the saved
+  // non-secret settings when reconnecting an existing account.
   useEffect(() => {
-    if (open) {
-      setLoadingTools(true);
-      setSingleToolId(null);
-      getToolIdByType("erpnext")
-        .then((result) => {
-          const toolList = result.tools ?? [{ id: result.tool_id, name: result.tool_id }];
-          setTools(toolList);
-          if (toolList.length === 1) {
-            // Single tool — store ID directly, no dropdown needed
-            setSingleToolId(toolList[0].id);
-          } else {
-            // Multiple tools — pre-select first one in the dropdown
-            form.setFieldsValue({ tool_id: toolList[0]?.id });
-          }
-        })
-        .catch(() => {
-          setTools([]);
-        })
-        .finally(() => setLoadingTools(false));
+    if (!open) return;
+    setSingleToolId(null);
+    form.resetFields();
+    if (credential) {
+      const config = credential.public_config || {};
+      form.setFieldsValue({
+        label: credential.label,
+        email: credential.email_address || "",
+        base_url: config.base_url ?? "",
+      });
+      return;
     }
-  }, [open, form]);
+    setLoadingTools(true);
+    getToolIdByType("erpnext")
+      .then((result) => {
+        const toolList = result.tools ?? [{ id: result.tool_id, name: result.tool_id }];
+        setTools(toolList);
+        if (toolList.length === 1) {
+          // Single tool — store ID directly, no dropdown needed
+          setSingleToolId(toolList[0].id);
+        } else {
+          // Multiple tools — pre-select first one in the dropdown
+          form.setFieldsValue({ tool_id: toolList[0]?.id });
+        }
+      })
+      .catch(() => {
+        setTools([]);
+      })
+      .finally(() => setLoadingTools(false));
+  }, [open, credential, form]);
 
   const handleSave = async () => {
     try {
       const values = await form.validateFields();
       setCreating(true);
 
-      // Use the directly stored ID when there's a single tool,
-      // otherwise use the dropdown selection.
-      const tool_id = singleToolId ?? values.tool_id;
+      const credentialValues = {
+        base_url: values.base_url,
+        api_key: values.api_key,
+        api_secret: values.api_secret,
+      };
 
-      await createCredential({
-        tool_id,
-        label: values.label,
-        provider: "erpnext",
-        email_address: values.email || undefined,
-        credentials: {
-          base_url: values.base_url,
-          api_key: values.api_key,
-          api_secret: values.api_secret,
-        },
-        is_default: true,
-      });
+      if (credential) {
+        await updateCredential(credential.id, {
+          label: values.label,
+          credentials: credentialValues,
+        });
+        message.success(`"${values.label}" reconnected`);
+      } else {
+        // Use the directly stored ID when there's a single tool,
+        // otherwise use the dropdown selection.
+        const tool_id = singleToolId ?? values.tool_id;
 
-      message.success(`"${values.label}" connected successfully`);
+        await createCredential({
+          tool_id,
+          label: values.label,
+          provider: "erpnext",
+          email_address: values.email || undefined,
+          credentials: credentialValues,
+          is_default: true,
+        });
+
+        message.success(`"${values.label}" connected successfully`);
+      }
       onSaved();
     } catch (err: unknown) {
       if (err instanceof Error) {
@@ -760,12 +886,12 @@ function ErpnextSetupModal({
 
   return (
     <Modal
-      title="🔑 Connect ERPNext Account"
+      title={isEdit ? "🔗 Reconnect ERPNext Account" : "🔑 Connect ERPNext Account"}
       open={open}
       onCancel={onClose}
       onOk={handleSave}
       confirmLoading={creating}
-      okText="Save Account"
+      okText={isEdit ? "Save Changes" : "Save Account"}
       width={520}
     >
       <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
@@ -777,7 +903,7 @@ function ErpnextSetupModal({
           <Input placeholder="e.g. My ERP, Production Site" />
         </Form.Item>
 
-        {tools.length > 1 && (
+        {!isEdit && tools.length > 1 && (
           <Form.Item
             name="tool_id"
             label="ERPNext Tool"
@@ -809,6 +935,11 @@ function ErpnextSetupModal({
           name="api_key"
           label="API Key"
           rules={[{ required: true, message: "Enter your ERPNext API key" }]}
+          extra={
+            isEdit
+              ? "Stored API keys are never displayed — enter the current key to reconnect."
+              : undefined
+          }
         >
           <Input placeholder="Your ERPNext API key" />
         </Form.Item>
@@ -817,6 +948,11 @@ function ErpnextSetupModal({
           name="api_secret"
           label="API Secret"
           rules={[{ required: true, message: "Enter your ERPNext API secret" }]}
+          extra={
+            isEdit
+              ? "Stored API secrets are never displayed — enter the current secret to reconnect."
+              : undefined
+          }
         >
           <Input.Password placeholder="Your ERPNext API secret" />
         </Form.Item>
@@ -826,7 +962,7 @@ function ErpnextSetupModal({
           label="Email (optional)"
           extra="Your ERPNext login email — for display purposes only"
         >
-          <Input placeholder="you@example.com" />
+          <Input placeholder="you@example.com" disabled={isEdit} />
         </Form.Item>
       </Form>
     </Modal>
@@ -841,58 +977,79 @@ function GithubSetupModal({
   open,
   onClose,
   onSaved,
+  credential,
 }: {
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
+  credential?: CredentialData | null;
 }) {
   const [form] = Form.useForm();
   const [creating, setCreating] = useState(false);
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [loadingTools, setLoadingTools] = useState(false);
   const [singleToolId, setSingleToolId] = useState<string | null>(null);
+  const isEdit = Boolean(credential);
 
-  // Fetch available GitHub tools when modal opens
+  // Fetch available GitHub tools when the modal opens, or prefill the saved
+  // non-secret settings when reconnecting an existing account.
   useEffect(() => {
-    if (open) {
-      setLoadingTools(true);
-      setSingleToolId(null);
-      getToolIdByType("github")
-        .then((result) => {
-          const toolList = result.tools ?? [{ id: result.tool_id, name: result.tool_id }];
-          setTools(toolList);
-          if (toolList.length === 1) {
-            setSingleToolId(toolList[0].id);
-          } else {
-            form.setFieldsValue({ tool_id: toolList[0]?.id });
-          }
-        })
-        .catch(() => {
-          setTools([]);
-        })
-        .finally(() => setLoadingTools(false));
+    if (!open) return;
+    setSingleToolId(null);
+    form.resetFields();
+    if (credential) {
+      form.setFieldsValue({
+        label: credential.label,
+        email: credential.email_address || "",
+      });
+      return;
     }
-  }, [open, form]);
+    setLoadingTools(true);
+    getToolIdByType("github")
+      .then((result) => {
+        const toolList = result.tools ?? [{ id: result.tool_id, name: result.tool_id }];
+        setTools(toolList);
+        if (toolList.length === 1) {
+          setSingleToolId(toolList[0].id);
+        } else {
+          form.setFieldsValue({ tool_id: toolList[0]?.id });
+        }
+      })
+      .catch(() => {
+        setTools([]);
+      })
+      .finally(() => setLoadingTools(false));
+  }, [open, credential, form]);
 
   const handleSave = async () => {
     try {
       const values = await form.validateFields();
       setCreating(true);
 
-      const tool_id = singleToolId ?? values.tool_id;
+      if (credential) {
+        await updateCredential(credential.id, {
+          label: values.label,
+          credentials: {
+            access_token: values.access_token,
+          },
+        });
+        message.success(`"${values.label}" reconnected`);
+      } else {
+        const tool_id = singleToolId ?? values.tool_id;
 
-      await createCredential({
-        tool_id,
-        label: values.label,
-        provider: "github",
-        email_address: values.email || undefined,
-        credentials: {
-          access_token: values.access_token,
-        },
-        is_default: true,
-      });
+        await createCredential({
+          tool_id,
+          label: values.label,
+          provider: "github",
+          email_address: values.email || undefined,
+          credentials: {
+            access_token: values.access_token,
+          },
+          is_default: true,
+        });
 
-      message.success(`"${values.label}" connected successfully`);
+        message.success(`"${values.label}" connected successfully`);
+      }
       onSaved();
     } catch (err: unknown) {
       if (err instanceof Error) {
@@ -904,12 +1061,16 @@ function GithubSetupModal({
 
   return (
     <Modal
-      title={<><GithubOutlined /> Connect GitHub Account</>}
+      title={
+        <>
+          <GithubOutlined /> {isEdit ? "Reconnect GitHub Account" : "Connect GitHub Account"}
+        </>
+      }
       open={open}
       onCancel={onClose}
       onOk={handleSave}
       confirmLoading={creating}
-      okText="Save Account"
+      okText={isEdit ? "Save Changes" : "Save Account"}
       width={520}
     >
       <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
@@ -921,7 +1082,7 @@ function GithubSetupModal({
           <Input placeholder="e.g. Personal GitHub, Work GitHub" />
         </Form.Item>
 
-        {tools.length > 1 && (
+        {!isEdit && tools.length > 1 && (
           <Form.Item
             name="tool_id"
             label="GitHub Tool"
@@ -943,13 +1104,17 @@ function GithubSetupModal({
           label="Personal Access Token"
           rules={[{ required: true, message: "Enter your GitHub personal access token" }]}
           extra={
-            <a
-              href="https://github.com/settings/tokens"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Generate a token at GitHub Settings → Developer settings → Personal access tokens
-            </a>
+            isEdit ? (
+              "Stored tokens are never displayed — enter a current token to reconnect."
+            ) : (
+              <a
+                href="https://github.com/settings/tokens"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Generate a token at GitHub Settings → Developer settings → Personal access tokens
+              </a>
+            )
           }
         >
           <Input.Password placeholder="ghp_xxxxxxxxxxxxxxxxxxxx" />
@@ -960,7 +1125,7 @@ function GithubSetupModal({
           label="GitHub Username (optional)"
           extra="Your GitHub username — for display purposes only"
         >
-          <Input placeholder="octocat" />
+          <Input placeholder="octocat" disabled={isEdit} />
         </Form.Item>
       </Form>
     </Modal>
@@ -970,6 +1135,15 @@ function GithubSetupModal({
 // =============================================================================
 // Helpers
 // =============================================================================
+
+function openOAuthWindow(url: string) {
+  const popup = window.open(url, "_blank", "width=600,height=700");
+  if (!popup) {
+    // Popup blocked — fall back to a normal navigation; the callback
+    // redirects back to /settings either way.
+    window.location.assign(url);
+  }
+}
 
 function groupByToolType(credentials: CredentialData[]): Record<string, CredentialData[]> {
   const grouped: Record<string, CredentialData[]> = {};

@@ -115,3 +115,27 @@ class TestOAuthStateStore:
         successes = [r for r in results if r is not None]
         assert len(successes) == 1
         assert successes[0]["user_id"] == "user-1"
+
+    async def test_store_and_retrieve_credential_id(self):
+        """Verify an optional credential_id survives the round-trip."""
+        nonce = "test-nonce-credential-id"
+        await store_oauth_state(
+            nonce, "user-1", "email_tool", ttl=300, credential_id="cred-1"
+        )
+
+        result = await get_oauth_state(nonce)
+
+        assert result is not None
+        assert result["user_id"] == "user-1"
+        assert result["tool_id"] == "email_tool"
+        assert result["credential_id"] == "cred-1"
+
+    async def test_credential_id_absent_by_default(self):
+        """Verify the payload has no credential_id for a fresh connect flow."""
+        nonce = "test-nonce-no-credential-id"
+        await store_oauth_state(nonce, "user-1", "email_tool", ttl=300)
+
+        result = await get_oauth_state(nonce)
+
+        assert result is not None
+        assert "credential_id" not in result

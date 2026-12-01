@@ -49,6 +49,33 @@ After logging in, you'll see the chat area with:
 - **Input area**: Message composer with skill selector, tool manager, file upload, and memory buttons
 - **Usage toolbar** (below the input): shows session statistics (turns, steps, tokens/sec), total token usage with cache-hit percentage, and the context-window ring; click each to open a details popover. Per-response token counts are no longer shown on individual messages.
 
+**Reading the usage toolbar (3.18.0):**
+
+- **Turns** — persisted assistant turns. A user message whose run never produced
+  an assistant row is not counted.
+- **Steps** — model rounds. The final text-only round counts, and a parallel
+  tool batch is still one round. The **Steps / tool calls** row pairs that count
+  with individual tool executions.
+- **LLM time / Tool time** — measured model-round wall time and tool-call time,
+  respectively. They are independent; a parallel batch can make the tool sum
+  exceed the turn’s wall time without distorting LLM time.
+- **TTFT** — mean per-model-round time to the first token (text, reasoning, or a
+  tool call). It is not per-turn time to first visible text.
+- **TPS** — decode-only output speed (first token to assembled message), so
+  prefill and tool time are excluded.
+- **Token usage** — total prompt tokens (uncached + cache read + cache write)
+  plus output. Cache hit never rounds a partial hit up to 100%; a 99.6% hit
+  reads as 99.6%.
+- **Context ring** — the provider-reported prompt size of the latest request
+  when available, otherwise an estimate after compaction. The popover names the
+  source.
+- **Live updates** — while a turn is running the footer updates from an
+  in-flight overlay; when the turn is saved, the persisted row takes over.
+  Deleting a message does not reduce lifetime usage totals.
+- **Legacy sessions** — turns recorded before 3.18.0 keep their old
+  turn-based timing. Their TTFT/TPS rows are omitted and the popover explains
+  that legacy timing is in use.
+
 ---
 
 ## 2. Chat Sessions
@@ -411,7 +438,7 @@ The file will download automatically. The filename is derived from the session t
 ```json
 {
   "version": 1,
-  "app_version": "3.17.0",
+  "app_version": "3.18.0",
   "commit": "abc1234",
   "exported_at": "2026-06-12T16:14:13+00:00",
   "application": "ph-agent-hub",

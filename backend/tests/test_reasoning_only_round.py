@@ -262,6 +262,7 @@ class TestReasoningOnlyRoundRetry:
             "input_token_count": 0,
             "output_token_count": 0,
             "cache_read_input_token_count": 0,
+            "cache_write_input_token_count": 0,
         }
 
     @pytest.mark.asyncio

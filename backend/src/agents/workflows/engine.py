@@ -35,6 +35,7 @@ from ...core.exceptions import NotFoundError, ValidationError
 from ...db.orm.models import Model
 from ...models.cost import compute_run_cost_from_prices, prices_from_model
 from ..turn_input import TurnInputPreservingCompaction, user_message_digest
+from ..usage_buckets import usage_buckets
 from .conditions import condition_names, resolve_condition
 from .definition import DEFAULT_BRANCH, WorkflowDefinition
 from .executors import StepAgent
@@ -646,10 +647,11 @@ def _extract_token_counts_from_workflow(
                 if hasattr(resp, 'agent_response') and resp.agent_response is not None:
                     agent_resp = resp.agent_response
                     usage = getattr(agent_resp, "usage_details", None)
-                    if usage is not None and isinstance(usage, dict):
-                        tokens_in += usage.get("input_token_count", 0) or 0
-                        tokens_out += usage.get("output_token_count", 0) or 0
-                        cache_hit += usage.get("cache_read_input_token_count", 0) or 0
+                    buckets = usage_buckets(usage)
+                    if buckets is not None:
+                        tokens_in += buckets["total_input"]
+                        tokens_out += buckets["output"]
+                        cache_hit += buckets["cache_read"]
             continue
         # Check if data is an AgentResponse-like object with usage_details
         usage = getattr(data, "usage_details", None)
@@ -657,12 +659,11 @@ def _extract_token_counts_from_workflow(
             # Maybe data IS a dict with usage_details
             if isinstance(data, dict) and "usage_details" in data:
                 usage = data["usage_details"]
-        if usage is None:
-            continue
-        if isinstance(usage, dict):
-            tokens_in += usage.get("input_token_count", 0) or 0
-            tokens_out += usage.get("output_token_count", 0) or 0
-            cache_hit += usage.get("cache_read_input_token_count", 0) or 0
+        buckets = usage_buckets(usage)
+        if buckets is not None:
+            tokens_in += buckets["total_input"]
+            tokens_out += buckets["output"]
+            cache_hit += buckets["cache_read"]
 
     return tokens_in, tokens_out, cache_hit
 
@@ -907,6 +908,11 @@ async def iter_workflow_sse(
     # ---- Timing tracking -------------------------------------------------
     turn_start_s = time.monotonic()
     first_token_at_s: float | None = None
+    # One duration per executor actually invoked; ``total_steps`` below stays
+    # the static graph size used only for progress reporting.
+    executor_started_s: dict[int, float] = {}
+    executor_durations_s: list[float] = []
+    executed_steps = 0
 
     # Get total steps for progress reporting
     total_steps = len(workflow.get_executors_list())
@@ -946,6 +952,7 @@ async def iter_workflow_sse(
         streaming_last_input = 0
         streaming_tokens_out = 0
         streaming_cache_hit = 0
+        streaming_cache_write = 0
         event_types_seen = set()
         processed_event_types = set()
         paused_with_pending = False
@@ -979,6 +986,8 @@ async def iter_workflow_sse(
                     step_num = next_prepop_idx
                     next_prepop_idx += 1
                 current_step_idx = step_num
+                executed_steps += 1
+                executor_started_s[step_num] = time.monotonic()
                 # Look up actual executor name for step display
                 display_step_id = executor_id or step_name_by_idx.get(step_num, executor_id)
 
@@ -996,6 +1005,9 @@ async def iter_workflow_sse(
                 # Extract actual executor_id from response data
                 actual_executor_id = executor_id
                 step_num = current_step_idx  # should match since executors run sequentially
+                started = executor_started_s.pop(step_num, None)
+                if started is not None:
+                    executor_durations_s.append(time.monotonic() - started)
                 if event.data is not None and isinstance(event.data, list) and event.data:
                     first_resp = event.data[0]
                     if hasattr(first_resp, 'executor_id') and first_resp.executor_id:
@@ -1010,18 +1022,20 @@ async def iter_workflow_sse(
                         if hasattr(resp, 'agent_response') and resp.agent_response is not None:
                             agent_resp = resp.agent_response
                             usage = getattr(agent_resp, "usage_details", None)
-                            if usage is not None and isinstance(usage, dict):
+                            buckets = usage_buckets(usage)
+                            if buckets is not None:
                                 logger.info("PH-WORKFLOW-EXECCOMP-USAGE: executor=%s input=%s output=%s cache=%s",
                                            actual_executor_id,
-                                           usage.get("input_token_count", 0),
-                                           usage.get("output_token_count", 0),
-                                           usage.get("cache_read_input_token_count", 0))
-                                streaming_tokens_in += usage.get("input_token_count", 0) or 0
+                                           buckets["total_input"],
+                                           buckets["output"],
+                                           buckets["cache_read"])
+                                streaming_tokens_in += buckets["total_input"]
                                 streaming_last_input = max(
-                                    streaming_last_input, usage.get("input_token_count", 0) or 0
+                                    streaming_last_input, buckets["total_input"]
                                 )
-                                streaming_tokens_out += usage.get("output_token_count", 0) or 0
-                                streaming_cache_hit += usage.get("cache_read_input_token_count", 0) or 0
+                                streaming_tokens_out += buckets["output"]
+                                streaming_cache_hit += buckets["cache_read"]
+                                streaming_cache_write += buckets["cache_write"]
                                 if budget_state is not None:
                                     _record_stream_spend(
                                         budget_state, actual_executor_id, usage
@@ -1048,6 +1062,9 @@ async def iter_workflow_sse(
 
             elif event_type == "executor_failed":
                 step_num = step_tracker.get(executor_id, 0)
+                started = executor_started_s.pop(step_num, None)
+                if started is not None:
+                    executor_durations_s.append(time.monotonic() - started)
                 details = event.data if event.data else None
                 error_msg = str(details) if details else "Unknown step error"
 
@@ -1067,6 +1084,7 @@ async def iter_workflow_sse(
 
             elif event_type == "executor_bypassed":
                 step_num = step_tracker.get(executor_id, 0)
+                executor_started_s.pop(step_num, None)
                 yield {
                     "event": "workflow_step",
                     "data": json.dumps({
@@ -1092,17 +1110,19 @@ async def iter_workflow_sse(
                     usage = getattr(data, "usage_details", None)
                     if usage is None and isinstance(data, dict):
                         usage = data.get("usage_details")
-                    if usage is not None and isinstance(usage, dict):
+                    buckets = usage_buckets(usage)
+                    if buckets is not None:
                         logger.info("PH-WORKFLOW-USAGE: input=%s output=%s cache=%s",
-                                   usage.get("input_token_count", 0),
-                                   usage.get("output_token_count", 0),
-                                   usage.get("cache_read_input_token_count", 0))
-                        streaming_tokens_in += usage.get("input_token_count", 0) or 0
+                                   buckets["total_input"],
+                                   buckets["output"],
+                                   buckets["cache_read"])
+                        streaming_tokens_in += buckets["total_input"]
                         streaming_last_input = max(
-                            streaming_last_input, usage.get("input_token_count", 0) or 0
+                            streaming_last_input, buckets["total_input"]
                         )
-                        streaming_tokens_out += usage.get("output_token_count", 0) or 0
-                        streaming_cache_hit += usage.get("cache_read_input_token_count", 0) or 0
+                        streaming_tokens_out += buckets["output"]
+                        streaming_cache_hit += buckets["cache_read"]
+                        streaming_cache_write += buckets["cache_write"]
 
                     # Try to extract text from the response
                     text = None
@@ -1235,8 +1255,10 @@ async def iter_workflow_sse(
 
             # Compute and emit metrics for session usage aggregation
             _emit_workflow_metrics(
-                token_counts, total_steps, turn_start_s, first_token_at_s,
+                token_counts, executed_steps, turn_start_s, first_token_at_s,
                 final_tokens_in, final_tokens_out, final_cache_hit,
+                cache_write_tokens=streaming_cache_write,
+                executor_durations_s=executor_durations_s,
                 # Issue #661 — digest of the workflow's input message.
                 message=message,
                 history_messages=history_messages,
@@ -1276,7 +1298,9 @@ async def iter_workflow_sse(
             }
             # Still emit basic metrics even on extraction failure
             _emit_workflow_metrics(
-                token_counts, total_steps, turn_start_s, first_token_at_s, 0, 0, 0,
+                token_counts, executed_steps, turn_start_s, first_token_at_s, 0, 0, 0,
+                cache_write_tokens=streaming_cache_write,
+                executor_durations_s=executor_durations_s,
                 message=message,
                 history_messages=history_messages,
                 contextualized=contextualized,
@@ -1309,13 +1333,15 @@ def _estimate_tool_definitions(tools: list | None) -> int:
 
 def _emit_workflow_metrics(
     token_counts: dict,
-    total_steps: int,
+    executed_steps: int,
     turn_start_s: float,
     first_token_at_s: float | None,
     tokens_in: int,
     tokens_out: int,
     cache_hit_tokens: int,
     *,
+    cache_write_tokens: int = 0,
+    executor_durations_s: list[float] | None = None,
     message: str | None = None,
     history_messages: int = 0,
     contextualized: bool = False,
@@ -1326,20 +1352,23 @@ def _emit_workflow_metrics(
     step usage was streamed); ``messages_tokens`` is derived from it so the
     context breakdown adds up.
 
+    ``steps``/``rounds`` are the number of executors actually invoked, not the
+    static graph size.  ``llm_ms`` is the sum of executor-invoked →
+    executor-completed durations, which includes any tool execution inside the
+    executor; ``timing_model="workflow_executor"`` tells the session API not to
+    mix it into model-round TTFT/TPS averages.
+
     Issue #661 — *message* is the workflow's input message, i.e. the exact
     string the workflow was run with (``None`` for a checkpoint resume), and
     the turn records its six-field digest alongside the timing fields.
     """
     if token_counts is None:
         return
-    turn_end_s = time.monotonic()
-    turn_wall_ms = int(round((turn_end_s - turn_start_s) * 1000))
-
-    # For workflows, we don't see internal tool calls per-se, so tool_ms ≈ 0
-    # and llm_ms ≈ wall time.
-    llm_ms = turn_wall_ms
+    executor_durations_s = executor_durations_s or []
+    llm_ms = int(round(sum(executor_durations_s) * 1000))
     tool_ms = 0
-    # Time to first streamed text (same meaning as the agent path).
+    # Time to first streamed text (legacy diagnostic; the session API does not
+    # use it as TTFT for workflow turns).
     ttft_ms = None if first_token_at_s is None else int(round((first_token_at_s - turn_start_s) * 1000))
 
     system_prompt_tokens = _estimate_tokens(token_counts.get("_system_prompt", ""))
@@ -1357,8 +1386,14 @@ def _emit_workflow_metrics(
         "llm_ms": llm_ms,
         "tool_ms": tool_ms,
         "ttft_ms": ttft_ms,
-        "steps": total_steps,
+        "steps": executed_steps,
+        "rounds": executed_steps,
+        "timing_model": "workflow_executor",
         "cache_hit_tokens": cache_hit_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "uncached_input_tokens": max(
+            0, tokens_in - cache_hit_tokens - cache_write_tokens
+        ),
         "system_prompt_tokens": system_prompt_tokens if system_prompt_tokens > 0 else None,
         "tool_definition_tokens": tool_definition_tokens if tool_definition_tokens > 0 else None,
         "messages_tokens": messages_tokens,

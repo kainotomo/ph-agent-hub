@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  formatCacheHitPercent,
   formatTokensCompact,
   formatTokensExact,
   formatTokensApprox,
@@ -42,6 +43,7 @@ describe("formatDuration", () => {
 
 describe("formatTps", () => {
   it("243.4 -> 243 tok/s", () => expect(formatTps(243.4)).toBe("243 tok/s"));
+  it("9.84 -> 9.8 tok/s", () => expect(formatTps(9.84)).toBe("9.8 tok/s"));
   it("null -> —", () => expect(formatTps(null)).toBe("\u2014"));
 });
 
@@ -62,4 +64,30 @@ describe("formatElapsedClock", () => {
   it("null -> —", () => expect(formatElapsedClock(null)).toBe("\u2014"));
   it("NaN -> —", () => expect(formatElapsedClock(Number.NaN)).toBe("\u2014"));
   it("Infinity -> —", () => expect(formatElapsedClock(Infinity)).toBe("\u2014"));
+});
+
+describe("formatCacheHitPercent", () => {
+  it("renders a whole percentage when it stays below 100", () => {
+    expect(formatCacheHitPercent(975, 1000)).toBe("98%");
+  });
+
+  it("keeps a partial hit below 100 instead of rounding up", () => {
+    expect(formatCacheHitPercent(996, 1000)).toBe("99.6%");
+    expect(formatCacheHitPercent(999, 1000)).toBe("99.9%");
+    expect(formatCacheHitPercent(9996, 10000)).toBe("99.96%");
+  });
+
+  it("renders an exact full hit as 100%", () => {
+    expect(formatCacheHitPercent(1000, 1000)).toBe("100%");
+  });
+
+  it("renders an em dash without prompt tokens", () => {
+    expect(formatCacheHitPercent(0, 0)).toBe("\u2014");
+    expect(formatCacheHitPercent(null, 100)).toBe("\u2014");
+    expect(formatCacheHitPercent(10, null)).toBe("\u2014");
+  });
+
+  it("clamps impossible cache counts to the prompt total", () => {
+    expect(formatCacheHitPercent(2000, 1000)).toBe("100%");
+  });
 });

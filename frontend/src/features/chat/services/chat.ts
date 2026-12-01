@@ -314,6 +314,8 @@ export interface SessionContextData {
   system_prompt_tokens: number | null;
   tool_definition_tokens: number | null;
   messages_tokens: number | null;
+  /** Where `tokens_used` came from; older backends omit it. */
+  source?: "provider" | "estimated" | "none";
 }
 
 export function getSessionContext(
@@ -324,8 +326,10 @@ export function getSessionContext(
 
 export interface SessionUsageData {
   turns: number;
-  /** Model round-trips that executed at least one tool (parallel batch = 1). */
+  /** DSH-compatible model rounds (a parallel tool batch is still one round). */
   steps: number;
+  /** Tool batches — the old `steps` value, kept for diagnostics. */
+  tool_steps: number;
   /** Issue #595 — individual tool executions (a parallel batch counts as several). */
   tool_calls: number;
   /** Issue #595 — turns that stopped at a step/input-token budget. */
@@ -335,12 +339,17 @@ export interface SessionUsageData {
   tokens_total: number;
   cached_input_tokens: number;
   uncached_input_tokens: number;
+  cache_write_tokens: number;
   cache_hit_percent: number | null;
   llm_time_ms: number;
   tool_time_ms: number;
+  /** Per-model-round first-token mean; null for legacy/workflow timing. */
   avg_ttft_ms: number | null;
+  /** Decode-only tokens per second; null when no round timing exists. */
   tps: number | null;
   has_timing_data: boolean;
+  /** Source of the timing figures, so the UI can avoid comparing definitions. */
+  timing_model: "round" | "turn" | "workflow_executor" | "mixed" | "none";
 }
 
 export function getSessionUsage(

@@ -3854,7 +3854,10 @@ class TestSessionContext:
         )
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data["tokens_used"] == 1500
+        # No metrics part means no provider prompt sample; the endpoint now
+        # estimates from the transcript instead of reading cumulative tokens_in.
+        assert data["source"] == "estimated"
+        assert data["tokens_used"] > 0
         # Note: test_model has no context_length set, so it may be None
         assert "context_length" in data
         assert "percentage" in data
@@ -3998,9 +4001,12 @@ class TestSessionContext:
         data = resp.json()
         assert data["system_prompt_tokens"] == 3000
         assert data["tool_definition_tokens"] == 8000
+        # A metrics part without last_input_tokens cannot anchor the prompt;
+        # the endpoint estimates from the transcript and keeps the stored
+        # breakdown rather than fabricating one from cumulative tokens_in.
         assert data["messages_tokens"] == 1750749
-        # tokens_used is unchanged: based on most recent assistant's tokens_in
-        assert data["tokens_used"] == 1761749
+        assert data["source"] == "estimated"
+        assert data["tokens_used"] > 0
 
     async def test_get_context_legacy_no_metrics(
         self, async_client, auth_headers, test_user, test_session, test_model, db_session
@@ -4034,7 +4040,8 @@ class TestSessionContext:
         assert data["system_prompt_tokens"] is None
         assert data["tool_definition_tokens"] is None
         assert data["messages_tokens"] is None
-        assert data["tokens_used"] == 1500
+        assert data["source"] == "estimated"
+        assert data["tokens_used"] > 0
 
     async def test_get_context_multi_step_uses_last_prompt(
         self, async_client, auth_headers, test_user, test_session, test_model, db_session
@@ -4277,9 +4284,142 @@ class TestSessionUsage:
         assert data["cache_hit_percent"] == 97.6
         assert data["llm_time_ms"] == 180000
         assert data["tool_time_ms"] == 60000
-        assert data["avg_ttft_ms"] == 1200
-        assert data["tps"] == 204.5
+        # This fixture predates the v2 round timing, so it stays legacy: the
+        # old ttft_ms is no longer surfaced as TTFT and TPS has no decode base.
+        assert data["avg_ttft_ms"] is None
+        assert data["tps"] is None
+        assert data["timing_model"] == "turn"
+        assert data["cache_write_tokens"] == 0
         assert data["has_timing_data"] is True
+
+    async def test_usage_v2_round_timing_and_steps(
+        self, async_client, auth_headers, test_user, test_session, test_model, db_session
+    ):
+        """v2 metrics report model rounds, round timing, and disjoint buckets."""
+        from src.db.orm.messages import Message
+        from datetime import datetime, timezone, timedelta
+
+        base_time = datetime.now(timezone.utc)
+        user_msg = Message(
+            id=str(uuid.uuid4()),
+            session_id=test_session.id,
+            sender="user",
+            content=[{"type": "text", "text": "Do the task"}],
+            is_deleted=False,
+            created_at=base_time,
+            updated_at=base_time,
+        )
+        asst_msg = Message(
+            id=str(uuid.uuid4()),
+            session_id=test_session.id,
+            sender="assistant",
+            content=[
+                {"type": "text", "text": "done"},
+                {
+                    "type": "metrics",
+                    "steps": 3,
+                    "rounds": 4,
+                    "tool_calls": 3,
+                    "tool_ms": 4000,
+                    "llm_ms": 14000,
+                    "model_llm_ms": 12000,
+                    "model_ttft_ms": 900,
+                    "model_ttft_steps": 3,
+                    "decode_ms": 3000,
+                    "decode_tokens": 600,
+                    "timing_model": "round",
+                    "cache_hit_tokens": 500,
+                    "cache_write_tokens": 100,
+                    "last_input_tokens": 1000,
+                    "system_prompt_tokens": 100,
+                    "tool_definition_tokens": 50,
+                    "messages_tokens": 850,
+                },
+            ],
+            model_id=test_model.id,
+            tokens_in=1000,
+            tokens_out=600,
+            is_deleted=False,
+            created_at=base_time + timedelta(seconds=1),
+            updated_at=base_time + timedelta(seconds=1),
+        )
+        db_session.add_all([user_msg, asst_msg])
+        await db_session.flush()
+
+        headers = auth_headers(test_user)
+        resp = await async_client.get(
+            f"/api/chat/session/{test_session.id}/usage", headers=headers
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["turns"] == 1
+        assert data["steps"] == 4
+        assert data["tool_steps"] == 3
+        assert data["tool_calls"] == 3
+        assert data["llm_time_ms"] == 12000
+        assert data["tool_time_ms"] == 4000
+        assert data["avg_ttft_ms"] == 300
+        assert data["tps"] == 200.0
+        assert data["cache_hit_percent"] == 50.0
+        assert data["uncached_input_tokens"] == 400
+        assert data["cache_write_tokens"] == 100
+        assert data["timing_model"] == "round"
+
+    async def test_usage_counts_persisted_turns_and_soft_deleted_messages(
+        self, async_client, auth_headers, test_user, test_session, test_model, db_session
+    ):
+        """An aborted user turn does not count; a soft-deleted turn still does."""
+        from src.db.orm.messages import Message
+        from datetime import datetime, timezone, timedelta
+
+        base_time = datetime.now(timezone.utc)
+        aborted = Message(
+            id=str(uuid.uuid4()),
+            session_id=test_session.id,
+            sender="user",
+            content=[{"type": "text", "text": "aborted"}],
+            is_deleted=False,
+            created_at=base_time,
+            updated_at=base_time,
+        )
+        completed_user = Message(
+            id=str(uuid.uuid4()),
+            session_id=test_session.id,
+            sender="user",
+            content=[{"type": "text", "text": "completed"}],
+            is_deleted=False,
+            created_at=base_time + timedelta(seconds=1),
+            updated_at=base_time + timedelta(seconds=1),
+        )
+        deleted_assistant = Message(
+            id=str(uuid.uuid4()),
+            session_id=test_session.id,
+            sender="assistant",
+            content=[
+                {"type": "text", "text": "deleted but billed"},
+                {"type": "metrics", "steps": 1, "rounds": 2, "timing_model": "round"},
+            ],
+            model_id=test_model.id,
+            tokens_in=100,
+            tokens_out=20,
+            is_deleted=True,
+            created_at=base_time + timedelta(seconds=2),
+            updated_at=base_time + timedelta(seconds=2),
+        )
+        db_session.add_all([aborted, completed_user, deleted_assistant])
+        await db_session.flush()
+
+        headers = auth_headers(test_user)
+        resp = await async_client.get(
+            f"/api/chat/session/{test_session.id}/usage", headers=headers
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        # Two user messages but only one persisted assistant turn.
+        assert data["turns"] == 1
+        assert data["steps"] == 2
+        assert data["tokens_in"] == 100
+        assert data["tokens_out"] == 20
 
     async def test_usage_token_summing_regression(
         self, async_client, auth_headers, test_user, test_session, test_model, db_session

@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.18.0] — 2026-12-01
+
+### Added
+- **DSH-parity session statistics** — the chat footer now reports model rounds
+  (`steps`), per-round first-token latency (`avg_ttft_ms`), decode-only TPS, and
+  LLM time measured per model round, matching the DeepSeek Harness definitions.
+  `tool_steps` retains the old tool-batch count, and `timing_model` names the
+  source (`round`, `turn`, `workflow_executor`, `mixed`, `none`) so legacy and
+  workflow turns are never silently compared with round-based ones.
+- **Live session statistics** — the runner publishes an in-flight usage overlay
+  to Redis (`session:live_usage:{session_id}`); `GET
+  /chat/session/{id}/usage` merges it until the assistant row is persisted,
+  with a `message_id` race guard and a 15-minute freshness guard. The footer
+  also refreshes on `step_complete`.
+- **Provider-normalized token buckets** — `agents/usage_buckets.py` normalizes
+  Anthropic's cache-qualified keys (including cache writes), OpenAI Responses'
+  `openai.cached_input_tokens`, OpenAI Chat's `prompt/cached_tokens`, and MAF's
+  standard keys into disjoint input/cache-read/cache-write/output buckets. The
+  usage API exposes `cache_write_tokens`; the token popover shows a cache-write
+  row when the provider reports one.
+
+### Changed
+- **Session usage semantics** — `turns` counts persisted assistant turns (a
+  user message whose run never produced an assistant row no longer inflates
+  it); `steps` is the model-round count; `avg_ttft_ms` and `tps` are `null` for
+  legacy/workflow timing instead of presenting the old per-turn first-text
+  figure as TTFT. The `SessionUsageResponse` docstring and the user guide
+  document each measure.
+- **Context indicator source** — `GET /chat/session/{id}/context` returns
+  `source` (`provider`, `estimated`, or `none`) and no longer falls back to the
+  cumulative `tokens_in`, which could pin the ring at 100% after a long
+  multi-round turn. The popover names the source and shows an em dash when no
+  measurement exists.
+- **Workflow statistics** — workflow turns report the number of executors
+  actually invoked (not the static graph size) and executor wall time with
+  `timing_model="workflow_executor"`; TTFT/TPS are not derived from them.
+
+### Fixed
+- **Parallel tools no longer make LLM time zero or inflate TPS** — LLM time is
+  the sum of measured model-round durations, not `turn wall − Σ(tool
+  durations)`, so overlapping parallel tool time cannot double-subtract.
+- **Partial cache hits no longer display 100%** — the footer formats
+  cache-hit percentage with enough precision to keep a 99.6% hit below 100%.
+- **Anthropic/OpenAI cache accounting** — cache-read and cache-write tokens
+  are counted on both streaming and non-streaming paths; `tokens_total`,
+  `uncached_input`, and `cache_hit_percent` reconcile.
+- **Sub-agent totals are consistent** — the finally block now folds child
+  usage before snapshotting the persisted row, so the saved turn, usage log,
+  and `message_complete` agree.
+- **Budget-stop wrap-up calls are counted** — the extra tool-less model call
+  adds one round, its wall time, and its tokens instead of disappearing.
+- **Soft-deleted messages still count toward lifetime usage** — usage
+  aggregation includes them; deleting a message no longer rewrites history.
+
+---
+
 ## [3.17.0] — 2026-11-30
 
 ### Added

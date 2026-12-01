@@ -43,6 +43,7 @@ from ..core.config import settings
 from ..core.exceptions import ValidationError, NotFoundError
 from .budget import RunBudget, budget_from_settings, resolve_run_budget
 from .subagent_bus import SubagentBus, register_bus, remove_bus
+from .usage_buckets import usage_buckets
 from .deepseek_patch import contains_dsml, strip_dsml_markers
 from .subagent_events import (
     accumulate_subagent_event,
@@ -53,9 +54,11 @@ from .turn_input import TurnInputPreservingCompaction, user_message_digest
 from ..core.redis import (
     append_temp_message,
     check_stream_cancel,
+    clear_live_usage,
     clear_stream_cancel,
     get_temp_messages,
     get_temp_session,
+    set_live_usage,
     store_follow_up_questions,
 )
 from ..db.orm.messages import Message
@@ -723,23 +726,22 @@ async def _get_messages_for_session(
     db: AsyncSession,
     session_id: str,
     is_temporary: bool,
+    include_deleted: bool = False,
 ) -> list:
-    """Retrieve ordered, non-deleted messages for a session.
+    """Retrieve ordered messages for a session.
 
-    Returns a list of Message ORM objects (DB) or message dicts (Redis).
+    ``include_deleted`` is for lifetime usage aggregation: deleting a message
+    from the transcript must not erase the tokens/turns it already consumed.
+    Temporary sessions are Redis-backed and cannot recover deleted entries.
     """
     if is_temporary:
         raw = await get_temp_messages(session_id)
         return raw or []
     else:
-        result = await db.execute(
-            select(Message)
-            .where(
-                Message.session_id == session_id,
-                Message.is_deleted == False,  # noqa: E712
-            )
-            .order_by(Message.created_at)
-        )
+        stmt = select(Message).where(Message.session_id == session_id)
+        if not include_deleted:
+            stmt = stmt.where(Message.is_deleted == False)  # noqa: E712
+        result = await db.execute(stmt.order_by(Message.created_at))
         return list(result.scalars().all())
 
 
@@ -3542,6 +3544,7 @@ async def _run_agent(
             tool_durations_s=[],
             steps=0,
             cache_hit_tokens=cache_hit,
+            timing_model="none",
             system_prompt_tokens=_estimate_tokens(system_prompt or ""),
             tool_definition_tokens=_estimate_tool_definitions(tools),
             tokens_in=tokens_in,
@@ -4337,14 +4340,6 @@ async def run_agent_stream(
         # ``_handle_streaming_message`` may be rolled back or closed by the
         # outer generator's cleanup, and a tool may have left it in a failed
         # transaction (Issue #634).
-        segments_to_persist = _flush_reasoning_segment(
-            accumulated_segments, accumulated_reasoning
-        )
-        tokens_in = _stream_token_info.get("in", 0) or 0
-        tokens_out = _stream_token_info.get("out", 0) or 0
-        cache_hit_tokens_stream = _stream_token_info.get("cache_hit", 0) or 0
-        metrics_payload: dict | None = _stream_token_info.get("metrics")
-
         # ---- 1/4. Sub-agent drain (best effort — never blocks persistence) --
         try:
             # Issue #574 — fold in any child events that arrived after the
@@ -4364,6 +4359,16 @@ async def run_agent_stream(
                 "Failed to drain sub-agent events on stream close session_id=%s",
                 session_id,
             )
+
+        # Snapshot AFTER the fold, so the persisted row, usage log, and
+        # ``message_complete`` all report the same child-inclusive totals.
+        segments_to_persist = _flush_reasoning_segment(
+            accumulated_segments, accumulated_reasoning
+        )
+        tokens_in = _stream_token_info.get("in", 0) or 0
+        tokens_out = _stream_token_info.get("out", 0) or 0
+        cache_hit_tokens_stream = _stream_token_info.get("cache_hit", 0) or 0
+        metrics_payload: dict | None = _stream_token_info.get("metrics")
 
         # ---- 2/4. Heal a poisoned shared session (Issue #634) ---------------
         await _heal_shared_db_session(db)
@@ -4407,6 +4412,20 @@ async def run_agent_stream(
                 logger.info(
                     "Persisted assistant message %s for session %s (%d chars)",
                     persisted_message_id, session_id, len(accumulated_text),
+                )
+
+        # The persisted row is authoritative now; drop the live overlay so a
+        # subsequent /usage read cannot count this turn twice.
+        if not getattr(settings, "TESTING", False):
+            try:
+                await asyncio.wait_for(
+                    clear_live_usage(session_id), timeout=1.0
+                )
+            except Exception:
+                logger.debug(
+                    "Live usage clear failed for session %s",
+                    session_id,
+                    exc_info=True,
                 )
 
         # ---- 4/4. Usage log + tenant balance (best effort, own session) -----
@@ -4796,6 +4815,31 @@ async def _run_agent_stream(
     stream_last_in = 0
     stream_usage_out = 0
     stream_cache_hit = 0
+    stream_cache_write = 0
+    # Session-statistics v2 — provider-normalized usage is accumulated per
+    # round with latest-sample replacement, then committed at round close.
+    # Keeping the committed/current split lets budget checks see the in-flight
+    # round without double counting a provider that repeats cumulative usage.
+    committed_in = 0
+    committed_out = 0
+    committed_cache_read = 0
+    committed_cache_write = 0
+    round_in = 0
+    round_out = 0
+    round_cache_read = 0
+    round_cache_write = 0
+    # Per-round wall time, first-token latency, and decode time.  A round that
+    # never assembles a message (aborted/idle) counts as a step (``rounds``)
+    # but contributes no timing, matching DSH's cancelled-step behaviour.
+    round_start_s = turn_start_s
+    round_first_token_s: float | None = None
+    round_first_text_s: float | None = None
+    round_out_tokens = 0
+    round_llm_ms = 0
+    round_ttft_ms = 0
+    round_ttft_steps = 0
+    round_decode_ms = 0
+    round_decode_tokens = 0
     usage_seen = False
     warned_steps = False
     warned_tokens = False
@@ -4880,6 +4924,30 @@ async def _run_agent_stream(
         nonlocal last_round, round_text_chars, round_visible_text_chars
         nonlocal round_reasoning_chars, round_tool_activity
         nonlocal round_tool_results, rounds, finish_reason
+        nonlocal round_start_s, round_first_token_s, round_first_text_s
+        nonlocal round_llm_ms, round_ttft_ms
+        nonlocal round_ttft_steps, round_decode_ms, round_decode_tokens
+
+        round_end_s = time.monotonic()
+        # A cancelled/aborted trailing round is a closed step (DSH counts it)
+        # but contributes no partial wall, first-token, or decode time.
+        count_time = round_finish_reason is not None or stream_end == "clean"
+        if count_time and round_start_s is not None:
+            round_llm_ms += max(
+                0, int(round((round_end_s - round_start_s) * 1000))
+            )
+            if round_first_token_s is not None:
+                round_ttft_ms += max(
+                    0, int(round((round_first_token_s - round_start_s) * 1000))
+                )
+                round_ttft_steps += 1
+                if round_out_tokens > 0:
+                    round_decode_ms += max(
+                        0,
+                        int(round((round_end_s - round_first_token_s) * 1000)),
+                    )
+                    round_decode_tokens += round_out_tokens
+
         last_round = {
             "text_chars": round_text_chars,
             "visible_text_chars": round_visible_text_chars,
@@ -4887,16 +4955,127 @@ async def _run_agent_stream(
             "tool_activity": round_tool_activity,
             "tool_results": round_tool_results,
             "finish_reason": round_finish_reason,
+            "llm_ms": int(round((round_end_s - round_start_s) * 1000))
+            if count_time and round_start_s is not None
+            else 0,
+            "first_token_ms": int(
+                round((round_first_token_s - round_start_s) * 1000)
+            )
+            if count_time
+            and round_start_s is not None
+            and round_first_token_s is not None
+            else None,
         }
         rounds += 1
         # Issue #642 — the finish reason belongs to the round that just
         # closed, not to the attempt.
         finish_reason = round_finish_reason
+
+        # Commit this round's normalized usage; the next round starts at zero.
+        _commit_round_usage()
         round_text_chars = 0
         round_visible_text_chars = 0
         round_reasoning_chars = 0
         round_tool_activity = 0
         round_tool_results = 0
+        round_start_s = round_end_s
+        round_first_token_s = None
+        round_first_text_s = None
+
+    def _merge_usage_buckets(buckets: dict) -> None:
+        """Replace this round's usage with the newest provider sample.
+
+        Providers report cumulative snapshots, not deltas: OpenAI and Anthropic
+        repeat the round total, while Anthropic splits input (``message_start``)
+        from output (``message_delta``).  Replacing each non-zero bucket keeps
+        both halves without double counting a repeated total.
+        """
+        nonlocal round_in, round_out, round_cache_read, round_cache_write
+        nonlocal round_out_tokens, stream_usage_in, stream_usage_out
+        nonlocal stream_cache_hit, stream_cache_write
+        nonlocal stream_last_in, stream_first_in
+
+        if buckets["total_input"] > 0:
+            round_in = buckets["total_input"]
+            stream_last_in = round_in
+            if not stream_first_in:
+                stream_first_in = round_in
+        if buckets["output"] > 0:
+            round_out = buckets["output"]
+            round_out_tokens = round_out
+        if buckets["cache_read"] > 0:
+            round_cache_read = buckets["cache_read"]
+        if buckets["cache_write"] > 0:
+            round_cache_write = buckets["cache_write"]
+        stream_usage_in = committed_in + round_in
+        stream_usage_out = committed_out + round_out
+        stream_cache_hit = committed_cache_read + round_cache_read
+        stream_cache_write = committed_cache_write + round_cache_write
+
+    def _commit_round_usage() -> None:
+        """Move the current round's latest usage sample into the totals.
+
+        Also called when a tool-result batch starts the next round: some
+        providers close a round without a finish_reason chunk, and the budget
+        and context-pressure counters must still see each round's prompt.
+        """
+        nonlocal committed_in, committed_out
+        nonlocal committed_cache_read, committed_cache_write
+        nonlocal round_in, round_out, round_cache_read, round_cache_write
+        nonlocal round_out_tokens
+        nonlocal stream_usage_in, stream_usage_out
+        nonlocal stream_cache_hit, stream_cache_write
+
+        committed_in += round_in
+        committed_out += round_out
+        committed_cache_read += round_cache_read
+        committed_cache_write += round_cache_write
+        stream_usage_in = committed_in
+        stream_usage_out = committed_out
+        stream_cache_hit = committed_cache_read
+        stream_cache_write = committed_cache_write
+        round_in = 0
+        round_out = 0
+        round_cache_read = 0
+        round_cache_write = 0
+        round_out_tokens = 0
+
+    async def _publish_live_usage() -> None:
+        """Refresh the in-flight usage overlay; never fail the turn on Redis."""
+        if getattr(settings, "TESTING", False):
+            return
+        payload = {
+            "message_id": message_id,
+            "updated_at": time.time(),
+            "turns": 1,
+            "steps": rounds,
+            "tool_steps": step_index,
+            "tool_calls": tool_calls,
+            "tokens_in": committed_in + round_in,
+            "tokens_out": committed_out + round_out,
+            "cached_input_tokens": committed_cache_read + round_cache_read,
+            "cache_write_tokens": committed_cache_write + round_cache_write,
+            "llm_ms": round_llm_ms,
+            "tool_ms": int(round(sum(tool_durations_s) * 1000)),
+            "ttft_ms": round_ttft_ms,
+            "ttft_steps": round_ttft_steps,
+            "decode_ms": round_decode_ms,
+            "decode_tokens": round_decode_tokens,
+            "timing_model": "round",
+        }
+        try:
+            await asyncio.wait_for(
+                set_live_usage(session_id, payload),
+                timeout=1.0,
+            )
+        except Exception:
+            logger.debug(
+                "Live usage publish failed for session %s",
+                session_id,
+                exc_info=True,
+            )
+
+    await _publish_live_usage()
 
     while True:
         attempt += 1
@@ -5017,32 +5196,31 @@ async def _run_agent_stream(
             for content in update.contents:
                 if getattr(content, "type", None) != "usage":
                     continue
-                in_tokens, out_tokens, cache_tokens = _usage_token_fields(
-                    getattr(content, "usage_details", None)
+                buckets = usage_buckets(
+                    getattr(content, "usage_details", None),
+                    provider=getattr(model, "provider", None),
                 )
-                stream_usage_in += in_tokens
-                if in_tokens:
-                    stream_last_in = in_tokens
-                stream_usage_out += out_tokens
-                stream_cache_hit += cache_tokens
+                if buckets is None:
+                    continue
+                _merge_usage_buckets(buckets)
                 update_usage_seen = True
             if not update_usage_seen:
                 # Some clients attach usage directly to the update instead of
                 # emitting a usage content.  Never count both shapes.
-                in_tokens, out_tokens, cache_tokens = _usage_token_fields(
-                    getattr(update, "usage_details", None)
+                buckets = usage_buckets(
+                    getattr(update, "usage_details", None),
+                    provider=getattr(model, "provider", None),
                 )
-                if in_tokens or out_tokens or cache_tokens:
-                    stream_usage_in += in_tokens
-                    if in_tokens:
-                        stream_last_in = in_tokens
-                    stream_usage_out += out_tokens
-                    stream_cache_hit += cache_tokens
+                if buckets is not None and (
+                    buckets["total_input"]
+                    or buckets["output"]
+                    or buckets["cache_read"]
+                    or buckets["cache_write"]
+                ):
+                    _merge_usage_buckets(buckets)
                     update_usage_seen = True
             if update_usage_seen:
                 usage_seen = True
-                if in_tokens and not stream_first_in:
-                    stream_first_in = in_tokens
 
             # Issue #653 — cumulative context pressure is independent of the
             # ``max_input_tokens`` budget dimension: with the default ``0``
@@ -5118,8 +5296,13 @@ async def _run_agent_stream(
                         # Issue #645 — text means the model is generating again,
                         # not waiting on tool results.
                         awaiting_tool_results = False
+                        _now = time.monotonic()
+                        if round_first_token_s is None:
+                            round_first_token_s = _now
+                        if round_first_text_s is None:
+                            round_first_text_s = _now
                         if first_token_at_s is None:
-                            first_token_at_s = time.monotonic()
+                            first_token_at_s = _now
                         yield _sse_event("token", {
                             "delta": delta,
                         }, session_id=session_id, message_id=message_id)
@@ -5139,11 +5322,15 @@ async def _run_agent_stream(
                             delta = strip_dsml_markers(delta)
                     if delta:
                         round_reasoning_chars += len(delta)
+                        if round_first_token_s is None:
+                            round_first_token_s = time.monotonic()
                         yield _sse_event("reasoning_token", {
                             "delta": delta,
                         }, session_id=session_id, message_id=message_id)
                 elif content_type in ("function_call", "tool_call"):
                     round_tool_activity += 1
+                    if round_first_token_s is None:
+                        round_first_token_s = time.monotonic()
                     # Issue #645 — from here until the results arrive the
                     # stream is expected to be silent while MAF executes the
                     # batch, so the longer tool-phase budget applies.
@@ -5261,6 +5448,7 @@ async def _run_agent_stream(
                 if update_finish_reason == "tool_calls":
                     awaiting_tool_results = True
                 _close_round(update_finish_reason)
+                await _publish_live_usage()
 
             # ── Step completion (Issue #447 — parallel batches count as 1) ──
             # Issue #579 — this block MUST sit outside the per-content loop so it
@@ -5270,6 +5458,15 @@ async def _run_agent_stream(
             # nothing: steps were double-counted and the run continued to MAF's own
             # 40-iteration limit.
             if func_results_in_update:
+                # The next model round starts after this batch's results land;
+                # the tool-execution time belongs to tool time, not the next
+                # round's LLM wall time.  Commit any usage that arrived in the
+                # same update (some providers do not send finish_reason).
+                _commit_round_usage()
+                round_start_s = time.monotonic()
+                round_first_token_s = None
+                round_first_text_s = None
+                round_out_tokens = 0
                 step_index += 1
                 step_payload: dict = {
                     "step_index": step_index,
@@ -5280,6 +5477,7 @@ async def _run_agent_stream(
                     step_payload["batch_size"] = len(func_results_in_update)
                 yield _sse_event("step_complete", step_payload,
                                  session_id=session_id, message_id=message_id)
+                await _publish_live_usage()
 
                 # ── Step budget: warn at 60 %, stop at 100 % (Issue #595) ──
                 if not warned_steps and step_index >= step_warn_at:
@@ -5438,6 +5636,7 @@ async def _run_agent_stream(
             or last_round is None
         ):
             _close_round(None)
+            await _publish_live_usage()
 
         # Issue #639 — a round with no text and no tool call is a diagnostic
         # event in its own right: record which model did it, why the provider
@@ -5588,6 +5787,7 @@ async def _run_agent_stream(
     if stop_reason is not None:
         if first_token_at_s is None:
             first_token_at_s = time.monotonic()
+        wrapup_usage: dict = {}
         wrapup_text = await _generate_stop_wrapup(
             model_client=model_client,
             system_prompt=system_prompt,
@@ -5601,7 +5801,28 @@ async def _run_agent_stream(
             # Issue #661 — the wrap-up must describe the user's request, not
             # the first 2,000 characters of the contextualized prompt.
             original_request=original_user_message,
+            usage_out=wrapup_usage,
         )
+        # The wrap-up is a real model call: count it as one more round and add
+        # its wall time and tokens.  It has no first-token/decode timestamps
+        # (the call is non-streaming), so it must not enter the TTFT/TPS
+        # averages; its output still belongs in the token totals.
+        if wrapup_usage:
+            wrap_in = int(wrapup_usage.get("total_input", 0) or 0)
+            wrap_out = int(wrapup_usage.get("output", 0) or 0)
+            wrap_read = int(wrapup_usage.get("cache_read", 0) or 0)
+            wrap_write = int(wrapup_usage.get("cache_write", 0) or 0)
+            committed_in += wrap_in
+            committed_out += wrap_out
+            committed_cache_read += wrap_read
+            committed_cache_write += wrap_write
+            stream_usage_in = committed_in
+            stream_usage_out = committed_out
+            stream_cache_hit = committed_cache_read
+            stream_cache_write = committed_cache_write
+            round_llm_ms += int(wrapup_usage.get("duration_ms", 0) or 0)
+            rounds += 1
+            usage_seen = True
         # The budget footer is deterministic so the final message always
         # states the budget and the consumed amount, even when the model
         # authored the conclusion (Issue #595).
@@ -5630,6 +5851,7 @@ async def _run_agent_stream(
         token_counts["last_in"] = stream_last_in
         token_counts["out"] = stream_usage_out
         token_counts["cache_hit"] = stream_cache_hit
+        token_counts["cache_write"] = stream_cache_write
         token_counts["tool_calls"] = tool_calls
         token_counts["budget"] = budget.to_dict()
         token_counts["budget_exceeded"] = budget_exceeded
@@ -5663,11 +5885,32 @@ async def _run_agent_stream(
                 "Token extraction for session %s: final type=%s, usage=%s",
                 session_id, type(final).__name__, usage,
             )
-            if usage and isinstance(usage, dict) and attempt == 1:
-                in_tokens, out_tokens, cache_hit = _usage_token_fields(usage)
-                token_counts["in"] = in_tokens
-                token_counts["out"] = out_tokens
-                token_counts["cache_hit"] = cache_hit
+            # Streamed usage is authoritative for a multi-round turn: the final
+            # response's usage_details aggregates every round, so replacing the
+            # streamed totals with it would double count.  Use it only when the
+            # provider never streamed a usage sample.
+            if (
+                usage
+                and isinstance(usage, dict)
+                and not usage_seen
+            ):
+                buckets = usage_buckets(
+                    usage, provider=getattr(model, "provider", None)
+                )
+                if buckets is not None:
+                    token_counts["in"] = buckets["total_input"]
+                    token_counts["out"] = buckets["output"]
+                    token_counts["cache_hit"] = buckets["cache_read"]
+                    token_counts["cache_write"] = buckets["cache_write"]
+                    # Keep the metrics' cumulative counter and live view in
+                    # step with the fallback totals.
+                    stream_usage_in = buckets["total_input"]
+                    stream_usage_out = buckets["output"]
+                    stream_cache_hit = buckets["cache_read"]
+                    stream_cache_write = buckets["cache_write"]
+                    if buckets["total_input"] > 0:
+                        token_counts["last_in"] = buckets["total_input"]
+                        stream_last_in = buckets["total_input"]
 
         # Hand off timing/metrics to the caller via token_counts["metrics"].
         if token_counts is not None:
@@ -5678,6 +5921,13 @@ async def _run_agent_stream(
                 tool_durations_s=tool_durations_s,
                 steps=step_index,
                 cache_hit_tokens=token_counts.get("cache_hit", 0) or 0,
+                cache_write_tokens=token_counts.get("cache_write", 0) or 0,
+                round_llm_ms=round_llm_ms,
+                round_ttft_ms=round_ttft_ms,
+                round_ttft_steps=round_ttft_steps,
+                round_decode_ms=round_decode_ms,
+                round_decode_tokens=round_decode_tokens,
+                timing_model="round",
                 system_prompt_tokens=_estimate_tokens(system_prompt or ""),
                 tool_definition_tokens=_estimate_tool_definitions(tools),
                 tokens_in=token_counts.get("in", 0) or 0,
@@ -5714,6 +5964,7 @@ async def _run_agent_stream(
                     "input_token_count": token_counts.get("in", 0) or 0,
                     "output_token_count": token_counts.get("out", 0) or 0,
                     "cache_read_input_token_count": token_counts.get("cache_hit", 0) or 0,
+                    "cache_write_input_token_count": token_counts.get("cache_write", 0) or 0,
                 },
                 reasoning_only_retried=reasoning_only_retried,
                 # Issue #661 — the digest is of ``user_message``, which is the
@@ -5898,41 +6149,26 @@ def _diagnostic_events(
 # ---------------------------------------------------------------------------
 
 
-def _usage_token_fields(usage: Any) -> tuple[int, int, int]:
-    """Extract ``(input, output, cache_read)`` from MAF ``usage_details``.
+def _usage_token_fields(
+    usage: Any,
+    provider: str | None = None,
+) -> tuple[int, int, int]:
+    """Extract normalized ``(total_input, output, cache_read)`` from usage.
 
     Returns zeros for anything that is not a mapping so MagicMock stream
-    objects in tests (and providers without usage) never raise.  Cache-hit
-    keys mirror ``_extract_token_counts``: MAF 1.19.0+ uses
-    ``cache_read_input_token_count``; older/provider-specific payloads use
-    ``prompt/cached_tokens``, ``cache_read_input_tokens``,
-    ``prompt_tokens_details.cached_tokens`` or ``cached_tokens``.
+    objects in tests (and providers without usage) never raise.  Provider
+    differences (Anthropic's cache-qualified keys and its input that excludes
+    cache traffic, OpenAI's cached subset, MAF's standard keys) are resolved by
+    :func:`usage_buckets`; this wrapper preserves the historical tuple shape.
     """
-    if not isinstance(usage, dict):
+    buckets = usage_buckets(usage, provider=provider)
+    if buckets is None:
         return 0, 0, 0
-
-    def _as_int(value: Any) -> int:
-        try:
-            if isinstance(value, bool):
-                return 0
-            return max(0, int(value or 0))
-        except (TypeError, ValueError):
-            return 0
-
-    input_tokens = _as_int(usage.get("input_token_count"))
-    output_tokens = _as_int(usage.get("output_token_count"))
-    cache_hit = _as_int(usage.get("cache_read_input_token_count"))
-    if cache_hit == 0:
-        cache_hit = _as_int(usage.get("prompt/cached_tokens"))
-    if cache_hit == 0:
-        cache_hit = _as_int(usage.get("cache_read_input_tokens"))
-    if cache_hit == 0:
-        details = usage.get("prompt_tokens_details", {})
-        if isinstance(details, dict):
-            cache_hit = _as_int(details.get("cached_tokens"))
-    if cache_hit == 0:
-        cache_hit = _as_int(usage.get("cached_tokens"))
-    return input_tokens, output_tokens, cache_hit
+    return (
+        buckets["total_input"],
+        buckets["output"],
+        buckets["cache_read"],
+    )
 
 
 def _budget_warn_threshold(limit: int, warn_ratio: float) -> int:
@@ -6421,6 +6657,7 @@ async def _generate_stop_wrapup(
     tool_calls: int = 0,
     input_tokens: int = 0,
     original_request: str | None = None,
+    usage_out: dict | None = None,
 ) -> str:
     """Issue #579 — model-authored conclusion when the loop stops early.
 
@@ -6532,6 +6769,7 @@ async def _generate_stop_wrapup(
         wrapup_timeout = float(
             getattr(settings, "AGENT_WRAPUP_TIMEOUT_SECONDS", 0) or 60.0
         )
+        wrapup_started_s = time.monotonic()
         response = await asyncio.wait_for(
             model_client.get_response(
                 messages=[
@@ -6545,6 +6783,13 @@ async def _generate_stop_wrapup(
             ),
             timeout=max(1.0, wrapup_timeout),
         )
+        if usage_out is not None:
+            buckets = usage_buckets(getattr(response, "usage_details", None))
+            if buckets is not None:
+                usage_out.update(buckets)
+                usage_out["duration_ms"] = int(
+                    round((time.monotonic() - wrapup_started_s) * 1000)
+                )
         text = (response.messages[-1].text or "").strip()
         if text:
             conclusion = "\n\n" + text
@@ -6596,6 +6841,13 @@ def _compute_turn_metrics(
     tool_durations_s: list[float],
     steps: int,
     cache_hit_tokens: int,
+    cache_write_tokens: int = 0,
+    round_llm_ms: int | None = None,
+    round_ttft_ms: int = 0,
+    round_ttft_steps: int = 0,
+    round_decode_ms: int = 0,
+    round_decode_tokens: int = 0,
+    timing_model: str = "turn",
     system_prompt_tokens: int,
     tool_definition_tokens: int,
     tokens_in: int,
@@ -6686,6 +6938,16 @@ def _compute_turn_metrics(
     (``None`` when the caller cannot measure it).  It drives the message
     share of the breakdown, while ``tokens_in`` keeps the cumulative total
     for billing.
+
+    Session-statistics v2 — the streaming caller also supplies per-round
+    aggregates.  ``model_llm_ms`` is the sum of measured model-round wall time,
+    ``model_ttft_ms``/``model_ttft_steps`` accumulate first-token latency,
+    ``decode_ms``/``decode_tokens`` cover the decode-only TPS denominator, and
+    ``timing_model`` names the source (``round``, ``workflow_executor``, or
+    ``turn`` for legacy).  ``llm_ms`` and ``ttft_ms`` keep their historical
+    turn-based meaning for old readers and old messages.  ``tokens_in`` is the
+    provider-normalized total prompt, so ``uncached_input_tokens`` is simply
+    ``tokens_in - cache_hit_tokens - cache_write_tokens``.
     """
     tool_ms = int(round(sum(tool_durations_s) * 1000))
     turn_wall_ms = int(round((turn_end_s - turn_start_s) * 1000))
@@ -6716,6 +6978,23 @@ def _compute_turn_metrics(
         if (last_input_tokens or 0) > 0 and (first_input_tokens or 0) > 0
         else None
     )
+    # Provider-normalized buckets and the v2 timing aggregates.  The legacy
+    # ``llm_ms``/``ttft_ms`` above stay untouched for old readers.
+    normalized_meta: dict[str, Any] = {
+        "cache_write_tokens": cache_write_tokens,
+        "uncached_input_tokens": max(
+            0, tokens_in - cache_hit_tokens - cache_write_tokens
+        ),
+        "timing_model": timing_model,
+    }
+    if round_llm_ms is not None:
+        normalized_meta.update({
+            "model_llm_ms": round_llm_ms,
+            "model_ttft_ms": round_ttft_ms,
+            "model_ttft_steps": round_ttft_steps,
+            "decode_ms": round_decode_ms,
+            "decode_tokens": round_decode_tokens,
+        })
     budget_meta = {
         # Issue #595 — per-turn tool/token telemetry persisted with the
         # message so it is available without exporting the session.
@@ -6773,6 +7052,7 @@ def _compute_turn_metrics(
             "messages_tokens": None,
             "last_input_tokens": None,
             **budget_meta,
+            **normalized_meta,
             **turn_input_meta,
             "context_compacted": bool(context_compacted),
             "stream_error": stream_error,
@@ -6792,6 +7072,7 @@ def _compute_turn_metrics(
         "messages_tokens": messages_tokens,
         "last_input_tokens": last_in,
         **budget_meta,
+        **normalized_meta,
         **turn_input_meta,
         "context_compacted": bool(context_compacted),
         "stream_error": stream_error,
@@ -7422,7 +7703,10 @@ def _extract_token_counts(result: Any) -> tuple[int, int, int]:
     """Best-effort extraction of token counts from a MAF response.
 
     Returns:
-        A tuple of (tokens_in, tokens_out, cache_hit_tokens), defaulting to (0, 0, 0).
+        A tuple of (tokens_in, tokens_out, cache_hit_tokens), defaulting to
+        (0, 0, 0).  ``tokens_in`` is the provider-normalized total prompt
+        (uncached + cache read + cache write) so it can be priced and summed
+        across providers without double counting.
     """
     try:
         usage = getattr(result, "usage_details", None)
@@ -7430,22 +7714,13 @@ def _extract_token_counts(result: Any) -> tuple[int, int, int]:
             # Some MAF versions attach usage_details inside a dict
             if isinstance(result, dict) and "usage_details" in result:
                 usage = result["usage_details"]
-        if usage and isinstance(usage, dict):
-            tokens_in = usage.get("input_token_count", 0) or 0
-            tokens_out = usage.get("output_token_count", 0) or 0
-            # MAF 1.19.0+: primary key is cache_read_input_token_count
-            cache_hit = usage.get("cache_read_input_token_count", 0) or 0
-            if cache_hit == 0:
-                cache_hit = usage.get("prompt/cached_tokens", 0) or 0
-            if cache_hit == 0:
-                cache_hit = usage.get("cache_read_input_tokens", 0) or 0
-            if cache_hit == 0:
-                details = usage.get("prompt_tokens_details", {})
-                if isinstance(details, dict):
-                    cache_hit = details.get("cached_tokens", 0) or 0
-            if cache_hit == 0:
-                cache_hit = usage.get("cached_tokens", 0) or 0
-            return tokens_in, tokens_out, cache_hit
+        buckets = usage_buckets(usage)
+        if buckets is not None:
+            return (
+                buckets["total_input"],
+                buckets["output"],
+                buckets["cache_read"],
+            )
     except Exception:
         pass
     return 0, 0, 0

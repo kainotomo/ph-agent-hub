@@ -40,12 +40,47 @@ export function formatDuration(ms: number | null | undefined): string {
 
 export function formatTps(n: number | null | undefined): string {
   if (n == null) return EM_DASH;
-  return Math.round(n) + " tok/s";
+  // DSH keeps one decimal below 10 tok/s and an integer from 10 up.
+  return (n >= 10 ? Math.round(n) : Math.round(n * 10) / 10) + " tok/s";
 }
 
 export function formatPercent(n: number | null | undefined): string {
   if (n == null) return EM_DASH;
   return Math.round(n) + "%";
+}
+
+/**
+ * Cache-hit share without rounding a partial hit to 100%.
+ *
+ * A session at 99.6% must not read as "100%" — that hides a real cache miss.
+ * Mirrors DSH: an integer percentage while it stays below 100, then just
+ * enough decimal places for the rounded value to remain below 100.
+ *
+ * @param cacheReadTokens - prompt tokens served from cache.
+ * @param promptTokens - total prompt-side tokens (cached + uncached + writes).
+ * @returns display string including "%", or "—" without usable prompt data.
+ */
+export function formatCacheHitPercent(
+  cacheReadTokens: number | null | undefined,
+  promptTokens: number | null | undefined,
+): string {
+  if (promptTokens == null || promptTokens <= 0 || cacheReadTokens == null) {
+    return EM_DASH;
+  }
+  const cached = Math.max(0, Math.min(cacheReadTokens, promptTokens));
+  if (cached === promptTokens) return "100%";
+
+  const exact = (cached / promptTokens) * 100;
+  const whole = Math.round(exact);
+  if (whole < 100) return `${whole}%`;
+
+  for (let places = 1; places <= 6; places += 1) {
+    const factor = 10 ** places;
+    const rounded = Math.round(exact * factor) / factor;
+    if (rounded < 100) return `${rounded.toFixed(places)}%`;
+  }
+  // The ratio is within 1e-6 of 100 but not exact; do not claim 100%.
+  return "99.999999%";
 }
 
 /**

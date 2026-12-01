@@ -1164,7 +1164,11 @@ export const ChatWindow = React.memo(function ChatWindow({
             appendToolResult(prev, data as { tool_name?: string; tool_call_id?: string; success?: boolean; result_summary?: unknown; batch_id?: string })
           );
         },
-        onStepComplete: () => { /* No UI update needed */ },
+        onStepComplete: () => {
+          // Refresh the footer immediately instead of waiting for the 3s poll;
+          // the backend's live overlay has the in-flight round by now.
+          queryClient.invalidateQueries({ queryKey: ["sessionUsage", sessionId] });
+        },
         onFollowUpQuestions: (questions: string[]) => {
           setFollowUpQuestions(questions);
         },

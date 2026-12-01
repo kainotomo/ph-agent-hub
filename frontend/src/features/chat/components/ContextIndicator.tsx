@@ -157,26 +157,48 @@ export const ContextIndicator = React.memo(function ContextIndicator({ sessionId
     );
   }
 
-  // Normal state
-  const rawPct = Math.min(percentage ?? 0, 100);
+  // Normal state.  "none" means no provider sample and nothing worth
+  // estimating: show an em dash rather than a false 0% ring.
+  // Older backends omit `source`; a present percentage still means a real
+  // measurement, so keep the ring readable during a rolling deploy.
+  const source =
+    data?.source ?? (data && percentage != null ? "provider" : "none");
+  const hasMeasurement = source !== "none" && percentage != null;
+  const rawPct = hasMeasurement ? Math.min(percentage!, 100) : 0;
   const band = bandForPercentage(rawPct);
   const arcColor = arcColorForBand(band);
-  const labelPct = Math.round(rawPct);
+  const labelPct = hasMeasurement ? Math.round(rawPct) : null;
 
   // Build aria-label with exact figures
-  const ariaLabel = `Context window: ${labelPct}% used, ${formatTokenCount(tokensUsed)} of ${formatTokenCount(contextLength!)} tokens. Opens context details and compaction.`;
+  const ariaLabel =
+    hasMeasurement && labelPct != null
+      ? `Context window: ${labelPct}% used, ${formatTokenCount(tokensUsed)} of ${formatTokenCount(contextLength!)} tokens. Opens context details and compaction.`
+      : "Context window: no measurement yet. Opens context details and compaction.";
 
   // Popover content
   const popoverContent = (
     <div style={{ minWidth: 200 }}>
       <Text style={{ fontSize: 13, fontWeight: 600, display: "block", marginBottom: 2 }}>
-        {Math.round(percentage ?? 0)}%
+        {labelPct != null ? `${labelPct}%` : "\u2014"}
       </Text>
       <Text style={{ fontSize: 11, color: "#8c8c8c", display: "block", marginBottom: 8 }}>
-        of context used
+        {hasMeasurement ? "of context used" : "no context measurement yet"}
       </Text>
-      <Text style={{ fontSize: 12, display: "block", marginBottom: 8 }}>
-        {formatTokensApprox(tokensUsed)} / {formatTokensCompact(contextLength!)} in context
+      <Text style={{ fontSize: 12, display: "block", marginBottom: 4 }}>
+        {hasMeasurement
+          ? `${formatTokensApprox(tokensUsed)} / ${formatTokensCompact(contextLength!)} in context`
+          : "\u2014"}
+      </Text>
+      <Text
+        data-testid="context-source"
+        type="secondary"
+        style={{ fontSize: 11, display: "block", marginBottom: 8 }}
+      >
+        {source === "provider"
+          ? "Source: provider-reported prompt size"
+          : source === "estimated"
+            ? "Source: estimated from the conversation"
+            : "Source: unavailable"}
       </Text>
       <Divider style={{ margin: "8px 0" }} />
       {(data?.system_prompt_tokens ?? data?.tool_definition_tokens ?? data?.messages_tokens) != null && (
@@ -252,7 +274,7 @@ export const ContextIndicator = React.memo(function ContextIndicator({ sessionId
             <span
               data-testid="context-indicator-label"
               style={{
-                fontSize: labelPct >= 100 ? 9 : 10,
+                fontSize: labelPct != null && labelPct >= 100 ? 9 : 10,
                 lineHeight: 1,
                 fontWeight: 600,
                 whiteSpace: "nowrap",
@@ -260,12 +282,12 @@ export const ContextIndicator = React.memo(function ContextIndicator({ sessionId
                 color: band === "critical" ? "#d4380d" : "#434343",
               }}
             >
-              {labelPct}%
+              {labelPct != null ? `${labelPct}%` : "\u2014"}
             </span>
           )}
           aria-hidden="true"
         />
-        {band === "critical" && (
+        {hasMeasurement && band === "critical" && (
           <WarningOutlined data-testid="context-indicator-warning" style={{ fontSize: 12, color: "#d4380d" }} />
         )}
       </Button>

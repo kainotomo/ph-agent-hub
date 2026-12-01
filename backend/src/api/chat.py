@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -54,6 +55,7 @@ from ..core.redis import (
     check_stream_cancel,
     clear_stream_cancel,
     delete_temp_session,
+    get_live_usage,
     get_temp_messages,
     get_temp_session,
     store_temp_session,
@@ -4337,19 +4339,21 @@ async def get_follow_up_questions(
 class SessionContextResponse(BaseModel):
     """Context window usage for a session.
 
-    Uses the size of the turn's final prompt (the metrics part's
-    ``last_input_tokens``, Issue #627), falling back to the most recent
-    assistant message's provider-reported ``tokens_in`` for messages
-    recorded before that field existed.  context_length comes from the model.
+    ``source`` names where ``tokens_used`` came from: the latest provider
+    ``last_input_tokens`` (``provider``), a text estimate after compaction or
+    when no provider measurement exists (``estimated``), or no usable data
+    (``none``).  The cumulative ``tokens_in`` fallback was removed in 3.18.0
+    because a long multi-round turn could pin the ring at 100%.
     """
     tokens_used: int = 0
     context_length: int | None = None
     percentage: float | None = None
-    """Computed percentage (0.0–100.0), or None if context_length is unknown."""
-    # NEW: breakdown from the most recent assistant message's metrics part
+    """Computed percentage (0.0–100.0), or None if it cannot be derived."""
+    # Breakdown from the most recent assistant message's metrics part
     system_prompt_tokens: int | None = None
     tool_definition_tokens: int | None = None
     messages_tokens: int | None = None
+    source: str = "none"
 
 
 @router.get(
@@ -4363,12 +4367,11 @@ async def get_session_context(
 ):
     """Get context window usage for a session.
 
-    Returns the most recent provider-reported token count and the
-    session's model context length, so the UI can render a progress
-    indicator.  Uses the size of the turn's final prompt (the metrics
-    part's ``last_input_tokens``, Issue #627), falling back to the
-    most recent assistant message's provider-reported ``tokens_in``
-    for messages recorded before that field existed.
+    Uses the size of the turn's final prompt (the metrics part's
+    ``last_input_tokens``, Issue #627) when it is available and the session
+    has not been compacted.  After compaction — or for messages recorded
+    before that field existed — returns a text estimate instead of the
+    cumulative ``tokens_in``, and reports which source was used.
     """
     data = await _load_session(db, session_id)
     await _require_session_owner(data, current_user)
@@ -4421,51 +4424,47 @@ async def get_session_context(
                     break
         break
 
-    if has_summarized:
-        # After summarization, the actual context is: summary + recent messages.
-        # Estimate the current tokens by summing the summary system message
-        # and all non-summarized messages.
-        tokens_used = 0
+    last_input_tokens = (
+        metrics_part.get("last_input_tokens") if metrics_part else None
+    )
+    source = "none"
+    tokens_used = 0
+
+    if (
+        not has_summarized
+        and isinstance(last_input_tokens, int)
+        and last_input_tokens > 0
+    ):
+        # Provider-reported size of the turn's final prompt.
+        tokens_used = last_input_tokens
+        source = "provider"
+    else:
+        # After compaction (or when no provider sample exists) the stored
+        # transcript is the only thing we can price.  Include the summary and
+        # every non-summarized message; when nothing is summarized this is
+        # simply every message.
         for msg in all_messages:
             sender = _msg_get(msg, "sender", "")
             is_summarized = _msg_get(msg, "summarized", False)
-
-            # Include system messages (the summary) and non-summarized messages
             if sender == "system" or not is_summarized:
                 text = _extract_message_text(_msg_get(msg, "content"))
                 tokens_used += _estimate_tokens(text)
-    else:
-        # No summarization — the ring shows the size of the turn's final
-        # prompt, not its cumulative billing across every model call
-        # (Issue #627).  Messages stored before ``last_input_tokens`` existed
-        # keep the previous cumulative behaviour.
-        orm_tokens_in = 0
-        for msg in reversed(all_messages):
-            sender = _msg_get(msg, "sender", "")
-            if sender != "assistant":
-                continue
-            stored = _msg_get(msg, "tokens_in", None)
-            if stored is not None and stored > 0:
-                orm_tokens_in = stored
-            break
+        if tokens_used > 0:
+            source = "estimated"
 
-        last_input_tokens = (
-            metrics_part.get("last_input_tokens") if metrics_part else None
-        )
-        if isinstance(last_input_tokens, int) and last_input_tokens > 0:
-            tokens_used = last_input_tokens
-        else:
-            tokens_used = orm_tokens_in
-
-    # Compute percentage
     percentage: float | None = None
-    if context_length is not None and context_length > 0:
-        percentage = round(tokens_used / context_length * 100, 1)
+    if (
+        source != "none"
+        and context_length is not None
+        and context_length > 0
+    ):
+        percentage = round(
+            min(100.0, tokens_used / context_length * 100), 1
+        )
 
-    # Breakdown from the most recent assistant message's metrics part.  When
-    # the final prompt is known, derive the message share from it so the rows
-    # add up to the displayed total (Issue #627); legacy parts keep the stored
-    # value.
+    # Breakdown from the most recent assistant message's metrics part.  The
+    # stored system/tools figures are heuristic; the message share is the
+    # residual so the rows add up to the displayed total.
     system_prompt_tokens: int | None = None
     tool_definition_tokens: int | None = None
     messages_tokens: int | None = None
@@ -4473,12 +4472,12 @@ async def get_session_context(
         system_prompt_tokens = metrics_part.get("system_prompt_tokens")
         tool_definition_tokens = metrics_part.get("tool_definition_tokens")
         messages_tokens = metrics_part.get("messages_tokens")
-        part_last_input = metrics_part.get("last_input_tokens")
         if (
-            not has_summarized
-            and isinstance(part_last_input, int)
-            and part_last_input > 0
-            and (system_prompt_tokens is not None or tool_definition_tokens is not None)
+            source == "provider"
+            and (
+                system_prompt_tokens is not None
+                or tool_definition_tokens is not None
+            )
         ):
             messages_tokens = max(
                 0,
@@ -4494,6 +4493,7 @@ async def get_session_context(
         system_prompt_tokens=system_prompt_tokens,
         tool_definition_tokens=tool_definition_tokens,
         messages_tokens=messages_tokens,
+        source=source,
     )
 
 
@@ -4502,21 +4502,209 @@ async def get_session_context(
 # =============================================================================
 
 
+def _aggregate_session_usage(
+    all_messages: list,
+    live: dict | None,
+) -> dict[str, Any]:
+    """Fold persisted assistant metrics and the in-flight overlay.
+
+    ``turns`` is the number of persisted assistant messages; ``steps`` is the
+    sum of model rounds (falling back to tool batches for legacy rows).  Timing
+    is summed only when its source is known, so a non-streaming
+    (``timing_model="none"``) turn contributes tokens but no fake latency.
+
+    The live overlay is ignored when its ``message_id`` is already persisted
+    (the race between the assistant-row commit and the key deletion) or when it
+    is older than 15 minutes (a crashed runner's TTL has not expired yet).
+    """
+    assistant_count = 0
+    tool_steps = 0
+    round_steps = 0
+    rounds_seen = False
+    tool_calls = 0
+    budget_exceeded_turns = 0
+    tokens_in = 0
+    tokens_out = 0
+    cached_input_tokens = 0
+    cache_write_tokens = 0
+    legacy_llm_ms = 0
+    model_llm_ms = 0
+    tool_time_ms = 0
+    model_ttft_ms = 0
+    model_ttft_steps = 0
+    decode_ms = 0
+    decode_tokens = 0
+    has_timing_data = False
+    cache_data_seen = False
+    timing_sources: set[str] = set()
+
+    for msg in all_messages:
+        sender = _msg_get(msg, "sender", "")
+        if sender == "assistant":
+            assistant_count += 1
+
+        orm_ti = _msg_get(msg, "tokens_in", None)
+        if orm_ti is not None:
+            tokens_in += int(orm_ti or 0)
+        orm_to = _msg_get(msg, "tokens_out", None)
+        if orm_to is not None:
+            tokens_out += int(orm_to or 0)
+
+        content = _msg_get(msg, "content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "metrics":
+                continue
+
+            step_count = part.get("steps")
+            if step_count is not None:
+                tool_steps += int(step_count or 0)
+            if "rounds" in part and part.get("rounds") is not None:
+                rounds_seen = True
+                round_steps += int(part.get("rounds") or 0)
+
+            tc = part.get("tool_calls")
+            if tc is not None:
+                tool_calls += int(tc or 0)
+            if part.get("budget_exceeded"):
+                budget_exceeded_turns += 1
+
+            cache_read = part.get("cache_hit_tokens")
+            if cache_read is not None:
+                cached_input_tokens += int(cache_read or 0)
+                cache_data_seen = True
+            cache_write = part.get("cache_write_tokens")
+            if cache_write is not None:
+                cache_write_tokens += int(cache_write or 0)
+
+            source = part.get("timing_model") or "turn"
+            model_llm = part.get("model_llm_ms")
+            if model_llm is not None:
+                model_llm_ms += int(model_llm or 0)
+                has_timing_data = True
+                timing_sources.add("round")
+                ttft_total = part.get("model_ttft_ms")
+                ttft_steps = part.get("model_ttft_steps")
+                if ttft_total is not None and ttft_steps:
+                    model_ttft_ms += int(ttft_total or 0)
+                    model_ttft_steps += int(ttft_steps or 0)
+                part_decode_ms = part.get("decode_ms")
+                if part_decode_ms is not None:
+                    decode_ms += int(part_decode_ms or 0)
+                part_decode_tokens = part.get("decode_tokens")
+                if part_decode_tokens is not None:
+                    decode_tokens += int(part_decode_tokens or 0)
+            elif source != "none":
+                legacy_llm = part.get("llm_ms")
+                if legacy_llm is not None:
+                    legacy_llm_ms += int(legacy_llm or 0)
+                    has_timing_data = True
+                    timing_sources.add(source)
+
+            tool_ms = part.get("tool_ms")
+            if tool_ms is not None:
+                tool_time_ms += int(tool_ms or 0)
+                if source != "none":
+                    has_timing_data = True
+                    timing_sources.add(source)
+
+    # Merge the in-flight turn unless the persisted row already exists.
+    if isinstance(live, dict):
+        live_message_id = live.get("message_id")
+        persisted_ids = {_msg_get(m, "id") for m in all_messages}
+        try:
+            fresh = float(live.get("updated_at") or 0) >= time.time() - 900
+        except (TypeError, ValueError):
+            fresh = False
+        if live_message_id and live_message_id not in persisted_ids and fresh:
+            assistant_count += int(live.get("turns") or 1)
+            round_steps += int(live.get("steps") or 0)
+            rounds_seen = True
+            tool_steps += int(live.get("tool_steps") or 0)
+            tool_calls += int(live.get("tool_calls") or 0)
+            tokens_in += int(live.get("tokens_in") or 0)
+            tokens_out += int(live.get("tokens_out") or 0)
+            cached_input_tokens += int(live.get("cached_input_tokens") or 0)
+            cache_write_tokens += int(live.get("cache_write_tokens") or 0)
+            cache_data_seen = True
+            model_llm_ms += int(live.get("llm_ms") or 0)
+            tool_time_ms += int(live.get("tool_ms") or 0)
+            model_ttft_ms += int(live.get("ttft_ms") or 0)
+            model_ttft_steps += int(live.get("ttft_steps") or 0)
+            decode_ms += int(live.get("decode_ms") or 0)
+            decode_tokens += int(live.get("decode_tokens") or 0)
+            has_timing_data = True
+            timing_sources.add("round")
+
+    # A user message whose run never produced an assistant row is not a turn:
+    # DSH counts turns with a closed step, and the assistant row is PH's
+    # durable evidence that a turn actually ran.
+    turns = assistant_count
+    steps = round_steps if rounds_seen else tool_steps
+    tokens_total = tokens_in + tokens_out
+    uncached_input_tokens = max(
+        0, tokens_in - cached_input_tokens - cache_write_tokens
+    )
+
+    cache_hit_percent: float | None = None
+    if cache_data_seen and tokens_in > 0:
+        cache_hit_percent = round(
+            cached_input_tokens / tokens_in * 100, 1
+        )
+
+    llm_time_ms = model_llm_ms + legacy_llm_ms
+    avg_ttft_ms: int | None = None
+    if model_ttft_steps > 0:
+        avg_ttft_ms = round(model_ttft_ms / model_ttft_steps)
+
+    tps: float | None = None
+    if decode_ms > 0:
+        tps = round(decode_tokens / (decode_ms / 1000), 1)
+
+    if not timing_sources:
+        timing_model = "none"
+    elif len(timing_sources) == 1:
+        timing_model = next(iter(timing_sources))
+    else:
+        timing_model = "mixed"
+
+    return {
+        "turns": turns,
+        "steps": steps,
+        "tool_steps": tool_steps,
+        "tool_calls": tool_calls,
+        "budget_exceeded_turns": budget_exceeded_turns,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "tokens_total": tokens_total,
+        "cached_input_tokens": cached_input_tokens,
+        "uncached_input_tokens": uncached_input_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "cache_hit_percent": cache_hit_percent,
+        "llm_time_ms": llm_time_ms,
+        "tool_time_ms": tool_time_ms,
+        "avg_ttft_ms": avg_ttft_ms,
+        "tps": tps,
+        "has_timing_data": has_timing_data,
+        "timing_model": timing_model,
+    }
+
+
 class SessionUsageResponse(BaseModel):
     """Aggregate usage metrics for a session.
 
-    Counts turns, sums token and timing metrics across all non-deleted
-    messages, and derives derived fields (cache_hit_percent, tps, avg_ttft_ms).
-
-    ``avg_ttft_ms`` is the mean time from turn start to the first streamed
-    text; it includes tool time before that text and is not model latency.
-
-    Issue #595 — ``tool_calls`` (individual tool executions; a parallel batch
-    counts as several) and ``budget_exceeded_turns`` make the per-turn budget
-    telemetry available without exporting the session.
+    ``turns`` counts persisted assistant messages (one per turn).
+    ``steps`` is the DSH-compatible model-round count, with ``tool_steps``
+    retaining the old tool-batch count for diagnostics.  ``llm_time_ms`` sums
+    measured model-round wall time for streaming turns (legacy turns keep
+    their turn-wall-minus-tool value), ``avg_ttft_ms`` is the per-round
+    first-token mean, and ``tps`` is decode-only.  ``timing_model`` names the
+    source so the UI can avoid comparing legacy and round-based figures.
     """
     turns: int = 0
     steps: int = 0
+    tool_steps: int = 0
     tool_calls: int = 0
     budget_exceeded_turns: int = 0
     tokens_in: int = 0
@@ -4524,12 +4712,14 @@ class SessionUsageResponse(BaseModel):
     tokens_total: int = 0
     cached_input_tokens: int = 0
     uncached_input_tokens: int = 0
+    cache_write_tokens: int = 0
     cache_hit_percent: float | None = None
     llm_time_ms: int = 0
     tool_time_ms: int = 0
     avg_ttft_ms: int | None = None
     tps: float | None = None
     has_timing_data: bool = False
+    timing_model: str = "none"
 
 
 @router.get(
@@ -4544,7 +4734,9 @@ async def get_session_usage(
     """Aggregate usage metrics for a session.
 
     Returns turn count, token totals, timing metrics, and cache statistics
-    across all non-deleted messages in the session.
+    across persisted assistant turns, **including soft-deleted messages** so a
+    transcript edit cannot erase lifetime usage.  The in-flight turn is merged
+    from the live Redis overlay until its assistant row lands.
     """
     data = await _load_session(db, session_id)
     await _require_session_owner(data, current_user)
@@ -4553,104 +4745,23 @@ async def get_session_usage(
 
     from ..agents.runner import _get_messages_for_session
 
-    all_messages = await _get_messages_for_session(db, session_id, is_temporary)
-
-    turns = 0
-    steps = 0
-    # Issue #595 — per-turn budget telemetry aggregated across the session.
-    tool_calls = 0
-    budget_exceeded_turns = 0
-    tokens_in = 0
-    tokens_out = 0
-    cached_input_tokens = 0
-    llm_time_ms = 0
-    tool_time_ms = 0
-    ttft_values: list[int] = []
-    has_timing_data = False
-    metrics_seen = False
-
-    for msg in all_messages:
-        sender = _msg_get(msg, "sender", "")
-        if sender == "user":
-            turns += 1
-
-        # Token totals come from the ORM-level columns (None -> 0), summed
-        # across every message independent of the metrics part.
-        orm_ti = _msg_get(msg, "tokens_in", None)
-        if orm_ti is not None:
-            tokens_in += orm_ti
-        orm_to = _msg_get(msg, "tokens_out", None)
-        if orm_to is not None:
-            tokens_out += orm_to
-
-        # Summarized messages are INCLUDED in usage aggregation
-        content = _msg_get(msg, "content")
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if not isinstance(part, dict) or part.get("type") != "metrics":
-                continue
-            metrics_seen = True
-            s = part.get("steps")
-            if s is not None:
-                steps += s
-            tc = part.get("tool_calls")
-            if tc is not None:
-                tool_calls += tc
-            if part.get("budget_exceeded"):
-                budget_exceeded_turns += 1
-            ch = part.get("cache_hit_tokens")
-            if ch is not None:
-                cached_input_tokens += ch
-            llm = part.get("llm_ms")
-            if llm is not None:
-                llm_time_ms += llm
-                has_timing_data = True
-            tl = part.get("tool_ms")
-            if tl is not None:
-                tool_time_ms += tl
-                has_timing_data = True
-            ttft = part.get("ttft_ms")
-            if ttft is not None:
-                ttft_values.append(ttft)
-                has_timing_data = True
-
-    tokens_total = tokens_in + tokens_out
-    uncached_input_tokens = max(0, tokens_in - cached_input_tokens)
-
-    # cache_hit_percent: round(cached/tokens_in*100, 1) if metrics seen AND tokens_in>0
-    cache_hit_percent: float | None = None
-    if metrics_seen and tokens_in > 0:
-        cache_hit_percent = round(cached_input_tokens / tokens_in * 100, 1)
-
-    # avg_ttft_ms: mean of ttft_ms values (time to first text, which includes
-    # tool time before the first visible delta), None if none
-    avg_ttft_ms: int | None = None
-    if ttft_values:
-        avg_ttft_ms = round(sum(ttft_values) / len(ttft_values))
-
-    # tps: round(tokens_out / (llm_time_ms/1000), 1) if llm_time_ms>0
-    tps: float | None = None
-    if llm_time_ms > 0:
-        tps = round(tokens_out / (llm_time_ms / 1000), 1)
-
-    return SessionUsageResponse(
-        turns=turns,
-        steps=steps,
-        tool_calls=tool_calls,
-        budget_exceeded_turns=budget_exceeded_turns,
-        tokens_in=tokens_in,
-        tokens_out=tokens_out,
-        tokens_total=tokens_total,
-        cached_input_tokens=cached_input_tokens,
-        uncached_input_tokens=uncached_input_tokens,
-        cache_hit_percent=cache_hit_percent,
-        llm_time_ms=llm_time_ms,
-        tool_time_ms=tool_time_ms,
-        avg_ttft_ms=avg_ttft_ms,
-        tps=tps,
-        has_timing_data=has_timing_data,
+    all_messages = await _get_messages_for_session(
+        db, session_id, is_temporary, include_deleted=True
     )
+    live: dict | None = None
+    if not getattr(settings, "TESTING", False):
+        try:
+            live = await asyncio.wait_for(
+                get_live_usage(session_id), timeout=1.0
+            )
+        except Exception:
+            logger.debug(
+                "Live usage read failed for session %s",
+                session_id,
+                exc_info=True,
+            )
+            live = None
+    return SessionUsageResponse(**_aggregate_session_usage(all_messages, live))
 
 
 # =============================================================================

@@ -45,60 +45,55 @@ export const SessionStatsButton = React.memo(function SessionStatsButton({
     );
   }
 
+  // DSH hides the activity pill until the session has at least one turn/step.
+  if (usage && usage.turns === 0 && usage.steps === 0) {
+    return null;
+  }
+
   // Normal state — text button with popover
   const buttonLabel = `${usage!.turns} turns · ${usage!.steps} steps · ${formatTps(usage!.tps)}`;
 
+  const timingNote = (() => {
+    switch (usage!.timing_model) {
+      case "turn":
+        return "Legacy timing: turn wall minus tool time; TTFT/TPS unavailable.";
+      case "workflow_executor":
+        return "Workflow executor time includes tool execution; TTFT/TPS unavailable.";
+      case "mixed":
+        return "Mixed timing sources: round-based and legacy/workflow turns.";
+      case "none":
+        return "No timing data recorded for this session.";
+      default:
+        return null;
+    }
+  })();
+
+  const row = (label: string, value: string) => (
+    <div style={{ display: "flex", justifyContent: "space-between" }}>
+      <Text style={{ fontSize: 12 }}>{label}</Text>
+      <Text style={{ fontSize: 12 }}>{value}</Text>
+    </div>
+  );
+
   const popoverContent = (
-    <div data-testid="session-stats-popover" style={{ minWidth: 220 }}>
+    <div data-testid="session-stats-popover" style={{ minWidth: 240 }}>
       <Text strong style={{ fontSize: 13, display: "block", marginBottom: 8 }}>
         Session statistics
       </Text>
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <div style={{ display: "flex", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 12 }}>LLM time</Text>
-          <Text style={{ fontSize: 12 }}>
-            {usage!.has_timing_data
-              ? formatDuration(usage!.llm_time_ms)
-              : "\u2014"}
+        {usage!.llm_time_ms > 0 && row("LLM time", formatDuration(usage!.llm_time_ms))}
+        {usage!.tool_time_ms > 0 && row("Tool time", formatDuration(usage!.tool_time_ms))}
+        {usage!.avg_ttft_ms != null && row("Avg time to first token (TTFT)", formatDuration(usage!.avg_ttft_ms))}
+        {usage!.tps != null && row("Tokens per second (TPS)", formatTps(usage!.tps))}
+        {(usage!.steps > 0 || usage!.tool_calls > 0) &&
+          row("Steps / tool calls", `${usage!.steps} / ${usage!.tool_calls}`)}
+        {usage!.budget_exceeded_turns > 0 &&
+          row("Budget-exceeded turns", String(usage!.budget_exceeded_turns))}
+        {timingNote != null && (
+          <Text style={{ fontSize: 11, color: "#8c8c8c", marginTop: 4, display: "block" }}>
+            {timingNote}
           </Text>
-        </div>
-        <div style={{ display: "flex", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 12 }}>Tool time</Text>
-          <Text style={{ fontSize: 12 }}>
-            {usage!.has_timing_data
-              ? formatDuration(usage!.tool_time_ms)
-              : "\u2014"}
-          </Text>
-        </div>
-        <div style={{ display: "flex", justifyContent: "space-between" }}>
-          {/* Issue #588 — time from turn start to the first streamed *text*,
-              so it includes tool time before that text and is not model latency. */}
-          <Text style={{ fontSize: 12 }}>Avg time to first text (TTFT)</Text>
-          <Text style={{ fontSize: 12 }}>
-            {usage!.has_timing_data
-              ? formatDuration(usage!.avg_ttft_ms)
-              : "\u2014"}
-          </Text>
-        </div>
-        <div style={{ display: "flex", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 12 }}>Tokens per second (TPS)</Text>
-          <Text style={{ fontSize: 12 }}>
-            {usage!.has_timing_data
-              ? formatTps(usage!.tps)
-              : "\u2014"}
-          </Text>
-        </div>
-        {/* Issue #595 — tool executions vs. model rounds, and budget stops. */}
-        <div style={{ display: "flex", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 12 }}>Steps / tool calls</Text>
-          <Text style={{ fontSize: 12 }}>
-            {usage!.steps} / {usage!.tool_calls}
-          </Text>
-        </div>
-        <div style={{ display: "flex", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 12 }}>Budget-exceeded turns</Text>
-          <Text style={{ fontSize: 12 }}>{usage!.budget_exceeded_turns}</Text>
-        </div>
+        )}
       </div>
     </div>
   );

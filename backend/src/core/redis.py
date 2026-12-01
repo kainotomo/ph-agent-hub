@@ -479,3 +479,57 @@ async def get_a2a_oauth_state(nonce: str) -> dict | None:
     if raw is None:
         return None
     return json.loads(raw)
+
+
+# ---------------------------------------------------------------------------
+# Live session-usage overlay helpers
+# ---------------------------------------------------------------------------
+# The assistant row is persisted only when the turn ends, so the session
+# statistics endpoint would otherwise show the previous turn for the whole
+# duration of a long run.  The runner refreshes a small JSON blob after every
+# model round; ``GET /chat/session/{id}/usage`` merges it while the turn is
+# still in flight and skips it once the same message id is persisted.
+LIVE_USAGE_PREFIX = "session:live_usage:"
+LIVE_USAGE_TTL_SECONDS = 3600
+
+
+async def set_live_usage(
+    session_id: str,
+    payload: dict,
+    ttl: int = LIVE_USAGE_TTL_SECONDS,
+) -> None:
+    """Store the in-flight turn's usage counters for *session_id*.
+
+    Best-effort: callers treat Redis failures as non-fatal, because the
+    persisted assistant row remains the authoritative record once the turn
+    completes.
+    """
+    import json
+
+    r = await get_redis()
+    await r.setex(
+        f"{LIVE_USAGE_PREFIX}{session_id}",
+        ttl,
+        json.dumps(payload),
+    )
+
+
+async def get_live_usage(session_id: str) -> dict | None:
+    """Return the in-flight usage payload for *session_id*, if any."""
+    import json
+
+    r = await get_redis()
+    raw = await r.get(f"{LIVE_USAGE_PREFIX}{session_id}")
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+async def clear_live_usage(session_id: str) -> None:
+    """Remove the in-flight usage payload for *session_id*."""
+    r = await get_redis()
+    await r.delete(f"{LIVE_USAGE_PREFIX}{session_id}")

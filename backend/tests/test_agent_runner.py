@@ -92,7 +92,11 @@ def _make_mock_stream_update(
     return update
 
 
-def _make_usage_update(input_tokens: int, output_tokens: int = 10):
+def _make_usage_update(
+    input_tokens: int,
+    output_tokens: int = 10,
+    finish_reason: str | None = None,
+):
     """Return a MagicMock MAF stream update carrying provider usage."""
     content = MagicMock()
     content.type = "usage"
@@ -102,6 +106,7 @@ def _make_usage_update(input_tokens: int, output_tokens: int = 10):
     }
     update = MagicMock()
     update.contents = [content]
+    update.finish_reason = finish_reason
     return update
 
 
@@ -1105,6 +1110,25 @@ class TestExtractTokenCounts:
         }
         assert self.fn(result) == (100, 50, 25)
 
+    def test_openai_responses_cached_input_tokens(self):
+        result = MagicMock()
+        result.usage_details = {
+            "input_token_count": 100,
+            "output_token_count": 50,
+            "openai.cached_input_tokens": 30,
+        }
+        assert self.fn(result) == (100, 50, 30)
+
+    def test_anthropic_total_input_includes_cache_buckets(self):
+        result = MagicMock()
+        result.usage_details = {
+            "input_token_count": 100,
+            "output_token_count": 50,
+            "anthropic.cache_read_input_tokens": 20,
+            "anthropic.cache_creation_input_tokens": 10,
+        }
+        assert self.fn(result) == (130, 50, 20)
+
     def test_missing_usage_details(self):
         result = MagicMock()
         # Remove usage_details
@@ -1357,10 +1381,10 @@ class TestRunAgentStream:
         mock_instance = MagicMock()
         mock_instance.run.return_value = self._stream_from_updates([
             _make_mock_stream_update("text", text="a"),
-            _make_usage_update(1000),
+            _make_usage_update(1000, finish_reason="stop"),
             _make_mock_stream_update("text", text="b"),
-            _make_usage_update(1200),
-            _make_usage_update(1500),
+            _make_usage_update(1200, finish_reason="stop"),
+            _make_usage_update(1500, finish_reason="stop"),
         ])
         mock_agent_class.return_value = mock_instance
 
@@ -1370,9 +1394,66 @@ class TestRunAgentStream:
                                     "assistant", "sess1", "msg1", token_counts):
             pass
 
+        # Three closed rounds each report their own (cumulative) prompt; the
+        # per-round commit sums them, while last_in keeps the final prompt.
         assert token_counts["in"] == 3700
         assert token_counts["last_in"] == 1500
         assert token_counts["metrics"]["last_input_tokens"] == 1500
+
+    @patch("agent_framework.Agent")
+    async def test_per_round_timing_and_decode_tokens(self, mock_agent_class):
+        """Two closed rounds contribute two TTFT readings and decode tokens."""
+        mock_instance = MagicMock()
+        mock_instance.run.return_value = self._stream_from_updates([
+            _make_mock_stream_update("text", text="a"),
+            _make_usage_update(1000, output_tokens=10, finish_reason="stop"),
+            _make_mock_stream_update("text", text="b"),
+            _make_usage_update(1200, output_tokens=20, finish_reason="stop"),
+        ])
+        mock_agent_class.return_value = mock_instance
+
+        model = await self._make_mock_model()
+        token_counts = {"in": 0, "out": 0, "cache_hit": 0}
+        async for _event in self.fn(model, "client", "prompt", [], "hi",
+                                    "assistant", "sess1", "msg1", token_counts):
+            pass
+
+        metrics = token_counts["metrics"]
+        assert token_counts["in"] == 2200
+        assert token_counts["out"] == 30
+        assert metrics["rounds"] == 2
+        assert metrics["timing_model"] == "round"
+        assert metrics["model_ttft_steps"] == 2
+        assert metrics["model_llm_ms"] >= 0
+        assert metrics["decode_tokens"] == 30
+        assert metrics["decode_ms"] >= 0
+        # Legacy turn-based fields stay present for old readers.
+        assert "llm_ms" in metrics
+        assert "ttft_ms" in metrics
+
+    @patch("agent_framework.Agent")
+    async def test_usage_samples_in_one_round_are_not_double_counted(
+        self, mock_agent_class
+    ):
+        """Anthropic splits input (message_start) from cumulative output."""
+        mock_instance = MagicMock()
+        mock_instance.run.return_value = self._stream_from_updates([
+            _make_mock_stream_update("text", text="a"),
+            _make_usage_update(100, output_tokens=1),
+            _make_usage_update(0, output_tokens=50),
+            _make_usage_update(0, output_tokens=50, finish_reason="stop"),
+        ])
+        mock_agent_class.return_value = mock_instance
+
+        model = await self._make_mock_model()
+        token_counts = {"in": 0, "out": 0, "cache_hit": 0}
+        async for _event in self.fn(model, "client", "prompt", [], "hi",
+                                    "assistant", "sess1", "msg1", token_counts):
+            pass
+
+        assert token_counts["in"] == 100
+        assert token_counts["out"] == 50
+        assert token_counts["metrics"]["decode_tokens"] == 50
 
     @patch("agent_framework.Agent")
     async def test_yields_reasoning_token_events(self, mock_agent_class):

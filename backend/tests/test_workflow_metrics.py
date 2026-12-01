@@ -67,6 +67,26 @@ class TestEmitWorkflowMetrics:
         assert metrics["history_messages"] == 2
         assert metrics["contextualized"] is True
 
+    def test_executed_steps_and_executor_time(self):
+        """Metrics use invoked executors, not the static graph size."""
+        counts = self._counts()
+        _emit_workflow_metrics(
+            counts,
+            2,
+            0.0,
+            None,
+            5000,
+            100,
+            0,
+            executor_durations_s=[0.5, 0.25],
+        )
+
+        metrics = counts["metrics"]
+        assert metrics["steps"] == 2
+        assert metrics["rounds"] == 2
+        assert metrics["llm_ms"] == 750
+        assert metrics["timing_model"] == "workflow_executor"
+
     def test_resume_without_a_message_has_null_digest(self):
         """A checkpoint resume passes ``message=None``; the keys still exist."""
         counts = self._counts()

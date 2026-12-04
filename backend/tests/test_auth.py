@@ -18,6 +18,7 @@ from src.core.jwt import (
     create_refresh_token,
     create_guest_token,
     create_demo_token,
+    create_impersonation_token,
     decode_token,
     decode_guest_token,
 )
@@ -176,3 +177,59 @@ class TestDemoToken:
         token = create_guest_token(payload)
         decoded = decode_guest_token(token)
         assert decoded["type"] != "demo"
+
+
+class TestImpersonationToken:
+    """Tests for administrator impersonation tokens (Issue #679)."""
+
+    def test_create_and_decode(self):
+        """Verify an impersonation token carries target and actor claims."""
+        payload = {
+            "sub": "target-1",
+            "tenant_id": "tenant-1",
+            "role": "user",
+            "act": {"sub": "admin-1", "role": "admin"},
+        }
+        token = create_impersonation_token(payload, ttl_seconds=60)
+        decoded = decode_token(token)
+
+        assert decoded["sub"] == "target-1"
+        assert decoded["tenant_id"] == "tenant-1"
+        assert decoded["role"] == "user"
+        assert decoded["imp"] is True
+        assert decoded["act"]["sub"] == "admin-1"
+        assert decoded["act"]["role"] == "admin"
+        assert decoded["exp"] - decoded["iat"] == 60
+
+    def test_default_ttl_comes_from_settings(self):
+        """Verify the configured TTL is used when none is passed explicitly."""
+        with patch.object(settings, "IMPERSONATION_TOKEN_TTL_SECONDS", 120):
+            token = create_impersonation_token(
+                {
+                    "sub": "target-1",
+                    "tenant_id": "tenant-1",
+                    "role": "user",
+                    "act": {"sub": "admin-1", "role": "admin"},
+                }
+            )
+        decoded = decode_token(token)
+        assert decoded["exp"] - decoded["iat"] == 120
+
+    def test_requires_act_claim(self):
+        """Verify a token cannot be minted without an attributable actor."""
+        payload = {"sub": "target-1", "tenant_id": "tenant-1", "role": "user"}
+        with pytest.raises(ValueError, match="act.sub"):
+            create_impersonation_token(payload)
+
+        payload["act"] = {"role": "admin"}
+        with pytest.raises(ValueError, match="act.sub"):
+            create_impersonation_token(payload)
+
+    def test_access_token_has_no_impersonation_claims(self):
+        """Verify normal access tokens are not marked as impersonation."""
+        token = create_access_token(
+            {"sub": "user-1", "tenant_id": "tenant-1", "role": "user"}
+        )
+        decoded = decode_token(token)
+        assert "imp" not in decoded
+        assert "act" not in decoded

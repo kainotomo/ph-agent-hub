@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.19.0] — 2026-12-04
+
+### Added
+- **Administrator impersonation** — admins can now impersonate an active
+  manager/user from **Admin → Users**. `POST /admin/users/{id}/impersonate`
+  returns a short-lived token that acts as the target, and a global warning
+  banner shows who is impersonating whom with an **Exit impersonation** action.
+  Managers and users cannot impersonate, and administrators, inactive users,
+  and self-impersonation are rejected.
+- **Impersonation audit trail** — starting/ending a session writes
+  `user.impersonation_started` / `user.impersonation_ended`. Audited actions
+  performed during impersonation keep the target as the actor and add
+  `payload.impersonated_by = {id, role}` for the real administrator.
+- **`IMPERSONATION_TOKEN_TTL_SECONDS`** (default 1800 seconds) controls the
+  impersonation token lifetime.
+
+### Security
+- Impersonation tokens are body-only, short-lived, and never refreshable. The
+  client refuses to call `/auth/refresh` while impersonating, so a 401 ends the
+  session instead of silently restoring admin privileges.
+- The session is memory-only: a page reload restores the administrator session.
+  Target deactivation/deletion or promotion to admin also ends it.
+- React Query caches are cleared on both identity switches to prevent data from
+  one identity leaking into the other.
+
+### Changed
+- JWT documentation now covers the `imp`/`act` claims, the impersonation TTL,
+  and the admin-guide documents the feature and its limitations.
+
+---
+
 ## [3.18.0] — 2026-12-01
 
 ### Added

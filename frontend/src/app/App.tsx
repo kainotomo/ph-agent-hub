@@ -10,6 +10,7 @@ import { QueryProvider } from "../providers/QueryProvider";
 import { AuthProvider } from "../providers/AuthProvider";
 import { TenantProvider } from "../providers/TenantProvider";
 import { StreamingProvider } from "../providers/StreamingProvider";
+import { ImpersonationBanner } from "../features/auth/ImpersonationBanner";
 import { router } from "./router";
 
 function App() {
@@ -26,6 +27,7 @@ function App() {
       <AntApp>
         <QueryProvider>
           <AuthProvider>
+            <ImpersonationBanner />
             <TenantProvider>
               <StreamingProvider>
                 <RouterProvider

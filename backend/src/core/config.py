@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     JWT_SECRET: str
     JWT_EXPIRES_IN: int = 3600
     JWT_REFRESH_EXPIRES_IN: int = 2_592_000
+    IMPERSONATION_TOKEN_TTL_SECONDS: int = 1800
 
     # --- Encryption ---
     ENCRYPTION_KEY: str

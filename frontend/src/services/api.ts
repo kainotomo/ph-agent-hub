@@ -10,6 +10,8 @@ const BASE_URL = import.meta.env.VITE_API_URL || "/api";
 let _token: string | null = null;
 let _refreshPromise: Promise<string | null> | null = null;
 let _skipAutoRefresh = false;
+let _impersonationActive = false;
+let _onImpersonationExpired: (() => void) | null = null;
 
 export function setToken(token: string | null): void {
   _token = token;
@@ -31,11 +33,36 @@ export function setSkipAutoRefresh(skip: boolean): void {
   _skipAutoRefresh = skip;
 }
 
+/**
+ * Mark the current in-memory token as an impersonation token.
+ *
+ * While active, `api()` never calls `/auth/refresh` (the refresh cookie still
+ * belongs to the administrator) and `refreshAccessToken()` returns null, so a
+ * 401 ends the impersonation instead of silently elevating back to admin.
+ */
+export function setImpersonationActive(active: boolean): void {
+  _impersonationActive = active;
+}
+
+/**
+ * Register the handler invoked when a request receives 401 while an
+ * impersonation token is active.  `AuthProvider` uses it to restore the
+ * administrator session.
+ */
+export function setImpersonationExpiredHandler(
+  handler: (() => void) | null,
+): void {
+  _onImpersonationExpired = handler;
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
 async function refreshToken(): Promise<string | null> {
+  if (_impersonationActive) {
+    return null;
+  }
   try {
     const res = await fetch(`${BASE_URL}/auth/refresh`, {
       method: "POST",
@@ -107,13 +134,20 @@ export async function api<T = unknown>(
 
   // Auto-refresh on 401 (skipped for widget/demo modes to avoid overwriting guest tokens)
   if (res.status === 401 && !skipAuth && _token && !_skipAutoRefresh) {
-    const newToken = await doRefreshOnce();
-    if (newToken) {
-      headers["Authorization"] = `Bearer ${newToken}`;
-      res = await fetch(`${BASE_URL}${path}`, {
-        ...fetchOptions,
-        headers,
-      });
+    if (_impersonationActive) {
+      // The refresh cookie belongs to the administrator.  Refreshing here
+      // would silently turn the target back into the admin, so end the
+      // impersonation instead and let the error surface.
+      _onImpersonationExpired?.();
+    } else {
+      const newToken = await doRefreshOnce();
+      if (newToken) {
+        headers["Authorization"] = `Bearer ${newToken}`;
+        res = await fetch(`${BASE_URL}${path}`, {
+          ...fetchOptions,
+          headers,
+        });
+      }
     }
   }
 

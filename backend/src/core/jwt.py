@@ -42,6 +42,40 @@ def create_refresh_token(payload: dict) -> str:
     return jose_jwt.encode(to_encode, settings.JWT_SECRET, algorithm="HS256")
 
 
+def create_impersonation_token(payload: dict, *, ttl_seconds: int | None = None) -> str:
+    """Create a signed access token that impersonates another user.
+
+    The payload must contain the target user's ``sub``, ``tenant_id`` and
+    ``role`` plus an ``act`` claim (RFC 8693 actor) whose ``sub`` identifies
+    the administrator performing the impersonation.  The ``act`` claim is
+    validated here so a caller cannot mint an impersonation token without an
+    attributable actor.
+
+    The token is signed with ``JWT_SECRET`` and expires after
+    ``ttl_seconds`` (defaults to ``settings.IMPERSONATION_TOKEN_TTL_SECONDS``).
+    """
+    to_encode = payload.copy()
+
+    act = to_encode.get("act")
+    if not isinstance(act, dict) or not act.get("sub"):
+        raise ValueError("impersonation token requires act.sub")
+
+    ttl = (
+        ttl_seconds
+        if ttl_seconds is not None
+        else settings.IMPERSONATION_TOKEN_TTL_SECONDS
+    )
+    now = datetime.now(timezone.utc)
+    to_encode.update(
+        {
+            "iat": now,
+            "exp": now + timedelta(seconds=ttl),
+            "imp": True,
+        }
+    )
+    return jose_jwt.encode(to_encode, settings.JWT_SECRET, algorithm="HS256")
+
+
 def decode_token(token: str) -> dict:
     """Decode and validate a JWT token. Returns the claims dict."""
     return jose_jwt.decode(token, settings.JWT_SECRET, algorithms=["HS256"])

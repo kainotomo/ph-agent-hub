@@ -177,6 +177,21 @@ The chat and admin areas should share foundations, but not implementation detail
   - `admin` role → full access to chat and admin areas
 - Backend enforces all authorization rules on every protected endpoint
 
+### Administrator Impersonation (Issue #679)
+
+Admins can impersonate an active manager/user from **Admin → Users**. The
+`AuthProvider` swaps its in-memory access token for a short-lived
+impersonation token, keeps the admin token/profile in a ref, clears the React
+Query cache to avoid mixing identities, and renders a fixed
+`ImpersonationBanner` on every route with an explicit **Exit impersonation**
+action. The session is memory-only (no `localStorage`/`sessionStorage`): a
+reload restores the admin from the refresh cookie. `api.ts` refuses to
+auto-refresh while impersonating, so a 401 exits the session instead of
+silently turning the target back into the admin. Expiry, target
+deactivation/deletion, and a target promotion to admin all take the same exit
+path. Logging out while impersonating signs the admin out because the refresh
+cookie belongs to the admin.
+
 ---
 
 ## 8. Embed Widget

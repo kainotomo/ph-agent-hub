@@ -34,7 +34,13 @@ async def get_current_user(
     token: str = Depends(oauth2_scheme),
     db: AsyncSession = Depends(get_db),
 ):
-    """Decode JWT, load user from DB, raise 401 if anything is wrong."""
+    """Decode JWT, load user from DB, raise 401 if anything is wrong.
+
+    Impersonation tokens include an ``act`` claim identifying the acting
+    administrator.  When present and valid, the claim is attached to the
+    returned user as ``user.impersonator`` so audit events can record both
+    identities.
+    """
     try:
         payload = decode_token(token)
     except JWTError:
@@ -49,6 +55,22 @@ async def get_current_user(
         raise UnauthorizedError("User not found")
     if not user.is_active:
         raise UnauthorizedError("User account is inactive")
+
+    # An impersonation token carries the acting administrator in the RFC 8693
+    # ``act`` claim.  Keep it on the user object as a transient attribute so
+    # audit writes can attribute the action without changing every endpoint.
+    act = payload.get("act")
+    if act is not None:
+        if not isinstance(act, dict) or not act.get("sub"):
+            raise UnauthorizedError("Invalid impersonation token")
+        # Administrators can never be the target of impersonation.  Checking
+        # the DB role also catches a target promoted after the token was
+        # issued, so an impersonation session cannot become an admin session.
+        if user.role == "admin":
+            raise UnauthorizedError(
+                "Impersonation tokens cannot carry administrator privileges"
+            )
+        user.impersonator = act
 
     return user
 

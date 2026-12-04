@@ -26,9 +26,11 @@ from ..core.dependencies import (
     require_admin_or_manager,
 )
 from ..core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from ..core.jwt import create_impersonation_token
 from ..core.pagination import PaginatedResponse
 from ..core.config import settings
 from ..core.redis import store_a2a_oauth_state
+from .users import UserMeResponse
 from ..db.orm.users import User as UserORM
 from ..services.audit_service import list_audit_logs, write_audit_log
 from ..services import session_service
@@ -289,6 +291,15 @@ class UserResponse(BaseModel):
     total_cost: float = 0.0
 
     model_config = {"from_attributes": True}
+
+
+class ImpersonationResponse(BaseModel):
+    """Access token and profile for an administrator impersonation session."""
+
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    impersonated_user: UserMeResponse
 
 
 class ModelCreate(BaseModel):
@@ -1029,6 +1040,110 @@ async def delete_user(
         target_type="user",
         target_id=user_id,
         tenant_id=target.tenant_id,
+        ip_address=_get_client_ip(request),
+    )
+
+
+# =============================================================================
+# Impersonation Endpoints (admin only) — Issue #679
+# =============================================================================
+
+
+@router.post(
+    "/users/{user_id}/impersonate",
+    response_model=ImpersonationResponse,
+)
+async def impersonate_user(
+    user_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(require_admin),
+):
+    """Mint a short-lived access token that acts as ``user_id``.
+
+    Only administrators may impersonate.  The target must be an active
+    manager/user (administrators cannot be impersonated), and the resulting
+    token carries an ``act`` claim identifying the administrator so every
+    audit row written during the session can be attributed to both identities.
+
+    The token is stateless and deliberately short-lived: the client never
+    receives a refresh token for the target, so the impersonation cannot be
+    extended past ``IMPERSONATION_TOKEN_TTL_SECONDS``.
+    """
+    target = await get_user_by_id(db, user_id)
+    if target is None:
+        raise NotFoundError("User not found")
+    if target.id == current_user.id:
+        raise ValidationError("You cannot impersonate yourself")
+    if not target.is_active:
+        raise ValidationError("Cannot impersonate an inactive user")
+    if target.role == "admin":
+        raise ForbiddenError("Administrators cannot be impersonated")
+
+    ttl = settings.IMPERSONATION_TOKEN_TTL_SECONDS
+    access_token = create_impersonation_token(
+        {
+            "sub": target.id,
+            "tenant_id": target.tenant_id,
+            "role": target.role,
+            "act": {"sub": current_user.id, "role": current_user.role},
+        },
+        ttl_seconds=ttl,
+    )
+
+    await write_audit_log(
+        db,
+        actor=current_user,
+        action="user.impersonation_started",
+        target_type="user",
+        target_id=target.id,
+        tenant_id=target.tenant_id,
+        payload={
+            "target_email": target.email,
+            "target_display_name": target.display_name,
+            "target_role": target.role,
+            "target_tenant_id": target.tenant_id,
+            "expires_in": ttl,
+        },
+        ip_address=_get_client_ip(request),
+    )
+
+    return ImpersonationResponse(
+        access_token=access_token,
+        expires_in=ttl,
+        impersonated_user=UserMeResponse.model_validate(target),
+    )
+
+
+@router.delete("/users/{user_id}/impersonate", status_code=204)
+async def stop_impersonating_user(
+    user_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(require_admin),
+):
+    """Record that an administrator ended an impersonation session.
+
+    The impersonation token itself is not stateful, so ending is a client-side
+    action followed by this best-effort audit call using the administrator's
+    restored token.  The endpoint only records the event.
+    """
+    target = await get_user_by_id(db, user_id)
+    if target is None:
+        raise NotFoundError("User not found")
+
+    await write_audit_log(
+        db,
+        actor=current_user,
+        action="user.impersonation_ended",
+        target_type="user",
+        target_id=target.id,
+        tenant_id=target.tenant_id,
+        payload={
+            "target_email": target.email,
+            "target_role": target.role,
+            "target_tenant_id": target.tenant_id,
+        },
         ip_address=_get_client_ip(request),
     )
 

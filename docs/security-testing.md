@@ -35,6 +35,7 @@ pytest backend/tests/ -m "not security and not tenant_isolation"
 |------|------|---------------|
 | `test_auth.py` | unit | JWT token creation, decoding, expiry, tampering, guest/demo token separation |
 | `test_auth_endpoints.py` | integration | Login, refresh, logout, /me endpoints with async HTTP client |
+| `test_impersonation.py` | integration | Admin-only impersonation, token claims/expiry, target restrictions, effective identity, audit rows, and `impersonated_by` attribution (Issue #679) |
 | `test_rbac.py` | unit | `require_admin` and `require_admin_or_manager` guards |
 | `test_tenant_isolation.py` | integration | Service-layer tenant isolation for sessions, memories, prompts, skills, groups |
 | `test_tenant_isolation_api.py` | integration | API-layer cross-tenant access prevention |
@@ -64,8 +65,13 @@ Authentication-related operations are logged via the audit system with the follo
 
 - `token.refreshed` — recorded when a refresh token is successfully exchanged for a new access token
 - `token.revoked` — recorded when a refresh token is revoked during logout
+- `user.impersonation_started` — an administrator started impersonating a user
+- `user.impersonation_ended` — the administrator ended the impersonation session
 
-Each audit entry includes the actor ID, actor role, IP address, and relevant context.
+Each audit entry includes the actor ID, actor role, IP address, and relevant
+context. Audited actions performed during impersonation additionally carry
+`payload.impersonated_by = {"id": "<admin id>", "role": "admin"}` while the row's
+actor remains the impersonated user.
 
 ## Adding New Security Tests
 

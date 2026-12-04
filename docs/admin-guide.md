@@ -274,6 +274,40 @@ Toggle the user's **Active** status off. Deactivated users cannot log in. Their 
 2. Enter a new password
 3. Save — the user can log in with the new password immediately
 
+### 5.5 Impersonate a User (admin only)
+
+Impersonation lets an administrator see and use the instance exactly as a
+selected user does, without that user's password. It is intended for support and
+debugging.
+
+1. Go to **Admin Area → Users**.
+2. Click the **Impersonate** (switch-user) icon on an active user row. The
+   action is hidden for administrators, inactive users, and yourself.
+3. Read the confirmation and click **Impersonate**. You are taken to the chat
+   area as that user, with a persistent warning banner showing who you are
+   impersonating and who started it.
+4. Click **Exit impersonation** in the banner to return to your administrator
+   account. You can also reload the page: the impersonation session is
+   memory-only and a reload restores your admin session.
+
+Limitations and safety rules:
+
+- **Admins only.** Managers and regular users cannot impersonate.
+- **Active manager/user targets only.** You cannot impersonate another
+  administrator, an inactive user, or yourself.
+- **Full user powers.** While impersonating, actions run with the target's
+  permissions, including their connected accounts and tools. Usage and cost are
+  attributed to the target user.
+- **Short and bounded.** Impersonation ends automatically after
+  `IMPERSONATION_TOKEN_TTL_SECONDS` (default 30 minutes) or immediately if the
+  target is deactivated, deleted, or promoted to admin.
+- **Audited.** Starting and ending an impersonation are written to the audit
+  log as `user.impersonation_started` / `user.impersonation_ended`; every audited
+  action performed during the session also records the administrator in
+  `payload.impersonated_by`.
+- Logging out while impersonating signs the administrator out, because the
+  refresh cookie belongs to the admin session.
+
 ---
 
 ## 6. Managing AI Models

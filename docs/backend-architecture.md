@@ -569,9 +569,25 @@ GET    /admin/users
 POST   /admin/users
 PUT    /admin/users/:id
 DELETE /admin/users/:id
+POST   /admin/users/:id/impersonate        # admin only (Issue #679)
+DELETE /admin/users/:id/impersonate        # admin only — records the end event
 ```
 
 > Admins see users across all tenants. Managers see only users within their own tenant. Scope is enforced by the backend using the `tenant_id` claim in the JWT.
+
+**Impersonation (Issue #679):** `POST /admin/users/:id/impersonate` mints a
+short-lived access token (`IMPERSONATION_TOKEN_TTL_SECONDS`, default 1800s)
+whose `sub` is the target user and whose `act` claim identifies the acting
+administrator. Only `admin` may call it; the target must be active, must not be
+the caller, and must not be another administrator. Managers get 403. The token
+is body-only, is never accompanied by a refresh token/cookie, and is rejected
+if the DB role of the target is `admin` (for example after a promotion). The
+client swaps its in-memory access token for the impersonation token, so every
+subsequent request is enforced against the target's role and tenant. Exiting
+restores the administrator's token and calls `DELETE /admin/users/:id/impersonate`
+to record a best-effort end event. Actions performed while impersonating are
+audited with the target as actor and `payload.impersonated_by = {id, role}` for
+the administrator.
 
 ### **3.8 Admin Tenants** *(admin only)*
 ```
@@ -1009,6 +1025,30 @@ Every protected request carries a JWT signed with `JWT_SECRET`. The payload cont
 }
 ```
 
+Administrator **impersonation tokens** add two claims and are always
+short-lived:
+
+```json
+{
+  "sub": "<target_user_id>",
+  "tenant_id": "<target_tenant_id>",
+  "role": "manager | user",
+  "act": {"sub": "<admin_user_id>", "role": "admin"},
+  "imp": true,
+  "exp": 1234567890,
+  "iat": 1234567890
+}
+```
+
+`act` follows the RFC 8693 actor-claim convention. `get_current_user` attaches
+it to the DB-loaded user as `user.impersonator` so audit writes can record both
+identities; it rejects an `act` token whose target currently has the `admin`
+role. The TTL is controlled by `IMPERSONATION_TOKEN_TTL_SECONDS` (default 1800)
+and no refresh token is ever issued for an impersonation session — the browser
+keeps the administrator's refresh cookie, so a reload restores the admin. The
+frontend never calls `/auth/refresh` while impersonating; a 401 exits the
+impersonation instead of silently elevating back to admin.
+
 **Why no `permissions` field:** The three roles are rigid and fully defined — a manager always has exactly the same capabilities as every other manager. There is nothing a `permissions` array could express that `role` does not already cover. Putting a derived permissions list in the JWT would create a split-brain risk: if the token's claims diverge from DB state (e.g. a role change before token expiry), the backend could enforce stale permissions. All access decisions are derived from `role` at request time using a single authorisation dependency injected into every protected endpoint.
 
 ### Role enforcement rules
@@ -1023,6 +1063,7 @@ Every protected request carries a JWT signed with `JWT_SECRET`. The payload cont
 ### Token lifetime and refresh
 
 - Access token TTL: configurable via `JWT_EXPIRES_IN` (default 3600 seconds)
+- Impersonation token TTL: configurable via `IMPERSONATION_TOKEN_TTL_SECONDS` (default 1800 seconds); never refreshable
 - Refresh token: issued alongside the access token; stored as an `httpOnly` cookie; TTL configurable via `JWT_REFRESH_EXPIRES_IN` (default 7 days)
 - The `/auth/refresh` endpoint validates the refresh token cookie and issues a new access token
 - On logout, the refresh token is invalidated server-side via a Redis denylist keyed by `jti` claim

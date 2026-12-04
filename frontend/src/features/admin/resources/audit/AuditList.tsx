@@ -32,6 +32,8 @@ const ACTION_LABELS: Record<string, { label: string; color: string }> = {
   "user.created": { label: "User Created", color: "green" },
   "user.updated": { label: "User Updated", color: "blue" },
   "user.deleted": { label: "User Deleted", color: "red" },
+  "user.impersonation_started": { label: "Impersonation Started", color: "orange" },
+  "user.impersonation_ended": { label: "Impersonation Ended", color: "blue" },
   "tenant.created": { label: "Tenant Created", color: "green" },
   "tenant.updated": { label: "Tenant Updated", color: "blue" },
   "tenant.deleted": { label: "Tenant Deleted", color: "red" },

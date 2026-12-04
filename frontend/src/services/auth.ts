@@ -72,6 +72,30 @@ export async function getMe(): Promise<UserProfile> {
   return api<UserProfile>("/users/me");
 }
 
+/** Response from the administrator impersonation endpoint (Issue #679). */
+export interface ImpersonationSession {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  impersonated_user: UserProfile;
+}
+
+/** Start an administrator impersonation session. */
+export async function impersonateUser(
+  userId: string,
+): Promise<ImpersonationSession> {
+  return api<ImpersonationSession>(`/admin/users/${userId}/impersonate`, {
+    method: "POST",
+  });
+}
+
+/** Record that the administrator ended an impersonation session. */
+export async function endImpersonation(userId: string): Promise<void> {
+  return api<void>(`/admin/users/${userId}/impersonate`, {
+    method: "DELETE",
+  });
+}
+
 export async function setDefaultModel(modelId: string | null): Promise<void> {
   return api<void>("/users/me/default-model", {
     method: "PUT",

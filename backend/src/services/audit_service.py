@@ -52,6 +52,19 @@ async def write_audit_log(
     elif tenant_id is not None:
         tenant_id = str(tenant_id)
 
+    # When the action is performed inside an impersonation session, record the
+    # real administrator alongside the target actor.  The claim is attached by
+    # ``get_current_user``; normal actors are unaffected (payload stays None).
+    impersonator = getattr(actor, "impersonator", None)
+    if impersonator:
+        payload = {
+            **(payload or {}),
+            "impersonated_by": {
+                "id": impersonator.get("sub"),
+                "role": impersonator.get("role"),
+            },
+        }
+
     log = AuditLog(
         tenant_id=tenant_id,  # type: ignore[arg-type]
         tenant_name=getattr(actor, "tenant_name", None),  # denormalized snapshot

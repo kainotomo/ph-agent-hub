@@ -13,6 +13,7 @@ import {
   Tag,
   Popconfirm,
   message,
+  Modal,
   Switch,
   Grid,
   List,
@@ -20,14 +21,16 @@ import {
   Typography,
   Select,
   Input,
+  Tooltip,
 } from "antd";
 import {
   EditOutlined,
   DeleteOutlined,
   CopyOutlined,
   SearchOutlined,
+  UserSwitchOutlined,
 } from "@ant-design/icons";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   listUsers,
@@ -38,6 +41,8 @@ import {
 } from "../../services/admin";
 import { useAdminTable } from "../../hooks/useAdminTable";
 import { useDebounce } from "../../../../shared/hooks/useDebounce";
+import { useAuth } from "../../../../providers/AuthProvider";
+import { canImpersonate } from "../../utils/impersonation";
 import { UserForm } from "./UserForm";
 import { formatCurrency } from "../../../../shared/utils/formatCurrency";
 
@@ -52,8 +57,11 @@ export function UserList() {
   const screens = useBreakpoint();
   const isMobile = !screens.md;
   const queryClient = useQueryClient();
+  const { user, startImpersonation } = useAuth();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const tenantId = searchParams.get("tenant_id") || undefined;
+  const [impersonatingId, setImpersonatingId] = useState<string | null>(null);
 
   const debouncedSearch = useDebounce(searchText, 300);
 
@@ -73,6 +81,53 @@ export function UserList() {
   });
 
   const tenantNameById = new Map((tenants?.items || []).map((t) => [t.id, t.name]));
+
+  const confirmImpersonate = (record: UserData) => {
+    Modal.confirm({
+      title: `Impersonate ${record.display_name}?`,
+      content: (
+        <div>
+          <p>
+            You will act as <strong>{record.email}</strong> until you stop
+            impersonating. Their connected accounts and tools are available to
+            you, and usage is attributed to them.
+          </p>
+          <p style={{ marginBottom: 0 }}>
+            This action is audited, ends automatically, and a page reload ends
+            the impersonation.
+          </p>
+        </div>
+      ),
+      okText: "Impersonate",
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        setImpersonatingId(record.id);
+        try {
+          await startImpersonation(record.id);
+          navigate("/chat");
+        } catch (err) {
+          message.error(
+            err instanceof Error ? err.message : "Failed to impersonate user",
+          );
+        } finally {
+          setImpersonatingId(null);
+        }
+      },
+    });
+  };
+
+  const impersonateButton = (record: UserData) =>
+    canImpersonate(user, record) ? (
+      <Tooltip key="impersonate" title="Impersonate user">
+        <Button
+          icon={<UserSwitchOutlined />}
+          size="small"
+          loading={impersonatingId === record.id}
+          onClick={() => confirmImpersonate(record)}
+          aria-label={`Impersonate ${record.display_name}`}
+        />
+      </Tooltip>
+    ) : null;
 
   const deleteMutation = useMutation({
     mutationFn: deleteUser,
@@ -149,6 +204,7 @@ export function UserList() {
       key: "actions",
       render: (_: unknown, record: UserData) => (
         <Space>
+          {impersonateButton(record)}
           <Button
             icon={<EditOutlined />}
             size="small"
@@ -237,6 +293,7 @@ export function UserList() {
               size="small"
               style={{ marginBottom: 8 }}
               actions={[
+                impersonateButton(user),
                 <Button
                   icon={<EditOutlined />}
                   type="link"

@@ -137,6 +137,29 @@ async def get_temp_messages(session_id: str) -> list[dict]:
     return json.loads(raw)
 
 
+async def replace_temp_messages(session_id: str, messages: list[dict]) -> None:
+    """Replace a temporary session's whole message list in one write.
+
+    Issue #681 — a summary commit must set the ``summarized`` flags and append
+    the summary row together.  The old two-write sequence could persist the
+    flags without the summary (or the reverse) when the process died between
+    them.  The session TTL is reused so a rewrite cannot shorten it.
+    """
+    import json
+
+    r = await get_redis()
+    msg_key = f"{TEMP_SESSION_PREFIX}{session_id}:messages"
+    session_key = f"{TEMP_SESSION_PREFIX}{session_id}"
+
+    ttl = await r.ttl(session_key)
+    ttl = ttl if ttl and ttl > 0 else settings.TEMPORARY_SESSION_TTL_SECONDS
+    pipe = r.pipeline()
+    pipe.setex(msg_key, ttl, json.dumps(messages))
+    # Keep the session blob alive at least as long as its messages.
+    pipe.expire(session_key, ttl)
+    await pipe.execute()
+
+
 # ---------------------------------------------------------------------------
 # Stream cancellation helpers — used by the SSE streaming endpoint to
 # signal an in-progress agent run that it should abort.

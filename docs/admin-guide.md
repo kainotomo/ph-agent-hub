@@ -895,6 +895,38 @@ a small tail, so paging forward through a large document does not re-deliver
 text the previous page already carried; single-line payloads keep both ends
 (Issue #672).
 
+**Context-window recovery (Issue #681).** A session that outgrew the model
+window used to deadlock: auto-summarization triggered only after a
+`characters / 4` estimate crossed 75 % of the declared window, the one-shot
+summary request was itself larger than the window, and a failed summary changed
+no state — so every retry re-sent the same ~1M-token request. The runner now
+budgets in tokens with a deliberately conservative, content-aware estimate
+(ASCII letters 4 per token, digits and punctuation 1 per token, Greek/Cyrillic
+1 per token, CJK 2 per token), reserves the model's response budget, and
+replays history against that bound (newest messages first; the newest message
+is kept even when it alone exceeds the budget). Summarization is split into
+batches of at most `CONTEXT_SUMMARY_INPUT_RATIO` of the usable window (default
+40 %), capped at `CONTEXT_SUMMARY_MAX_CHUNKS_PER_TURN` calls per turn
+(default 4); the flags and the summary row commit atomically, and a failure
+leaves no half-state, emits a `summarization_failed` warning and continues with
+a shortened history. During a turn a projection of the next round's prompt
+stops the turn with `stop_reason="context_limit"` before the provider rejects
+it, and a provider rejection is classified as `context_length_exceeded` and
+remembered for that exact input (`CONTEXT_SUMMARY_SKIP_TTL_SECONDS`), so the
+identical failing request is not paid for again. The next turn compacts first
+and replays only the compaction budget's worth of history, which guarantees
+forward progress. A request whose prompt size (the previous turn's
+provider-reported `last_input_tokens`) is larger than the declared window is
+ignored for the trigger: that value belongs to the cumulative-accounting defect
+tracked separately, not to a single prompt. The per-turn `metrics` part carries
+`context_plan` (`window_tokens`, `prompt_budget_tokens`,
+`prompt_estimated_tokens`, `history_tokens_estimated`, `history_truncated`,
+the summarization outcome, `measured_prompt_tokens`, and the
+`context_length_hit` / `context_limit_reached` flags). The current turn's own
+user message is no longer replayed twice, so a file-injected request is paid
+for once. A message that cannot fit even alone fails before any request is
+sent, with HTTP 413 and `code="context_length_exceeded"`.
+
 **Host file access (`read_file`, Issue #658).** The agent reads files that live
 on the hub host — a repository prompt, a CSV under `data/`, a generated report
 — with the built-in `read_file` tool instead of a shell/MCP command. It is

@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.20.0] — 2026-12-07
+
+### Fixed
+- **Auto-summarization deadlock at the context limit (Issue #681)** — a session
+  that outgrew the model window could neither continue nor recover. Context
+  decisions used a `characters / 4` estimate that undercounts Greek text and
+  dense JSON by ~1.7×, so summarization triggered only after the request was
+  already past the provider's limit; the summary request was itself unbounded
+  (1,470,392 tokens against a 1,048,576-token limit) and a failed summary left
+  no state, so every retry re-sent the same ~1M-token request. The runner now
+  budgets in tokens with a conservative, content-aware estimator, sizes the
+  summary input from the window (`CONTEXT_SUMMARY_INPUT_RATIO`, default 40 %)
+  and splits it into batches (`CONTEXT_SUMMARY_MAX_CHUNKS_PER_TURN`), commits
+  the `summarized` flags and the summary row atomically, and continues with a
+  bounded, newest-first history when summarization fails instead of
+  deadlocking. A mid-turn projection of the next round's prompt stops the turn
+  with `stop_reason="context_limit"` before the provider rejects it; a provider
+  rejection is classified as `context_length_exceeded` and memoized for that
+  input so the identical failing request is not retried. The next turn
+  compacts first and replays only the compaction budget's worth of history. A
+  message that cannot fit even alone fails before any request is sent (HTTP
+  413, `code="context_length_exceeded"`).
+- **The current turn's user message was replayed twice** — the streaming path
+  persists the user message before building context, so the replayed history
+  block contained it and then the prompt appended `Current message: …` again.
+  The just-persisted row is now excluded from the replay (Issue #681).
+- **Summarization failure was silent** — it is now a `summarization_failed`
+  `warning` stream event, a warning log line, and the `context_plan` part of the
+  turn's `metrics` (window, budget, estimate, batch outcome and the
+  `context_length_hit` / `context_limit_reached` flags). The manual
+  `POST /session/{id}/summarize` endpoint uses the same bounded, atomic path and
+  reports a context-size failure distinctly from a provider failure.
+
+### Changed
+- History replay is packed newest-first against a token budget instead of
+  slicing the tail of a character string; when nothing is truncated the output
+  is unchanged. `context_stats["history_messages"]` now counts only the
+  messages actually replayed.
+- The `metrics` part gains `context_plan`; `stop_reason` and `stream_end` can be
+  `context_limit`; the `summarized` event still reports the number of messages
+  compressed.
+
+### Configuration
+- New settings: `CONTEXT_SUMMARY_INPUT_RATIO` (0.40),
+  `CONTEXT_SUMMARY_MAX_CHUNKS_PER_TURN` (4),
+  `CONTEXT_SUMMARY_TIMEOUT_SECONDS` (180) and
+  `CONTEXT_SUMMARY_SKIP_TTL_SECONDS` (3600).
+
+### Notes
+- The multi-round usage-accounting discrepancy recorded in Issue #681
+  (per-round samples summed into a run-cumulative total) is **not** changed
+  here; it is tracked in its own issue because it affects billing and session
+  statistics. A provider-reported prompt size above the declared window is
+  ignored for summarization triggering until that fix lands.
+
+---
+
 ## [3.19.0] — 2026-12-04
 
 ### Added

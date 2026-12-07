@@ -83,7 +83,16 @@ negative or zero. Provider usage is normalized at ingestion by
 `agents/usage_buckets.py`: Anthropic's cache-qualified keys and input that
 excludes cache traffic, OpenAI Responses' `openai.cached_input_tokens`, and
 MAF's standard keys all become disjoint input/cache-read/cache-write/output
-buckets. Workflow turns report executed executors and executor wall time
+buckets. Streamed usage is accumulated by `_run_agent_stream`: MAF's
+function-invocation layer (core ≥1.22, including the pinned 1.26) rewrites every
+usage content from the second model round onward into a run-cumulative snapshot
+tagged `merge_mode="replace"`, so the runner adds only that sample's difference
+from the rounds already accounted within the same `agent.run` attempt;
+per-request samples are still summed, and a per-attempt baseline keeps a
+reasoning-only retry's fresh cumulative series from being measured against the
+previous attempt. The resulting `tokens_in` / `cumulative_input_tokens` is the
+provider aggregate for the turn, not a sum of cumulative snapshots (Issue
+#682). Workflow turns report executed executors and executor wall time
 (`timing_model="workflow_executor"`) but do not enter TTFT/TPS averages.
 Legacy messages without v2 timing keep their LLM/tool time and omit TTFT/TPS
 rather than presenting the old per-turn first-text value as model latency.

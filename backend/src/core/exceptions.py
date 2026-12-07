@@ -86,6 +86,36 @@ class ServiceUnavailableError(AppException):
         super().__init__(message, status_code=503)
 
 
+class ContextWindowExceededError(AppException):
+    """The turn's own input cannot fit the model's context window (Issue #681).
+
+    Raised before any model call, so no oversized request is sent and the next
+    turn can summarize/compact instead of retrying the same failing input.
+    """
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        window_tokens: int | None = None,
+        required_tokens: int | None = None,
+    ):
+        extra = {"code": "context_length_exceeded"}
+        if window_tokens is not None:
+            extra["window_tokens"] = int(window_tokens)
+        if required_tokens is not None:
+            extra["required_tokens"] = int(required_tokens)
+        super().__init__(
+            message
+            or (
+                "This message is too large for the model's context window. "
+                "Reduce the attached content or use a model with a larger window."
+            ),
+            status_code=413,
+            extra=extra,
+        )
+
+
 class InsufficientBalanceError(AppException):
     def __init__(self, message: str = "Insufficient balance. Please contact your administrator to top up."):
         super().__init__(message, status_code=402)

@@ -16,6 +16,7 @@
 # =============================================================================
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -40,8 +41,23 @@ from agent_framework import (
 
 from ..core.build_info import get_app_version
 from ..core.config import settings
-from ..core.exceptions import ValidationError, NotFoundError
+from ..core.exceptions import (
+    ContextWindowExceededError,
+    NotFoundError,
+    ValidationError,
+)
 from .budget import RunBudget, budget_from_settings, resolve_run_budget
+from .context_budget import (
+    MIN_HISTORY_BUDGET_TOKENS,
+    SUMMARIZE_THRESHOLD,
+    PromptBudget,
+    clip_text_to_tokens,
+    compaction_token_budget,
+    estimate_tokens_conservative,
+    is_context_length_error,
+    plan_batches,
+    prompt_budget_for,
+)
 from .subagent_bus import SubagentBus, register_bus, remove_bus
 from .usage_buckets import usage_buckets
 from .deepseek_patch import contains_dsml, strip_dsml_markers
@@ -58,6 +74,7 @@ from ..core.redis import (
     clear_stream_cancel,
     get_temp_messages,
     get_temp_session,
+    replace_temp_messages,
     set_live_usage,
     store_follow_up_questions,
 )
@@ -641,29 +658,70 @@ def _msg_get(msg, attr: str, default=None):
     return getattr(msg, attr, default)
 
 
-def _iter_history_entries(messages: list):
-    """Yield ``(sender, text)`` for every message rendered into history.
+def _iter_history_items(
+    messages: list,
+    exclude_message_ids: set[str] | None = None,
+):
+    """Yield ``(message, sender, text)`` for every message replayed as history.
 
     These are exactly the messages ``_format_conversation_history`` puts in
-    the replayed block: not summarized, and carrying extractable text.
-    Factored out so the Issue #661 ``history_messages`` count can never drift
-    from what is actually rendered.
+    the replayed block: not summarized, carrying extractable text, and not
+    excluded as the current turn's own user message.  Issue #681 — the
+    streaming path persists that row before building context, so without the
+    exclusion the prompt carried the request twice (once in the history block
+    and once after ``Current message:``).
     """
     for msg in messages:
         if _msg_get(msg, "summarized", False):
             continue  # Compressed into the summary system message
+        if exclude_message_ids:
+            msg_id = _msg_get(msg, "id", "")
+            if msg_id and str(msg_id) in exclude_message_ids:
+                continue
         text = _extract_message_text(_msg_get(msg, "content"))
         if not text:
             continue
-        yield _msg_get(msg, "sender", ""), text
+        yield msg, _msg_get(msg, "sender", ""), text
 
 
-def _count_history_messages(messages: list) -> int:
+def _iter_history_entries(
+    messages: list,
+    exclude_message_ids: set[str] | None = None,
+):
+    """Yield ``(sender, text)`` for every message rendered into history."""
+    for _msg, sender, text in _iter_history_items(
+        messages, exclude_message_ids
+    ):
+        yield sender, text
+
+
+def _count_history_messages(
+    messages: list,
+    exclude_message_ids: set[str] | None = None,
+) -> int:
     """Count the stored messages that render into replayed history (Issue #661)."""
-    return sum(1 for _ in _iter_history_entries(messages))
+    return sum(1 for _ in _iter_history_entries(messages, exclude_message_ids))
 
 
-def _format_conversation_history(messages: list) -> str:
+def _render_history_entry(sender: str, text: str) -> str:
+    """Render one history entry exactly as the replay block formats it.
+
+    Shared by the replay builder and the summary chunker so the text the
+    summarizer sees is the text the model would have replayed.
+    """
+    if sender == "user":
+        return f"User: {text}"
+    if sender == "assistant":
+        return f"Assistant: {text}"
+    if sender == "system":
+        return f"[Summary of earlier conversation]\n{text}"
+    return ""
+
+
+def _format_conversation_history(
+    messages: list,
+    exclude_message_ids: set[str] | None = None,
+) -> str:
     """Format a list of message dicts/ORMs into a readable history string.
 
     Used to inject past conversation into the model context.
@@ -674,13 +732,10 @@ def _format_conversation_history(messages: list) -> str:
 
     lines: list[str] = ["[Previous conversation]"]
 
-    for sender, text in _iter_history_entries(messages):
-        if sender == "user":
-            lines.append(f"User: {text}")
-        elif sender == "assistant":
-            lines.append(f"Assistant: {text}")
-        elif sender == "system":
-            lines.append(f"[Summary of earlier conversation]\n{text}")
+    for sender, text in _iter_history_entries(messages, exclude_message_ids):
+        rendered = _render_history_entry(sender, text)
+        if rendered:
+            lines.append(rendered)
 
     if len(lines) == 1:
         return ""  # Only the header, no actual messages
@@ -688,38 +743,128 @@ def _format_conversation_history(messages: list) -> str:
     return "\n\n".join(lines)
 
 
+def _last_assistant_metrics(messages: list) -> dict:
+    """Return the most recent assistant turn's persisted ``metrics`` part.
+
+    Issue #681 — the context planner reads the provider-reported prompt size
+    of the previous turn and the flags that say the previous turn hit the
+    window.  Returns ``{}`` when no assistant metrics part exists.
+    """
+    for msg in reversed(list(messages or [])):
+        if _msg_get(msg, "sender", "") != "assistant":
+            continue
+        content = _msg_get(msg, "content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "metrics":
+                return part
+        return {}
+    return {}
+
+
+#: Fallback replayed-history budget when the model declares no window.
+HISTORY_BUDGET_FALLBACK_TOKENS = 8_000
+
+
+def _history_budget_for(context_length: int | None) -> int:
+    """Standalone history budget used by direct ``_build_history_string`` calls.
+
+    Callers that know the system/tool/user overhead pass an explicit budget
+    (the planner's ``history_budget``); this default mirrors the trigger
+    threshold so a standalone call truncates at the same point.
+    """
+    if not context_length:
+        return HISTORY_BUDGET_FALLBACK_TOKENS
+    window = int(context_length)
+    reserve = max(1024, min(4096, window // 4))
+    hard_limit = max(window // 2, window - reserve)
+    return max(MIN_HISTORY_BUDGET_TOKENS, int(hard_limit * SUMMARIZE_THRESHOLD))
+
+
+def _build_history(
+    messages: list,
+    context_length: int | None,
+    *,
+    history_budget_tokens: int | None = None,
+    exclude_message_ids: set[str] | None = None,
+) -> tuple[str, int]:
+    """Build the replayed history string and the number of messages replayed.
+
+    Issue #681 — packs whole messages newest-first against a *token* budget
+    measured by the conservative estimator, instead of slicing the tail of a
+    character string.  When no truncation is needed the output is identical to
+    ``_format_conversation_history``.  A single message larger than the whole
+    budget keeps its head and tail, so the newest message is never lost.
+    """
+    rendered_entries = [
+        entry
+        for entry in (
+            _render_history_entry(sender, text)
+            for sender, text in _iter_history_entries(
+                messages, exclude_message_ids
+            )
+        )
+        if entry
+    ]
+    if not rendered_entries:
+        return "", 0
+
+    budget = (
+        int(history_budget_tokens)
+        if history_budget_tokens is not None
+        else _history_budget_for(context_length)
+    )
+    budget = max(1, budget)
+
+    header = "[Previous conversation]"
+    omission = "...\n(earlier conversation omitted)\n\n"
+    used = estimate_tokens_conservative(header) + estimate_tokens_conservative(
+        omission
+    )
+    selected: list[str] = []
+
+    for entry in reversed(rendered_entries):
+        cost = estimate_tokens_conservative(entry) + 2  # blank-line separator
+        if used + cost <= budget:
+            selected.append(entry)
+            used += cost
+            continue
+        if not selected:
+            remaining = max(1, budget - used)
+            clipped = clip_text_to_tokens(entry, remaining)
+            if clipped:
+                selected.append(clipped)
+        break
+
+    if not selected:
+        return "", 0
+
+    omitted = len(selected) < len(rendered_entries)
+    prefix = header + "\n\n" + (omission if omitted else "")
+    return prefix + "\n\n".join(reversed(selected)), len(selected)
+
+
 def _build_history_string(
     messages: list,
     context_length: int | None,
+    *,
+    history_budget_tokens: int | None = None,
+    exclude_message_ids: set[str] | None = None,
 ) -> str:
     """Build conversation history for inclusion in the model context.
 
     Respects a token budget to avoid the history itself consuming too
-    much of the context window. Includes up to 60% of context_length
-    for history, leaving room for system prompt, tools, and the new
-    user message + response.
+    much of the context window.  Issue #681 — the budget is the planner's
+    token budget, never ``characters / 4``.
     """
-    if not messages:
-        return ""
-
-    full_history = _format_conversation_history(messages)
-    if not full_history:
-        return ""
-
-    # Budget: 60% of context_length for history
-    if context_length:
-        history_budget_tokens = int(context_length * 0.6)
-        history_budget_chars = history_budget_tokens * CHARS_PER_TOKEN_ESTIMATE
-    else:
-        history_budget_chars = 8000 * CHARS_PER_TOKEN_ESTIMATE  # ~32K chars default
-
-    if len(full_history) <= history_budget_chars:
-        return full_history
-
-    # Truncate from the beginning (oldest messages first)
-    # Keep the last history_budget_chars characters
-    truncated = "...\n(earlier conversation omitted)\n\n" + full_history[-history_budget_chars:]
-    return truncated
+    text, _replayed = _build_history(
+        messages,
+        context_length,
+        history_budget_tokens=history_budget_tokens,
+        exclude_message_ids=exclude_message_ids,
+    )
+    return text
 
 
 async def _get_messages_for_session(
@@ -745,128 +890,397 @@ async def _get_messages_for_session(
         return list(result.scalars().all())
 
 
+#: Redis-memo prefix for a deterministic context-length summarization failure
+#: (Issue #681).  The same input is not paid for again while the memo lives.
+SUMMARY_SKIP_PREFIX = "summary:skip:"
+
+#: Conservative allowance for the prompt template around a summary batch.
+SUMMARY_PROMPT_OVERHEAD_TOKENS = 512
+
+
+def _summary_digest(messages_to_summarize: list) -> str:
+    """Stable digest of exactly what a summarization run would consume."""
+    hasher = hashlib.sha256()
+    for msg in messages_to_summarize:
+        hasher.update(
+            str(_msg_get(msg, "id", "")).encode("utf-8", "surrogatepass")
+        )
+        hasher.update(b"\x00")
+        hasher.update(
+            _extract_message_text(_msg_get(msg, "content")).encode(
+                "utf-8", "surrogatepass"
+            )
+        )
+        hasher.update(b"\x1e")
+    return hasher.hexdigest()[:32]
+
+
+async def _summary_skip_is_memoized(session_id: str, digest: str) -> bool:
+    """Best-effort Redis check; never fail a turn because Redis is down."""
+    try:
+        from ..core.redis import get_redis
+
+        redis = await get_redis()
+        return bool(
+            await redis.exists(f"{SUMMARY_SKIP_PREFIX}{session_id}:{digest}")
+        )
+    except Exception:
+        logger.debug(
+            "Summary skip memo unavailable for session %s", session_id,
+            exc_info=True,
+        )
+        return False
+
+
+async def _memoize_summary_skip(session_id: str, digest: str) -> None:
+    """Remember a deterministic context-length summary failure for this input."""
+    try:
+        from ..core.redis import get_redis
+
+        ttl = int(
+            getattr(settings, "CONTEXT_SUMMARY_SKIP_TTL_SECONDS", 3600) or 3600
+        )
+        redis = await get_redis()
+        await redis.setex(
+            f"{SUMMARY_SKIP_PREFIX}{session_id}:{digest}",
+            max(60, ttl),
+            "context_length_exceeded",
+        )
+    except Exception:
+        logger.debug(
+            "Could not memoize summary skip for session %s", session_id,
+            exc_info=True,
+        )
+
+
+def _summary_merge_prompt(summaries: list[str], conversation: str) -> str:
+    """Prompt for merging existing/partial summaries with newer messages."""
+    summaries_block = "\n".join(f"- {summary}" for summary in summaries)
+    if conversation:
+        return (
+            "You are maintaining a running conversation summary. "
+            "Below are one or more EXISTING summaries of earlier parts "
+            "of the conversation, followed by newer messages. "
+            "Merge everything into a SINGLE concise summary.\n\n"
+            "=== EXISTING SUMMARIES (merge these into your response) ===\n"
+            f"{summaries_block}\n\n"
+            "=== NEWER CONVERSATION ===\n"
+            f"{conversation}\n\n"
+            "Produce ONE consolidated summary. Focus on key topics, "
+            "decisions, important facts, and pending questions. "
+            "Write in plain English, no more than 200 words. "
+            "Do NOT use meta-phrases like 'The conversation covered' — "
+            "just state the facts directly as a compact record."
+        )
+    return (
+        "Below are multiple conversation summaries. "
+        "Merge them into a SINGLE concise summary.\n\n"
+        "=== SUMMARIES TO MERGE ===\n"
+        f"{summaries_block}\n\n"
+        "Produce ONE consolidated summary. Focus on key topics, "
+        "decisions, important facts, and pending questions. "
+        "Write in plain English, no more than 200 words. "
+        "Do NOT use meta-phrases — just state the facts directly."
+    )
+
+
+def _summary_standard_prompt(conversation: str) -> str:
+    """Prompt for summarizing a batch that has no prior summary."""
+    return (
+        "Summarize the following conversation concisely. "
+        "Focus on key topics discussed, decisions made, important facts shared, "
+        "and any pending questions or action items. "
+        "Write in plain English, no more than 200 words. "
+        "Do NOT include phrases like 'The conversation covered' or 'The user and assistant discussed' — "
+        "just state the facts directly as a compact record.\n\n"
+        f"{conversation}"
+    )
+
+
 async def _generate_summary(
     model: Model,
     model_client: Any,
     messages_to_summarize: list,
     temperature: float = 0.3,
+    *,
+    budget: PromptBudget | None = None,
+    progress_out: dict | None = None,
+    session_id: str | None = None,
 ) -> str | None:
-    """Use the configured model to generate a concise summary of past messages.
+    """Summarize past messages in bounded batches (Issue #681).
 
-    Detects existing summary system messages in the input and merges them
-    into a single consolidated summary, avoiding summary accumulation over
-    very long conversations.
+    The old implementation formatted every selected message into one user
+    message.  On the reported session that request was 1,470,392 tokens against
+    a 1,048,576-token provider limit, so summarization could never succeed and
+    the session deadlocked.  The conversation is now split into batches that
+    each fit a fraction of the model window, summarized sequentially, and the
+    running summary is merged into the next batch.
 
-    Creates a fresh non-thinking client for the summarization call.
-    Returns None on failure (summarization is best-effort).
+    Existing summary system messages are merged instead of treated as raw
+    conversation, so summaries never accumulate.
+
+    Args:
+        budget: The model's ``PromptBudget``; derived from *model* when omitted.
+        progress_out: Filled with the batching outcome:
+            ``batches_planned``, ``batches_processed``, ``processed_message_ids``
+            (``None`` on failure — nothing may be marked), ``code``,
+            ``message`` and ``context_length_failure``.
+        session_id: Used only for diagnostics.
+
+    Returns:
+        The consolidated summary, or ``None`` on any failure.  A failure never
+        marks a message or writes a summary row; the caller falls back to a
+        bounded history.
     """
+    progress = progress_out if progress_out is not None else {}
+    progress.setdefault("batches_planned", 0)
+    progress.setdefault("batches_processed", 0)
+    progress.setdefault("processed_message_ids", None)
+    progress.setdefault("code", None)
+    progress.setdefault("message", None)
+    progress.setdefault("context_length_failure", False)
+
     if not messages_to_summarize:
         return None
 
     # Separate existing summary system messages from regular messages.
-    # Existing summaries should be merged into the new one rather than
-    # treated as raw conversation, which would bloat the prompt.
     existing_summaries: list[str] = []
     regular_messages: list = []
-
+    summary_row_ids: list[str] = []
     for msg in messages_to_summarize:
-        sender = _msg_get(msg, "sender", "")
-        if sender == "system":
-            # This is a previous summary — extract its text
-            content = _msg_get(msg, "content")
-            text = _extract_message_text(content)
+        if _msg_get(msg, "sender", "") == "system":
+            text = _extract_message_text(_msg_get(msg, "content"))
             if text:
                 existing_summaries.append(text)
+            msg_id = str(_msg_get(msg, "id", "") or "")
+            if msg_id:
+                summary_row_ids.append(msg_id)
         else:
             regular_messages.append(msg)
 
-    # Build the conversation text for the regular (non-summary) messages
-    conversation_text = _format_conversation_history(regular_messages)
-
-    # Build the full prompt: merge existing summaries with new content
-    if existing_summaries:
-        # There are previous summaries — ask the LLM to merge them
-        summaries_block = "\n".join(
-            f"- {s}" for s in existing_summaries
+    blocks: list[str] = []
+    block_ids: list[str] = []
+    for msg in regular_messages:
+        rendered = _render_history_entry(
+            _msg_get(msg, "sender", ""),
+            _extract_message_text(_msg_get(msg, "content")),
         )
-        if conversation_text:
-            summary_prompt = (
-                "You are maintaining a running conversation summary. "
-                "Below are one or more EXISTING summaries of earlier parts "
-                "of the conversation, followed by newer messages. "
-                "Merge everything into a SINGLE concise summary.\n\n"
-                "=== EXISTING SUMMARIES (merge these into your response) ===\n"
-                f"{summaries_block}\n\n"
-                "=== NEWER CONVERSATION ===\n"
-                f"{conversation_text}\n\n"
-                "Produce ONE consolidated summary. Focus on key topics, "
-                "decisions, important facts, and pending questions. "
-                "Write in plain English, no more than 200 words. "
-                "Do NOT use meta-phrases like 'The conversation covered' — "
-                "just state the facts directly as a compact record."
-            )
-        else:
-            # Only summaries, no regular messages — merge them directly
-            summary_prompt = (
-                "Below are multiple conversation summaries. "
-                "Merge them into a SINGLE concise summary.\n\n"
-                "=== SUMMARIES TO MERGE ===\n"
-                f"{summaries_block}\n\n"
-                "Produce ONE consolidated summary. Focus on key topics, "
-                "decisions, important facts, and pending questions. "
-                "Write in plain English, no more than 200 words. "
-                "Do NOT use meta-phrases — just state the facts directly."
-            )
-    elif conversation_text:
-        # No existing summaries — standard summarization
-        summary_prompt = (
-            "Summarize the following conversation concisely. "
-            "Focus on key topics discussed, decisions made, important facts shared, "
-            "and any pending questions or action items. "
-            "Write in plain English, no more than 200 words. "
-            "Do NOT include phrases like 'The conversation covered' or 'The user and assistant discussed' — "
-            "just state the facts directly as a compact record.\n\n"
-            f"{conversation_text}"
-        )
-    else:
-        return None
+        if rendered:
+            blocks.append(rendered)
+            block_ids.append(str(_msg_get(msg, "id", "") or ""))
 
-    messages_payload = [
-        {"role": "user", "content": summary_prompt},
+    if not blocks and not existing_summaries:
+        return None  # nothing to summarize
+
+    effective_budget = budget or prompt_budget_for(
+        model,
+        summary_input_ratio=float(
+            getattr(settings, "CONTEXT_SUMMARY_INPUT_RATIO", 0.40) or 0.40
+        ),
+        compaction_ceiling=COMPACTION_TOKEN_CEILING,
+    )
+    summary_text_budget = (
+        effective_budget.summary_text_budget
+        if effective_budget is not None
+        else 4000
+    )
+    max_batches = int(
+        getattr(settings, "CONTEXT_SUMMARY_MAX_CHUNKS_PER_TURN", 4) or 0
+    )
+    batches, total_planned = plan_batches(
+        blocks, summary_text_budget, max_batches
+    )
+    progress["batches_planned"] = total_planned
+    batch_ids: list[list[str]] = [
+        [block_ids[index] for index in batch.indices] for batch in batches
     ]
 
     try:
-        # Create a fresh client (non-thinking mode for simpler output)
         from ..models.base import get_chat_client
 
         fresh_client = get_chat_client(model, thinking_enabled=False)
-
-        model_max_tokens = getattr(model, "max_tokens", None) or 4096
-        summary_max_tokens = max(300, min(model_max_tokens, 2000))
-
-        # Use MAF's standard get_response() instead of accessing .client
-        from agent_framework import Message as MafMessage
-
-        maf_messages = [
-            MafMessage("user", [summary_prompt]),
-        ]
-        maf_response = await fresh_client.get_response(
-            messages=maf_messages,
-            options={"temperature": temperature, "max_tokens": summary_max_tokens},
-        )
-        summary = maf_response.messages[-1].text if maf_response.messages else ""
-        summary = (summary or "").strip()
-
-        model_context_length = getattr(model, "context_length", None)
-        summary_cap = _compute_summary_cap(model_context_length)
-        if summary and len(summary) > summary_cap:
-            summary = summary[:summary_cap] + "..."
-
-        return summary if summary else None
-
     except Exception:
-        logger.exception("Failed to generate conversation summary")
+        logger.exception(
+            "Could not build a summarization client for session %s", session_id
+        )
+        progress["code"] = "summarizer_error"
+        progress["message"] = "Could not create the summarization client."
         return None
+
+    try:
+        model_max_tokens = int(getattr(model, "max_tokens", None) or 4096)
+    except (TypeError, ValueError):
+        model_max_tokens = 4096
+    summary_max_tokens = max(300, min(model_max_tokens, 2000))
+
+    timeout_s = float(
+        getattr(settings, "CONTEXT_SUMMARY_TIMEOUT_SECONDS", 180) or 0
+    )
+    deadline = time.monotonic() + timeout_s if timeout_s > 0 else None
+    hard_input_limit = (
+        effective_budget.hard_input_limit
+        if effective_budget is not None
+        else 32_000
+    )
+    max_prompt_tokens = max(
+        512, hard_input_limit - summary_max_tokens - SUMMARY_PROMPT_OVERHEAD_TOKENS
+    )
+
+    from agent_framework import Message as _MafMessage
+
+    async def _call_model(prompt: str) -> str:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(
+                    "summarization time budget exhausted"
+                )
+        else:
+            remaining = None
+        response = await asyncio.wait_for(
+            fresh_client.get_response(
+                messages=[_MafMessage("user", [prompt])],
+                options={
+                    "temperature": temperature,
+                    "max_tokens": summary_max_tokens,
+                },
+            ),
+            timeout=remaining,
+        )
+        text = response.messages[-1].text if response.messages else ""
+        text = (text or "").strip()
+        if not text:
+            raise RuntimeError("The model returned an empty summary.")
+        return text
+
+    def _build_prompt(conversation: str, summaries: list[str]) -> str:
+        prompt = (
+            _summary_merge_prompt(summaries, conversation)
+            if summaries
+            else _summary_standard_prompt(conversation)
+        )
+        if estimate_tokens_conservative(prompt) > max_prompt_tokens:
+            # Defence in depth: the batch was planned within the budget, but a
+            # provider with a lower real limit must never see an oversized
+            # summary request.  Clip the conversation and rebuild the prompt.
+            allowed = max(
+                256,
+                summary_text_budget - SUMMARY_PROMPT_OVERHEAD_TOKENS,
+            )
+            conversation = clip_text_to_tokens(conversation, allowed)
+            prompt = (
+                _summary_merge_prompt(summaries, conversation)
+                if summaries
+                else _summary_standard_prompt(conversation)
+            )
+        return prompt
+
+    partials: list[str] = []
+    processed_ids: list[str] = []
+    try:
+        if batches:
+            for position, batch in enumerate(batches):
+                conversation = "\n\n".join(batch.blocks)
+                prompt = _build_prompt(
+                    conversation, existing_summaries + partials
+                )
+                partials.append(await _call_model(prompt))
+                processed_ids.extend(batch_ids[position])
+        else:
+            # Only existing summaries: one merge call, then the old rows are
+            # replaced by the new consolidated one.
+            prompt = _summary_merge_prompt(existing_summaries, "")
+            partials.append(await _call_model(prompt))
+    except Exception as exc:
+        context_failure = is_context_length_error(exc)
+        logger.exception(
+            "Failed to generate conversation summary for session %s "
+            "(%d batch(es) planned, %d done, context_length_failure=%s)",
+            session_id, total_planned, len(partials), context_failure,
+        )
+        progress["code"] = (
+            "context_length_exceeded" if context_failure else "summarizer_error"
+        )
+        progress["message"] = str(exc)[:500]
+        progress["context_length_failure"] = context_failure
+        progress["processed_message_ids"] = None
+        progress["batches_processed"] = 0
+        return None
+
+    summary = (partials[-1] if partials else "").strip()
+    summary_cap = _compute_summary_cap(getattr(model, "context_length", None))
+    if summary and len(summary) > summary_cap:
+        summary = summary[:summary_cap] + "..."
+
+    progress["batches_processed"] = len(batches) if batches else 1
+    progress["processed_message_ids"] = sorted(
+        set(processed_ids + summary_row_ids)
+    )
+    return summary or None
+
+
+async def _commit_summary(
+    db: Any,
+    *,
+    session_id: str,
+    is_temporary: bool,
+    messages_to_mark: list,
+    summary_text: str,
+) -> bool:
+    """Persist a summary and its ``summarized`` flags as one atomic state change.
+
+    Issue #681 — the old code committed the flags first and appended the
+    summary row afterwards, so a failure between the two left messages flagged
+    as summarized with no summary to replace them.  DB sessions use one commit
+    (rollback on failure); temporary sessions rewrite the whole list in one
+    Redis SETEX.
+
+    Returns True when the state was stored.
+    """
+    summary_content = [{"type": "text", "text": summary_text}]
+    now = datetime.now(timezone.utc)
+
+    try:
+        if is_temporary:
+            all_raw = await get_temp_messages(session_id)
+            mark_ids = {
+                str(_msg_get(msg, "id", "")) for msg in messages_to_mark
+            }
+            for raw in all_raw:
+                if str(raw.get("id", "")) in mark_ids:
+                    raw["summarized"] = True
+            all_raw.append({
+                "id": str(uuid.uuid4()),
+                "sender": "system",
+                "content": summary_content,
+                "created_at": now.isoformat(),
+            })
+            await replace_temp_messages(session_id, all_raw)
+        else:
+            for msg in messages_to_mark:
+                if hasattr(msg, "summarized"):
+                    msg.summarized = True
+            db.add(Message(
+                id=str(uuid.uuid4()),
+                session_id=session_id,
+                sender="system",
+                content=summary_content,
+                created_at=now,
+            ))
+            await db.commit()
+        return True
+    except Exception:
+        logger.exception(
+            "Failed to commit summary for session %s; rolling back", session_id
+        )
+        try:
+            await db.rollback()
+        except Exception:
+            logger.debug(
+                "Summary rollback failed for session %s", session_id,
+                exc_info=True,
+            )
+        return False
 
 
 async def _maybe_summarize_and_build_context(
@@ -875,6 +1289,10 @@ async def _maybe_summarize_and_build_context(
     cfg: "SessionConfig",
     user_message: str,
     context_stats: dict | None = None,
+    *,
+    tool_definition_tokens: int = 0,
+    exclude_message_ids: set[str] | None = None,
+    plan_out: dict | None = None,
 ) -> tuple[str, dict | None]:
     """Check if summarization is needed and build the contextualized message.
 
@@ -883,11 +1301,31 @@ async def _maybe_summarize_and_build_context(
         summary_info is a dict with keys: summary_text, summarized_count,
         tokens_saved — used for the SSE summarized event.
 
-    Issue #661 — *context_stats*, when given, is filled with two keys on
-    every return path: ``history_messages`` (how many stored messages
-    rendered into the replayed ``[Previous conversation]`` block) and
-    ``contextualized`` (whether one was prepended at all).  An out-dict is
-    used so existing callers and mocks that expect a 2-tuple keep working.
+    Issue #661 — *context_stats*, when given, is filled with ``history_messages``
+    (how many stored messages rendered into the replayed
+    ``[Previous conversation]`` block) and ``contextualized`` (whether one was
+    prepended at all).  An out-dict is used so existing callers and mocks that
+    expect a 2-tuple keep working.
+
+    Issue #681 — every context decision is a *token* decision made with the
+    conservative estimator in :mod:`~.context_budget`:
+
+    * summarization triggers when the rendered history plus the fixed prompt
+      overhead crosses the window's trigger threshold, when the previous turn's
+      provider-reported prompt did, or when the previous turn hit the window;
+    * the replayed history is bounded so the whole prompt stays below the
+      hard input limit (window minus the response reserve);
+    * a user message that cannot fit even alone raises
+      :class:`ContextWindowExceededError` instead of sending the request.
+
+    *exclude_message_ids* carries the current turn's just-persisted user
+    message: it is the string appended as ``Current message: …`` and must not
+    be replayed as history as well.
+
+    *plan_out*, when given, is filled with the ``context_plan`` dict persisted
+    in the turn's metrics (Issue #681).  It is a separate out-dict so the
+    Issue #661 ``context_stats`` contract (``history_messages`` /
+    ``contextualized``) stays exactly as callers and tests expect.
     """
     stats = context_stats if context_stats is not None else {}
     stats.setdefault("history_messages", 0)
@@ -896,179 +1334,309 @@ async def _maybe_summarize_and_build_context(
     session_id = session_data["id"]
     is_temporary = session_data.get("is_temporary", False)
     context_length = getattr(cfg.model, "context_length", None)
+    excluded_ids = {str(mid) for mid in (exclude_message_ids or set()) if mid}
 
-    # Get all messages
+    budget: PromptBudget | None = prompt_budget_for(
+        cfg.model,
+        summary_input_ratio=float(
+            getattr(settings, "CONTEXT_SUMMARY_INPUT_RATIO", 0.40) or 0.40
+        ),
+        compaction_ceiling=COMPACTION_TOKEN_CEILING,
+    )
+
     all_messages = await _get_messages_for_session(db, session_id, is_temporary)
 
-    if not all_messages:
-        return user_message, None
+    system_tokens = estimate_tokens_conservative(cfg.system_prompt or "")
+    tool_tokens = max(0, int(tool_definition_tokens or 0))
+    user_tokens = estimate_tokens_conservative(user_message)
+    wrapper_tokens = estimate_tokens_conservative("\n\n---\n\nCurrent message: ")
+    base_overhead = system_tokens + tool_tokens + 32
 
-    # Estimate total tokens of the full context
-    system_prompt_tokens = _estimate_tokens(cfg.system_prompt or "")
-    user_msg_tokens = _estimate_tokens(user_message)
-    history_tokens = sum(
-        _estimate_tokens(_extract_message_text(
-            _msg_get(m, "content")
-        ))
-        for m in all_messages
-        if not _msg_get(m, "summarized", False)
+    # Issue #681 — the provider's own prompt size is authoritative for *when*
+    # to compact, but only when it can be a single request's size.  A value
+    # above the declared window is the cumulative-accounting defect split into
+    # its own issue; treating it as a prompt size would re-summarize forever.
+    last_metrics = _last_assistant_metrics(all_messages)
+    last_plan = (
+        last_metrics.get("context_plan")
+        if isinstance(last_metrics.get("context_plan"), dict)
+        else {}
     )
-    total_estimated = system_prompt_tokens + user_msg_tokens + history_tokens
+    measured_raw = last_metrics.get("last_input_tokens")
+    measured = (
+        int(measured_raw)
+        if isinstance(measured_raw, int) and not isinstance(measured_raw, bool)
+        else 0
+    )
+    measured_valid = bool(budget and 0 < measured <= budget.window)
+    previous_turn_rejected = bool(
+        last_plan.get("context_length_hit")
+        or last_plan.get("context_limit_reached")
+        or last_metrics.get("stop_reason") == "context_limit"
+    )
 
-    # Determine threshold
-    threshold_tokens = int((context_length or 8192) * SUMMARIZE_THRESHOLD)
+    rendered_history_tokens = sum(
+        estimate_tokens_conservative(_render_history_entry(sender, text)) + 2
+        for sender, text in _iter_history_entries(all_messages, excluded_ids)
+    )
+    total_estimated = (
+        system_tokens + tool_tokens + user_tokens + wrapper_tokens
+        + 32 + rendered_history_tokens
+    )
 
     summary_info: dict | None = None
+    summarization_attempted = False
+    summarization_committed = False
+    summarization_error: dict | None = None
 
-    if total_estimated > threshold_tokens and context_length:
-        # Need to summarize. Keep the last KEEP_RECENT_PAIRS pairs intact.
-        # Messages are in chronological order; find the cutoff point.
+    needs_summary = bool(
+        budget
+        and (
+            total_estimated > budget.summarize_at
+            or (measured_valid and measured >= budget.summarize_at)
+            or previous_turn_rejected
+        )
+    )
+    if needs_summary:
+        # Keep the most recent user/assistant pairs intact; the current turn's
+        # own user row is never a summarization candidate.
         non_summarized = [
-            m for m in all_messages
-            if not _msg_get(m, "summarized", False)
+            m for m in all_messages if not _msg_get(m, "summarized", False)
         ]
-
-        # Count user+assistant pairs from the end
         pair_count = 0
         cutoff_idx = len(non_summarized)
         for i in range(len(non_summarized) - 1, -1, -1):
             msg = non_summarized[i]
-            sender = _msg_get(msg, "sender", "")
-            if sender == "user":
+            if str(_msg_get(msg, "id", "")) in excluded_ids:
+                continue
+            if _msg_get(msg, "sender", "") == "user":
                 pair_count += 1
                 if pair_count >= KEEP_RECENT_PAIRS:
                     cutoff_idx = i
                     break
 
-        messages_to_summarize = non_summarized[:cutoff_idx]
+        messages_to_summarize = [
+            msg
+            for index, msg in enumerate(non_summarized)
+            if index < cutoff_idx
+            and str(_msg_get(msg, "id", "")) not in excluded_ids
+        ]
 
         if messages_to_summarize:
-            logger.info(
-                "Auto-summarizing %d messages for session %s "
-                "(estimated %d tokens, threshold %d)",
-                len(messages_to_summarize), session_id,
-                total_estimated, threshold_tokens,
-            )
-
-            summary_text = await _generate_summary(
-                model=cfg.model,
-                model_client=cfg.model_client,
-                messages_to_summarize=messages_to_summarize,
-                temperature=cfg.temperature,
-            )
-
-            if summary_text:
-                # Mark messages as summarized
-                if is_temporary:
-                    # For temp sessions, update the Redis messages
-                    all_raw = await get_temp_messages(session_id)
-                    for raw_msg in all_raw:
-                        raw_id = raw_msg.get("id", "")
-                        for to_mark in messages_to_summarize:
-                            mark_id = _msg_get(to_mark, "id", "")
-                            if raw_id == mark_id:
-                                raw_msg["summarized"] = True
-                    # Re-store updated messages with TTL refresh
-                    from ..core.redis import get_redis
-                    r = await get_redis()
-                    import json as _json
-                    msg_key = f"session:tmp:{session_id}:messages"
-                    session_key = f"session:tmp:{session_id}"
-                    ttl = await r.ttl(session_key)
-                    if ttl and ttl > 0:
-                        await r.setex(msg_key, ttl, _json.dumps(all_raw))
-                    else:
-                        await r.setex(msg_key, settings.TEMPORARY_SESSION_TTL_SECONDS, _json.dumps(all_raw))
-                else:
-                    # For DB sessions, update the summarized flag
-                    for msg in messages_to_summarize:
-                        if hasattr(msg, "summarized"):
-                            msg.summarized = True
-                    await db.commit()
-
-                # Store the summary as a system message
-                summary_content = [{"type": "text", "text": summary_text}]
-                await _persist_system_message(
-                    db=db,
-                    session_id=session_id,
-                    is_temporary=is_temporary,
-                    content=summary_content,
-                )
-
-                # Calculate tokens saved
-                old_tokens = sum(
-                    _estimate_tokens(_extract_message_text(
-                        _msg_get(m, "content")
-                    ))
-                    for m in messages_to_summarize
-                )
-                new_tokens = _estimate_tokens(summary_text)
-                tokens_saved = max(0, old_tokens - new_tokens)
-
-                summary_info = {
-                    "summary_text": summary_text,
-                    "summarized_count": len(messages_to_summarize),
-                    "tokens_saved": tokens_saved,
+            digest = _summary_digest(messages_to_summarize)
+            if await _summary_skip_is_memoized(session_id, digest):
+                # Issue #681 — a provider rejection for this exact input is not
+                # paid for again from a new turn.
+                summarization_error = {
+                    "code": "context_length_memoized",
+                    "message": (
+                        "Older messages could not be summarized on an earlier "
+                        "attempt because the provider rejected the request as "
+                        "too large. This turn continued with a shortened "
+                        "history."
+                    ),
                 }
-
+                logger.warning(
+                    "Skipping memoized summarization attempt for session %s",
+                    session_id,
+                )
+            else:
+                summarization_attempted = True
                 logger.info(
-                    "Summarization complete for session %s: "
-                    "%d messages compressed, ~%d tokens saved",
-                    session_id, len(messages_to_summarize), tokens_saved,
+                    "Auto-summarizing %d messages for session %s "
+                    "(estimated %d tokens, trigger %d, window %s)",
+                    len(messages_to_summarize), session_id,
+                    total_estimated, budget.summarize_at, budget.window,
                 )
 
-    # Build the contextualized message with history
-    # Re-fetch messages (summarization may have changed the list)
+                progress: dict = {}
+                summary_text = await _generate_summary(
+                    model=cfg.model,
+                    model_client=cfg.model_client,
+                    messages_to_summarize=messages_to_summarize,
+                    temperature=cfg.temperature,
+                    budget=budget,
+                    progress_out=progress,
+                    session_id=session_id,
+                )
+
+                if summary_text:
+                    processed_ids = progress.get("processed_message_ids")
+                    if processed_ids is None:
+                        to_mark = list(messages_to_summarize)
+                    else:
+                        processed_set = set(processed_ids)
+                        to_mark = [
+                            msg
+                            for msg in messages_to_summarize
+                            if str(_msg_get(msg, "id", "")) in processed_set
+                        ]
+                    committed = await _commit_summary(
+                        db,
+                        session_id=session_id,
+                        is_temporary=is_temporary,
+                        messages_to_mark=to_mark,
+                        summary_text=summary_text,
+                    )
+                    if committed:
+                        # Calculate tokens saved
+                        old_tokens = sum(
+                            _estimate_tokens(_extract_message_text(
+                                _msg_get(m, "content")
+                            ))
+                            for m in to_mark
+                        )
+                        new_tokens = _estimate_tokens(summary_text)
+                        tokens_saved = max(0, old_tokens - new_tokens)
+
+                        summarization_committed = True
+                        summary_info = {
+                            "summary_text": summary_text,
+                            "summarized_count": len(to_mark),
+                            "tokens_saved": tokens_saved,
+                        }
+                        logger.info(
+                            "Summarization complete for session %s: "
+                            "%d messages compressed, ~%d tokens saved",
+                            session_id, len(to_mark), tokens_saved,
+                        )
+                    else:
+                        summarization_error = {
+                            "code": "summary_store_failed",
+                            "message": (
+                                "Older messages could not be stored as a "
+                                "summary; this turn continued with a shortened "
+                                "history."
+                            ),
+                        }
+                else:
+                    context_failure = bool(
+                        progress.get("context_length_failure")
+                    )
+                    summarization_error = {
+                        "code": (
+                            "context_length_exceeded"
+                            if context_failure
+                            else "summarization_failed"
+                        ),
+                        "message": (
+                            "Older messages could not be summarized because "
+                            "even a bounded summary request exceeded the "
+                            "model window. This turn continued with a "
+                            "shortened history."
+                            if context_failure
+                            else "Older messages could not be summarized "
+                            "(the model call failed). This turn continued "
+                            "with a shortened history."
+                        ),
+                    }
+                    if context_failure:
+                        await _memoize_summary_skip(session_id, digest)
+                    logger.warning(
+                        "Summarization failed for session %s (%d messages, "
+                        "estimated %d tokens, code=%s); continuing with a "
+                        "bounded history",
+                        session_id, len(messages_to_summarize),
+                        total_estimated, summarization_error["code"],
+                    )
+
+    # Re-fetch: a committed summary changed the flags and added a row.
     current_messages = await _get_messages_for_session(db, session_id, is_temporary)
-    history_str = _build_history_string(current_messages, context_length)
 
-    if history_str:
-        # Issue #661 — record what was actually replayed.
-        stats["history_messages"] = _count_history_messages(current_messages)
-        stats["contextualized"] = True
-        contextualized = f"{history_str}\n\n---\n\nCurrent message: {user_message}"
-        return contextualized, summary_info
-
-    stats["history_messages"] = 0
-    stats["contextualized"] = False
-    return user_message, summary_info
-
-
-async def _persist_system_message(
-    db: AsyncSession,
-    session_id: str,
-    is_temporary: bool,
-    content: list[dict],
-) -> str:
-    """Persist a system message (used for conversation summaries).
-
-    Returns the message ID.
-    """
-    msg_id = str(uuid.uuid4())
-    now = datetime.now(timezone.utc)
-
-    if is_temporary:
-        await append_temp_message(
-            session_id,
-            {
-                "id": msg_id,
-                "sender": "system",
-                "content": content,
-                "created_at": now.isoformat(),
-            },
-        )
+    if budget is None:
+        history_budget = HISTORY_BUDGET_FALLBACK_TOKENS
+    elif previous_turn_rejected:
+        history_budget = budget.fallback_history_budget
     else:
-        msg = Message(
-            id=msg_id,
-            session_id=session_id,
-            sender="system",
-            content=content,
-            created_at=now,
+        history_budget = budget.history_budget(
+            system_tokens + tool_tokens + user_tokens + wrapper_tokens + 32
         )
-        db.add(msg)
-        await db.commit()
+    if budget is not None and needs_summary and not summarization_committed:
+        # Summarization was required but did not happen: replay only as much
+        # history as the in-run compaction budget would tolerate.
+        history_budget = min(history_budget, budget.fallback_history_budget)
 
-    return msg_id
+    history_str, replayed = _build_history(
+        current_messages,
+        context_length,
+        history_budget_tokens=history_budget,
+        exclude_message_ids=excluded_ids,
+    )
+    rendered_total = sum(1 for _ in _iter_history_entries(
+        current_messages, excluded_ids
+    ))
+
+    contextualized = (
+        f"{history_str}\n\n---\n\nCurrent message: {user_message}"
+        if history_str
+        else user_message
+    )
+    total_tokens = base_overhead + estimate_tokens_conservative(contextualized)
+
+    # Issue #681 — a final, estimator-based bound.  One shrink attempt is
+    # enough because history_budget already left the overhead room; if the
+    # user message alone cannot fit, no request is sent at all.
+    if budget is not None and total_tokens > budget.hard_input_limit:
+        excess = total_tokens - budget.hard_input_limit
+        reduced = max(
+            MIN_HISTORY_BUDGET_TOKENS, history_budget - excess - 64
+        )
+        if reduced < history_budget:
+            history_str, replayed = _build_history(
+                current_messages,
+                context_length,
+                history_budget_tokens=reduced,
+                exclude_message_ids=excluded_ids,
+            )
+            contextualized = (
+                f"{history_str}\n\n---\n\nCurrent message: {user_message}"
+                if history_str
+                else user_message
+            )
+            total_tokens = (
+                base_overhead
+                + estimate_tokens_conservative(contextualized)
+            )
+
+    if budget is not None and total_tokens > budget.hard_input_limit:
+        raise ContextWindowExceededError(
+            (
+                f"This message needs about {total_tokens:,} tokens but the "
+                f"model window allows about {budget.hard_input_limit:,} "
+                f"(window {budget.window:,} minus the response reserve). "
+                "Reduce the attached content or use a model with a larger "
+                "window."
+            ),
+            window_tokens=budget.window,
+            required_tokens=total_tokens,
+        )
+
+    stats["history_messages"] = replayed
+    stats["contextualized"] = bool(history_str)
+    plan = plan_out if plan_out is not None else {}
+    plan.update({
+        "context_window_tokens": budget.window if budget else None,
+        "prompt_budget_tokens": budget.hard_input_limit if budget else None,
+        "prompt_estimated_tokens": total_tokens,
+        "history_tokens_estimated": estimate_tokens_conservative(history_str),
+        "history_messages_rendered": replayed,
+        "history_truncated": replayed < rendered_total,
+        "summarization_attempted": summarization_attempted,
+        "summarization_committed": summarization_committed,
+        "summarization_error_code": (
+            summarization_error or {}
+        ).get("code"),
+        "summarization_error": (
+            summarization_error or {}
+        ).get("message"),
+        "measured_prompt_tokens": measured if measured_valid else None,
+        "previous_turn_rejected": previous_turn_rejected,
+        # Set by the runner when it observes a provider rejection or stops a
+        # round to protect the window; consumed by the next turn.
+        "context_length_hit": False,
+        "context_limit_reached": False,
+    })
+    return contextualized, summary_info
 
 
 # ---------------------------------------------------------------------------
@@ -1122,20 +1690,6 @@ async def run_agent(
     cfg = await _resolve_session_config(db, session_data, tenant_id, current_user, file_ids=file_ids, user_message=user_message)
     model_info = _snapshot_model_info(cfg)
 
-    # ---- Build contextualized message (history + auto-summarization) ----
-    # Issue #661 — the stats say whether the agent input was the stored
-    # message or a history-prefixed string, and how much was replayed.
-    _context_stats: dict = {}
-    contextualized_message, _ = await _maybe_summarize_and_build_context(
-        db=db,
-        session_data=session_data,
-        cfg=cfg,
-        user_message=user_message,
-        context_stats=_context_stats,
-    )
-    _history_messages = int(_context_stats.get("history_messages", 0) or 0)
-    _contextualized = bool(_context_stats.get("contextualized", False))
-
     # ---- Pre-flight balance check -----------------------------------------
     if current_user is not None:
         try:
@@ -1180,6 +1734,27 @@ async def run_agent(
         # Append so built-in/A2A tools take precedence
         _tools = list(_tools) + list(extra_tools)
 
+    # ---- Build contextualized message (history + auto-summarization) ----
+    # Issue #661 — the stats say whether the agent input was the stored
+    # message or a history-prefixed string, and how much was replayed.
+    # Issue #681 — the tool list is assembled first so the context planner
+    # knows the real tool-definition overhead when bounding the prompt.
+    _context_stats: dict = {}
+    _context_plan: dict = {}
+    contextualized_message, _ = await _maybe_summarize_and_build_context(
+        db=db,
+        session_data=session_data,
+        cfg=cfg,
+        user_message=user_message,
+        context_stats=_context_stats,
+        tool_definition_tokens=_estimate_tool_definitions(
+            _tools, estimate=estimate_tokens_conservative
+        ),
+        plan_out=_context_plan,
+    )
+    _history_messages = int(_context_stats.get("history_messages", 0) or 0)
+    _contextualized = bool(_context_stats.get("contextualized", False))
+
     # ---- 7. Run agent or workflow ----------------------------------------
     raw_response: str
 
@@ -1216,7 +1791,12 @@ async def run_agent(
                     budget=cfg.run_budget,
                     history_messages=_history_messages,
                     contextualized=_contextualized,
+                    context_plan=_context_plan,
                 )
+        except ContextWindowExceededError:
+            # Issue #681 — a clear, actionable state instead of wrapping it in
+            # a generic execution failure; no provider request was made.
+            raise
         except Exception as exc:
             logger.error("Agent run failed: %s", exc)
             raise ValidationError(
@@ -3460,6 +4040,7 @@ async def _run_agent(
     budget: RunBudget | None = None,
     history_messages: int = 0,
     contextualized: bool = False,
+    context_plan: dict | None = None,
 ) -> tuple[str, int, int, int]:
     """Run a simple MAF Agent.
 
@@ -3559,6 +4140,7 @@ async def _run_agent(
             history_messages=history_messages,
             contextualized=contextualized,
             context_compacted=_context_compacted,
+            context_plan=context_plan,
         ))
 
     # result could be a string or a structured object
@@ -4144,19 +4726,45 @@ async def run_agent_stream(
         ):
             yield _warning_event
 
+        # ---- Assemble the streaming tool list ------------------------------
+        # Issue #681 — built before context assembly so the planner can size
+        # the real tool-definition overhead of the request.
+        _stream_tools = cfg.active_tool_callables
+        # Ensure session_data / session_id / session_url are always available to
+        # tools (Issues #297, #572)
+        function_invocation_kwargs = _seed_invocation_kwargs(
+            function_invocation_kwargs, session_data
+        )
+
+        from ..tools.propose_schedule import propose_schedule
+        from ..tools.confirm_schedule import confirm_schedule
+        _stream_tools = list(_stream_tools) + [propose_schedule, confirm_schedule]
+        if extra_tools:
+            _stream_tools = list(_stream_tools) + list(extra_tools)
+
         # ---- Build contextualized message (history + auto-summarization) --
         # Issue #661 — record whether the agent input is the stored message or
         # a history-prefixed string, and how much was replayed.
+        # Issue #681 — the row persisted for this turn is the same string that
+        # is appended as ``Current message: …``, so it is excluded from the
+        # replayed history instead of appearing twice.
         _context_stats: dict = {}
+        _context_plan: dict = {}
         contextualized_message, summary_info = await _maybe_summarize_and_build_context(
             db=db,
             session_data=session_data,
             cfg=cfg,
             user_message=user_message,
             context_stats=_context_stats,
+            tool_definition_tokens=_estimate_tool_definitions(
+                _stream_tools, estimate=estimate_tokens_conservative
+            ),
+            exclude_message_ids={user_msg_id} if user_msg_id else None,
+            plan_out=_context_plan,
         )
         _history_messages = int(_context_stats.get("history_messages", 0) or 0)
         _contextualized = bool(_context_stats.get("contextualized", False))
+        _stream_token_info["context_plan"] = _context_plan
 
         # ---- Pre-flight balance check -----------------------------------------
         if current_user is not None:
@@ -4178,25 +4786,20 @@ async def run_agent_stream(
                 }),
             }
 
+        # Issue #681 — a failed/partial summarization is not silent: the turn
+        # continues with a bounded history, and the user is told.
+        if _context_plan.get("summarization_error"):
+            yield _sse_event("warning", {
+                "code": "summarization_failed",
+                "message": _context_plan["summarization_error"],
+            }, session_id=session_id, message_id=message_id)
+
         # ---- 7. Run agent or workflow (streaming) ------------------------
         logger.info(
             "Stream execution: type=%s, skill=%s",
             cfg.execution_type,
             getattr(cfg.skill, "name", None) if cfg.skill else None,
         )
-        # ---- Inject extra tools into streaming tool list --------------------
-        _stream_tools = cfg.active_tool_callables
-        # Ensure session_data / session_id / session_url are always available to
-        # tools (Issues #297, #572)
-        function_invocation_kwargs = _seed_invocation_kwargs(
-            function_invocation_kwargs, session_data
-        )
-
-        from ..tools.propose_schedule import propose_schedule
-        from ..tools.confirm_schedule import confirm_schedule
-        _stream_tools = list(_stream_tools) + [propose_schedule, confirm_schedule]
-        if extra_tools:
-            _stream_tools = list(_stream_tools) + list(extra_tools)
 
         # Issue #595 — expose the effective budget on every agent turn,
         # including runs that finish normally without crossing a threshold.
@@ -4873,10 +5476,33 @@ async def _run_agent_stream(
     # round's usage.
     context_pressure_at_input_tokens: int | None = None
 
+    # ---- Issue #681 — per-request context guard --------------------------
+    # ``prompt_budget`` bounds a *single* request (window minus the response
+    # reserve).  ``preflight_estimate`` is the size of the request this turn is
+    # about to send; after each tool batch the guard projects the next round's
+    # prompt and stops the turn before it can cross the window.  A provider
+    # rejection is recorded so the next turn compacts instead of retrying.
+    prompt_budget = prompt_budget_for(
+        model,
+        summary_input_ratio=float(
+            getattr(settings, "CONTEXT_SUMMARY_INPUT_RATIO", 0.40) or 0.40
+        ),
+        compaction_ceiling=COMPACTION_TOKEN_CEILING,
+    )
+    context_plan: dict = dict((token_counts or {}).get("context_plan") or {})
+    preflight_estimate = int(
+        context_plan.get("prompt_estimated_tokens") or 0
+    ) or (
+        estimate_tokens_conservative(system_prompt or "")
+        + estimate_tokens_conservative(user_message)
+        + 256
+    )
+    context_length_hit = False
+    context_limit_reached = False
+
     # ---- Issue #639 — one retry for a reasoning-only round ---------------
     # A round that produced tokens but no text and no tool call cannot
-    # continue the turn: there is nothing to render and nothing to follow.
-    # It used to be accepted as the natural end, which surfaced as
+    # continue the turn: there is nothing to render and nothing to follow.    # It used to be accepted as the natural end, which surfaced as
     # ``empty_output`` with no retry and no ``finish_reason`` recorded.
     # Such a round is now retried once with a directive nudge, and a second
     # degenerate round falls back to the #579 wrap-up instead of an empty
@@ -5164,15 +5790,29 @@ async def _run_agent_stream(
                 # Issue #642 — record the unclean end so the turn cannot be
                 # reported as a completed answer.  Issue #661 follow-up — keep
                 # the cause, which otherwise only reached the server log.
-                stream_end = "abort"
+                # Issue #681 — a context-length rejection is not a generic
+                # abort: record it so the next turn compacts instead of
+                # retrying the identical oversized request.
+                context_hit = is_context_length_error(exc)
+                if context_hit:
+                    context_length_hit = True
+                    stream_end = "context_limit"
+                    stop_reason = "context_limit"
+                else:
+                    stream_end = "abort"
                 stream_error = {
                     "type": type(exc).__name__,
                     "message": str(exc)[:500],
-                    "code": _exc_to_error_code(exc),
+                    "code": (
+                        "context_length_exceeded"
+                        if context_hit
+                        else _exc_to_error_code(exc)
+                    ),
                 }
                 logger.exception(
-                    "Agent stream raised for session %s after %d events",
-                    session_id, inner_event_count,
+                    "Agent stream raised for session %s after %d events "
+                    "(context_length_hit=%s)",
+                    session_id, inner_event_count, context_hit,
                 )
                 break
             last_update = update
@@ -5533,6 +6173,65 @@ async def _run_agent_stream(
                     budget_kind = "steps"
                     break
 
+                # ── Context window guard (Issue #681) ──────────────────────
+                # MAF issues the next round right after these results.  Project
+                # its prompt from the provider-reported size of the round that
+                # just finished plus the text and tool output added since, and
+                # stop before the request can cross the window.  This is what
+                # converts "the session deadlocks at 1,049,821 tokens" into a
+                # clean stop with a next step.
+                if prompt_budget is not None:
+                    base_prompt = stream_last_in or preflight_estimate
+                    # Per-round overhead allowance, scaled down for small
+                    # windows so the guard cannot fire on the floor alone.
+                    growth = max(
+                        64,
+                        min(2048, prompt_budget.hard_input_limit // 20),
+                    )
+                    if last_round is not None:
+                        growth += int(
+                            (
+                                (last_round.get("text_chars") or 0)
+                                + (last_round.get("reasoning_chars") or 0)
+                            ) / 3
+                        )
+                    for result_content in func_results_in_update:
+                        result_output = (
+                            getattr(result_content, "output", None)
+                            or getattr(result_content, "result", None)
+                        )
+                        if result_output is not None:
+                            growth += estimate_tokens_conservative(
+                                str(result_output)
+                            )
+                    projected_tokens = base_prompt + growth
+                    # A guard that fires on the floor alone would stop every
+                    # turn on a small or misdeclared window; only a meaningful
+                    # amount of new context justifies stopping before the
+                    # provider is asked.  A rejected request is still caught
+                    # and classified by the except block below.
+                    growth_floor = max(
+                        256, prompt_budget.hard_input_limit // 20
+                    )
+                    if (
+                        growth >= growth_floor
+                        and projected_tokens >= prompt_budget.hard_input_limit
+                    ):
+                        logger.warning(
+                            "Context window guard for session %s: the next "
+                            "round would need ~%d tokens (prompt %d + growth "
+                            "%d) against a %d-token limit after %d step(s) — "
+                            "stopping instead of sending it",
+                            session_id, projected_tokens, base_prompt,
+                            growth, prompt_budget.hard_input_limit,
+                            step_index,
+                        )
+                        pending_calls.clear()
+                        context_limit_reached = True
+                        stop_reason = "context_limit"
+                        stream_end = "context_limit"
+                        break
+
             # ── Input-token budget (Issue #595) ─────────────────────────────
             # Checked after every update (not only tool-result updates) because a
             # usage content can arrive with or without a batch.  Best-effort: the
@@ -5699,7 +6398,10 @@ async def _run_agent_stream(
             # the run was reported as completed.  What matters is whether the
             # round that was cut short had rendered its answer, not whether the
             # turn ever produced any text.
-            if not _round_produced_answer(last_round):
+            # Issue #681 — a classified context-length rejection already set
+            # ``stop_reason``; only an unclassified abort becomes a generic
+            # stream interruption.
+            if stop_reason is None and not _round_produced_answer(last_round):
                 stop_reason = "stream_interrupted"
             break
 
@@ -5789,6 +6491,7 @@ async def _run_agent_stream(
             first_token_at_s = time.monotonic()
         wrapup_usage: dict = {}
         wrapup_text = await _generate_stop_wrapup(
+            model=model,
             model_client=model_client,
             system_prompt=system_prompt,
             user_message=user_message,
@@ -5859,6 +6562,13 @@ async def _run_agent_stream(
         token_counts["budget_enforced"] = (
             budget.max_input_tokens <= 0 or usage_seen
         )
+        # Issue #681 — the guard/rejection outcome belongs to the turn and is
+        # read by the next turn to compact before retrying.
+        context_plan.update({
+            "context_length_hit": context_length_hit,
+            "context_limit_reached": context_limit_reached,
+        })
+        token_counts["context_plan"] = context_plan
 
         final = getattr(response_stream, "_final_result", None)
         if final is None:
@@ -5978,6 +6688,7 @@ async def _run_agent_stream(
                     getattr(compaction_strategy, "compacted_rounds", 0)
                 ),
                 stream_error=stream_error,
+                context_plan=context_plan,
             )
 
 
@@ -6639,6 +7350,15 @@ def _termination_message(
             "with no answer and no tool call. Send another message and I'll "
             "continue from there."
         )
+    if stop_reason == "context_limit":
+        # Issue #681 — the conversation reached the model's context window.
+        # The next turn compacts it, so the action is "send another message",
+        # never "restart the prompt".
+        return (
+            "\n\nI stopped because this conversation reached the model's "
+            "context window. Send another message and I'll compact the "
+            "conversation before continuing from where I stopped."
+        )
     return (
         f"\n\nI stopped after {steps} tool steps to avoid running away. "
         "Send another message if you'd like me to continue."
@@ -6647,6 +7367,7 @@ def _termination_message(
 
 async def _generate_stop_wrapup(
     *,
+    model: Any = None,
     model_client: Any,
     system_prompt: str,
     user_message: str,
@@ -6746,6 +7467,16 @@ async def _generate_stop_wrapup(
             "Summarise what was accomplished so far, state that the time "
             "limit was reached, and state the single next step to continue."
         )
+    elif stop_reason == "context_limit":
+        # Issue #681 — the turn stopped to protect the model window.
+        reason = "because this conversation reached the model's context window"
+        nudge = (
+            "Say in one sentence that the conversation reached the model's "
+            "context window. Summarise what was accomplished and state the "
+            "single next step. Tell the user to send another message so the "
+            "conversation can be compacted and continued; never tell them to "
+            "restart the prompt."
+        )
     else:
         reason = (
             f"after reaching the {steps}-step tool budget for this turn "
@@ -6762,6 +7493,27 @@ async def _generate_stop_wrapup(
         f"Original request:\n{_clip_for_history(original_request or user_message)}\n\n"
         f"Tool calls attempted:\n{notes[:2000]}"
     )
+
+    # Issue #681 — never send the wrap-up into the same wall the turn hit.
+    wrapup_budget = prompt_budget_for(model) if model is not None else None
+    if wrapup_budget is not None:
+        intended = (
+            estimate_tokens_conservative(system_prompt or "")
+            + estimate_tokens_conservative(instruction)
+        )
+        if intended > wrapup_budget.hard_input_limit:
+            logger.warning(
+                "Skipping the stop wrap-up for %s: it would need ~%d tokens "
+                "against a %d-token limit",
+                stop_reason, intended, wrapup_budget.hard_input_limit,
+            )
+            return _termination_message(
+                stop_reason,
+                steps,
+                budget=budget,
+                tool_calls=tool_calls,
+                input_tokens=input_tokens,
+            )
 
     try:
         # Issue #645 — the wrap-up is a model call too; bound it so a dead
@@ -6814,22 +7566,30 @@ async def _generate_stop_wrapup(
     )
 
 
-def _estimate_tool_definitions(tools: list | None) -> int:
+def _estimate_tool_definitions(
+    tools: list | None,
+    *,
+    estimate=_estimate_tokens,
+) -> int:
     """Estimate token count for tool definitions.
 
-    Sums ``_estimate_tokens(json.dumps(t.to_json_schema_spec(), default=str))``
-    over *tools*, with a per-tool ``try/except`` falling back to
-    ``_estimate_tokens(f"{getattr(t,'name','')} {getattr(t,'description','')}")``
+    Sums ``estimate(json.dumps(t.to_json_schema_spec(), default=str))`` over
+    *tools*, with a per-tool ``try/except`` falling back to
+    ``estimate(f"{getattr(t,'name','')} {getattr(t,'description','')}")``
     (MCP/A2A tools may lack the method).  Returns 0 for ``None``/empty.
+
+    Issue #681 — *estimate* defaults to the legacy display estimator; the
+    context planner passes :func:`estimate_tokens_conservative` so the prompt
+    bound uses the same upper bound as the rest of the budget.
     """
     if not tools:
         return 0
     total = 0
     for t in tools:
         try:
-            total += _estimate_tokens(json.dumps(t.to_json_schema_spec(), default=str))
+            total += estimate(json.dumps(t.to_json_schema_spec(), default=str))
         except Exception:
-            total += _estimate_tokens(f"{getattr(t, 'name', '')} {getattr(t, 'description', '')}")
+            total += estimate(f"{getattr(t, 'name', '')} {getattr(t, 'description', '')}")
     return total
 
 
@@ -6876,6 +7636,7 @@ def _compute_turn_metrics(
     contextualized: bool = False,
     context_compacted: bool = False,
     stream_error: dict | None = None,
+    context_plan: dict | None = None,
 ) -> dict:
     """Compute per-turn timing and context-breakdown metrics.
 
@@ -6920,6 +7681,13 @@ def _compute_turn_metrics(
     ``cumulative_input_tokens`` falls back to ``tokens_in`` when a caller
     cannot supply the streamed counter (the non-streaming path has a single
     round, so its reported usage is the turn's).
+
+    Issue #681 adds ``context_plan``: the model window, the prompt budget and
+    the preflight estimate, how much history was replayed, whether it was
+    truncated, the summarization outcome and the ``context_length_hit`` /
+    ``context_limit_reached`` flags.  It is present on the zero-token branch
+    too, because a request rejected before any usage was reported still has to
+    prove it hit the window so the next turn can compact.
 
     Issue #661 follow-up — ``stream_error`` records the exception that killed
     the model stream (``{"type", "message", "code"}`` or ``None``).  Such a
@@ -7056,6 +7824,11 @@ def _compute_turn_metrics(
             **turn_input_meta,
             "context_compacted": bool(context_compacted),
             "stream_error": stream_error,
+            # Issue #681 — the context budget evidence for the turn.  Kept on
+            # the zero-token branch too: a request rejected before any usage
+            # was reported still has to prove it hit the window so the next
+            # turn can compact instead of retrying it.
+            "context_plan": context_plan,
         }
 
     last_in = last_input_tokens if (last_input_tokens or 0) > 0 else None
@@ -7076,6 +7849,8 @@ def _compute_turn_metrics(
         **turn_input_meta,
         "context_compacted": bool(context_compacted),
         "stream_error": stream_error,
+        # Issue #681 — see the zero-token branch above.
+        "context_plan": context_plan,
     }
 
 
@@ -7501,6 +8276,14 @@ def _exc_to_error_code(exc: Exception) -> str:
     name = type(exc).__name__.lower()
     msg = str(exc).lower()
 
+    # Issue #681 — an oversized prompt is its own class of failure: the client
+    # should compact/continue, not treat it as an internal or invalid-output
+    # error.  Checked first so "maximum context length" can never fall through
+    # to the generic mappings.
+    if isinstance(exc, ContextWindowExceededError) or is_context_length_error(
+        exc
+    ):
+        return "context_length_exceeded"
     if "timeout" in name or "timeout" in msg:
         return "model_timeout"
     if "auth" in name or "jwt" in name or "unauthorized" in msg:

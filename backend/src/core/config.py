@@ -223,6 +223,31 @@ class Settings(BaseSettings):
     get a 700 000-token budget that never fires.  ``0`` disables the
     ceiling and restores the purely window-scaled behaviour."""
 
+    # --- Context budget and summarization (Issue #681) ---
+    CONTEXT_SUMMARY_INPUT_RATIO: float = 0.40
+    """Fraction of the usable input window one summarization request may
+    consume.  The summary prompt is bounded by this ratio and the conversation
+    is split into as many batches as needed, so a summary request can never be
+    the oversized request that deadlocked Issue #681.  Lower it for providers
+    with a lower real limit than the declared ``context_length``."""
+
+    CONTEXT_SUMMARY_MAX_CHUNKS_PER_TURN: int = 4
+    """Maximum summarization model calls made before a single turn starts.
+    When more batches are needed, the oldest ones are summarized and committed
+    now and the rest are processed on later turns; the turn itself always
+    continues with a bounded history.  ``0`` removes the cap."""
+
+    CONTEXT_SUMMARY_TIMEOUT_SECONDS: int = 180
+    """Wall-clock budget for all summarization calls of one turn.  On expiry
+    the partial work is discarded, nothing is marked summarized, and the turn
+    continues with a bounded history."""
+
+    CONTEXT_SUMMARY_SKIP_TTL_SECONDS: int = 3600
+    """How long a context-length summarization failure is remembered for a
+    given input.  The identical input is not retried from a new turn until the
+    memo expires or the messages change, so a provider limit lower than the
+    declared window cannot be paid for repeatedly."""
+
     # --- Host file reader (Issue #658) ---
     WORKSPACE_ROOTS: str = ""
     """Comma-separated allowlist of host directories the built-in ``read_file``

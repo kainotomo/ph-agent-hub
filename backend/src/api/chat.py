@@ -4806,12 +4806,12 @@ async def summarize_session(
 
     # Resolve the model for the summarization call
     from ..agents.runner import (
-        _resolve_session_config,
-        _get_messages_for_session,
-        _generate_summary,
-        _extract_message_text,
+        _commit_summary,
         _estimate_tokens,
-        _persist_system_message,
+        _extract_message_text,
+        _generate_summary,
+        _get_messages_for_session,
+        _resolve_session_config,
     )
 
     cfg = await _resolve_session_config(
@@ -4854,70 +4854,72 @@ async def summarize_session(
             f"most recent {keep_pairs} exchange(s)."
         )
 
-    # Generate summary
+    # Generate summary in bounded batches (Issue #681).  The previous one-shot
+    # request could exceed the model window and fail silently.
+    progress: dict = {}
     summary_text = await _generate_summary(
         model=cfg.model,
         model_client=cfg.model_client,
         messages_to_summarize=messages_to_summarize,
+        progress_out=progress,
+        session_id=session_id,
     )
 
     if not summary_text:
+        if progress.get("context_length_failure"):
+            raise ValidationError(
+                "The conversation is too large to summarize even in bounded "
+                "batches for this model. Use a model with a larger context "
+                "window, or start a new chat."
+            )
         raise ValidationError(
             "Failed to generate summary. The model may be unavailable."
         )
 
-    # Mark messages as summarized
-    if is_temporary:
-        from ..core.redis import get_redis, get_temp_messages
-        all_raw = await get_temp_messages(session_id)
-        for raw_msg in all_raw:
-            raw_id = raw_msg.get("id", "")
-            for to_mark in messages_to_summarize:
-                mark_id = _msg_get(to_mark, "id", "")
-                if raw_id == mark_id:
-                    raw_msg["summarized"] = True
-        r = await get_redis()
-        import json as _json
-        msg_key = f"session:tmp:{session_id}:messages"
-        session_key = f"session:tmp:{session_id}"
-        ttl = await r.ttl(session_key)
-        if ttl and ttl > 0:
-            await r.setex(msg_key, ttl, _json.dumps(all_raw))
-        else:
-            await r.setex(msg_key, settings.TEMPORARY_SESSION_TTL_SECONDS, _json.dumps(all_raw))
+    processed_ids = progress.get("processed_message_ids")
+    if processed_ids is None:
+        to_mark = list(messages_to_summarize)
     else:
-        for msg in messages_to_summarize:
-            if hasattr(msg, "summarized"):
-                msg.summarized = True
-        await db.commit()
+        processed_set = set(processed_ids)
+        to_mark = [
+            msg
+            for msg in messages_to_summarize
+            if str(_msg_get(msg, "id", "")) in processed_set
+        ]
 
-    # Store summary as system message
-    summary_content = [{"type": "text", "text": summary_text}]
-    await _persist_system_message(
-        db=db,
+    # Marks and summary row commit together: a failure changes nothing.
+    committed = await _commit_summary(
+        db,
         session_id=session_id,
         is_temporary=is_temporary,
-        content=summary_content,
+        messages_to_mark=to_mark,
+        summary_text=summary_text,
     )
+    if not committed:
+        raise ValidationError(
+            "The summary could not be stored; the conversation was not "
+            "changed. Please try again."
+        )
 
     # Calculate tokens saved
     old_tokens = sum(
         _estimate_tokens(_extract_message_text(
             _msg_get(m, "content")
         ))
-        for m in messages_to_summarize
+        for m in to_mark
     )
     new_tokens = _estimate_tokens(summary_text)
     tokens_saved = max(0, old_tokens - new_tokens)
 
     logger.info(
-        "Manual summarization for session %s: %d messages compressed, ~%d tokens saved",
-        session_id, len(messages_to_summarize), tokens_saved,
+        "Manual summarization for session %s: %d messages compressed, "
+        "~%d tokens saved (%d batch(es) planned)",
+        session_id, len(to_mark), tokens_saved, progress.get("batches_planned"),
     )
 
     return SummarizeResponse(
         summary=summary_text,
-        summarized_message_count=len(messages_to_summarize),
+        summarized_message_count=len(to_mark),
         tokens_saved=tokens_saved,
     )
 

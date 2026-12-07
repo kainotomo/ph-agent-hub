@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.20.1] — 2026-12-07
+
+### Fixed
+- **Multi-round usage accounting over-counted every turn (Issue #682)** — from
+  3.18.0 the streaming runner added each provider usage sample to the turn
+  totals, but MAF 1.22+ projects a run-cumulative snapshot from the second
+  model round onward (tagged `merge_mode="replace"`). A 12-round turn was
+  therefore billed and logged ~5× its provider aggregate (roughly `(N+1)/2`),
+  tenant cost/balance deductions followed the inflated rows, and
+  `AGENT_MAX_INPUT_TOKENS` plus the `context_pressure` warning fired at a
+  fraction of their configured budgets. Absolute snapshots now contribute only
+  their difference from the rounds already accounted within the same
+  `agent.run` attempt (with a per-attempt baseline so a reasoning-only retry
+  does not under-count), so `usage_logs.tokens_in`,
+  `metrics.cumulative_input_tokens`, the live usage overlay and the budget
+  footer equal the provider aggregate. `last_input_tokens`, `context_growth`,
+  decode-token and average-cost telemetry again describe a single request's
+  prompt instead of a cumulative total. Per-request providers (MAF ≤1.21,
+  Anthropic's append-mode increments) still sum as before. A final
+  reconciliation warning now reports a material disagreement between the
+  streamed total and the run's `AgentResponse.usage_details`, and the admin
+  guide states which counter the budget uses. Rows recorded on 3.18.0–3.20.0
+  keep their recorded (inflated) values; history is not replayed.
+
 ## [3.20.0] — 2026-12-07
 
 ### Fixed

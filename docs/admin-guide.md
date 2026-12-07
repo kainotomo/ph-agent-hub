@@ -861,6 +861,17 @@ Each skill (Admin → Skills) and template (Admin → Templates) can set per-run
 
 Defaults are `50` steps and unlimited input tokens. Precedence per dimension is skill → template → global setting: `AGENT_MAX_STEPS` is the global fallback for `max_steps`, and `AGENT_MAX_INPUT_TOKENS` for `max_input_tokens`. At 60% of a run budget the agent emits a `budget_warning` stream event; at 100% it stops, tells the user the budget and the amount consumed, makes one tool-less wrap-up call, and appends a deterministic budget footer to the final text.
 
+**What the budget counts.** `max_input_tokens` and the `context_pressure`
+threshold both compare against `metrics.cumulative_input_tokens`: the sum of the
+provider-reported prompt sizes of every model request the turn made (cache
+reads and writes included, plus the tool-less wrap-up call when the turn stops
+early). It is not the size of any single prompt, and the same number is written
+to the turn's usage log (`tokens_in`) and the session statistics.
+`last_input_tokens` is only the final request's prompt size — the figure the
+context-window percentage uses. Cumulative provider snapshots are normalized to
+one increment per request before they are summed, so the counter is not
+multiplied by the number of rounds (Issue #682).
+
 **Recommended `max_input_tokens` for tool-heavy skills.** A tool-heavy turn
 re-sends the whole conversation, including every tool result, on each model
 round, so its *cumulative* input is many times the window: a 46-round turn can

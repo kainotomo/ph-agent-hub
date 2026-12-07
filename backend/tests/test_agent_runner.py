@@ -1394,8 +1394,8 @@ class TestRunAgentStream:
                                     "assistant", "sess1", "msg1", token_counts):
             pass
 
-        # Three closed rounds each report their own (cumulative) prompt; the
-        # per-round commit sums them, while last_in keeps the final prompt.
+        # Per-request samples (no merge_mode, MAF <=1.21 shape) are increments:
+        # the per-round commit sums them, while last_in keeps the final prompt.
         assert token_counts["in"] == 3700
         assert token_counts["last_in"] == 1500
         assert token_counts["metrics"]["last_input_tokens"] == 1500

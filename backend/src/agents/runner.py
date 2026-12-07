@@ -464,6 +464,25 @@ def _round_produced_answer(round_info: dict | None) -> bool:
     return text_chars > 0 and finish in _ANSWER_FINISH_REASONS
 
 
+def _usage_sample_is_absolute(content: Any) -> bool:
+    """True when a streamed usage content is a run-cumulative snapshot.
+
+    Issue #682 — MAF's function-invocation layer (core 1.22+, including the
+    pinned 1.26) projects every usage sample from the second model round onward
+    into a *cumulative outer-stream snapshot* and tags it
+    ``merge_mode="replace"`` (see ``project_cumulative_usage`` /
+    ``finish_usage_turn`` in MAF's ``_tools.py``).  The same tag also marks a
+    first round's per-request total, which is trivially absolute from the
+    attempt's zero baseline.  Core 1.21 and earlier have no ``merge_mode`` at
+    all, so every sample there is a per-request increment.
+
+    An absolute sample states the run's usage up to and including this round;
+    it must replace the accounted total, never be added to it.
+    """
+    mode = getattr(content, "merge_mode", None)
+    return isinstance(mode, str) and mode == "replace"
+
+
 async def _close_abandoned_stream(stream: Any, session_id: str) -> None:
     """Best-effort close of a MAF stream that is no longer being consumed.
 
@@ -5344,6 +5363,13 @@ async def _run_agent_stream(
     budget is enforced during the run and the per-turn totals are available
     even when ``get_final_response()`` is unavailable.
 
+    Issue #682 — the streamed samples are either per-request increments (MAF
+    core ≤1.21, Anthropic ``append`` mode) or run-cumulative snapshots that
+    MAF's function-invocation layer tags ``merge_mode="replace"`` from the
+    second model round onward.  Both are normalized to one increment per model
+    request before they reach ``usage_logs.tokens_in`` and
+    ``metrics.cumulative_input_tokens``; see ``_merge_usage_buckets``.
+
     Issue #661 — *user_message* is the exact string handed to ``agent.run``
     and is what the metrics digest describes.  *history_messages* and
     *contextualized* say how it was assembled.  *original_user_message* is the
@@ -5422,7 +5448,15 @@ async def _run_agent_stream(
     # Session-statistics v2 — provider-normalized usage is accumulated per
     # round with latest-sample replacement, then committed at round close.
     # Keeping the committed/current split lets budget checks see the in-flight
-    # round without double counting a provider that repeats cumulative usage.
+    # round without counting a repeated sample twice.
+    #
+    # Issue #682 — the samples are not uniform across MAF versions.  From core
+    # 1.22 the function-invocation layer projects every sample after the first
+    # model round as a *run-cumulative* snapshot (``merge_mode="replace"``), so
+    # the current round's contribution is its difference from what the attempt
+    # already reported.  ``attempt_base_*`` is the turn total when the current
+    # ``agent.run`` attempt started: a reasoning-only retry begins a fresh
+    # cumulative series, so the baseline must be per attempt.
     committed_in = 0
     committed_out = 0
     committed_cache_read = 0
@@ -5431,6 +5465,12 @@ async def _run_agent_stream(
     round_out = 0
     round_cache_read = 0
     round_cache_write = 0
+    round_is_absolute = False
+    attempt_base_in = 0
+    attempt_base_out = 0
+    attempt_base_cache_read = 0
+    attempt_base_cache_write = 0
+    absolute_sample_clamped = False
     # Per-round wall time, first-token latency, and decode time.  A round that
     # never assembles a message (aborted/idle) counts as a step (``rounds``)
     # but contributes no timing, matching DSH's cancelled-step behaviour.
@@ -5608,31 +5648,77 @@ async def _run_agent_stream(
         round_first_token_s = None
         round_first_text_s = None
 
-    def _merge_usage_buckets(buckets: dict) -> None:
-        """Replace this round's usage with the newest provider sample.
+    def _merge_usage_buckets(buckets: dict, *, absolute: bool = False) -> None:
+        """Merge one normalized provider usage sample into the round totals.
 
-        Providers report cumulative snapshots, not deltas: OpenAI and Anthropic
-        repeat the round total, while Anthropic splits input (``message_start``)
-        from output (``message_delta``).  Replacing each non-zero bucket keeps
-        both halves without double counting a repeated total.
+        Two shapes reach this method (Issue #682):
+
+        * **Increment samples** (MAF core ≤1.21 without ``merge_mode``, and
+          Anthropic's ``append``-mode increments): the sample is this
+          request's usage.  Providers repeat their per-request snapshot and
+          Anthropic splits input (``message_start``) from output
+          (``message_delta``), so the newest non-zero bucket replaces the
+          round's value.
+        * **Absolute samples** (``merge_mode="replace"``): MAF's
+          function-invocation layer projects the run-cumulative usage from the
+          second model round onward, so the sample already contains the earlier
+          rounds of this ``agent.run`` attempt.  The round's contribution is
+          therefore ``sample - (committed - attempt_base)``; committing it
+          later with ``committed += round`` reproduces the snapshot exactly.
+
+        ``stream_usage_*`` stays ``committed_* + round_*`` for both shapes, and
+        ``stream_last_in``/``stream_first_in``/``round_out_tokens`` use the
+        per-request increment, so a cumulative sample cannot inflate the
+        final-prompt or decode-token telemetry.
         """
         nonlocal round_in, round_out, round_cache_read, round_cache_write
         nonlocal round_out_tokens, stream_usage_in, stream_usage_out
         nonlocal stream_cache_hit, stream_cache_write
-        nonlocal stream_last_in, stream_first_in
+        nonlocal stream_last_in, stream_first_in, round_is_absolute
+        nonlocal absolute_sample_clamped
+
+        if absolute:
+            base_in = committed_in - attempt_base_in
+            base_out = committed_out - attempt_base_out
+            base_read = committed_cache_read - attempt_base_cache_read
+            base_write = committed_cache_write - attempt_base_cache_write
+            round_in = max(0, buckets["total_input"] - base_in)
+            round_out = max(0, buckets["output"] - base_out)
+            round_cache_read = max(0, buckets["cache_read"] - base_read)
+            round_cache_write = max(0, buckets["cache_write"] - base_write)
+            if (
+                buckets["total_input"] < base_in
+                or buckets["output"] < base_out
+            ) and not absolute_sample_clamped:
+                absolute_sample_clamped = True
+                logger.warning(
+                    "Absolute usage sample for session %s is behind the "
+                    "accounted total (input %d < %d, output %d < %d); "
+                    "clamping. Did the provider restart its cumulative series?",
+                    session_id,
+                    buckets["total_input"], base_in,
+                    buckets["output"], base_out,
+                )
+            round_is_absolute = True
+        elif round_is_absolute:
+            # A partial increment after an absolute snapshot is already
+            # covered by that snapshot; adding it would double count.
+            return
+        else:
+            if buckets["total_input"] > 0:
+                round_in = buckets["total_input"]
+            if buckets["output"] > 0:
+                round_out = buckets["output"]
+            if buckets["cache_read"] > 0:
+                round_cache_read = buckets["cache_read"]
+            if buckets["cache_write"] > 0:
+                round_cache_write = buckets["cache_write"]
 
         if buckets["total_input"] > 0:
-            round_in = buckets["total_input"]
             stream_last_in = round_in
             if not stream_first_in:
                 stream_first_in = round_in
-        if buckets["output"] > 0:
-            round_out = buckets["output"]
-            round_out_tokens = round_out
-        if buckets["cache_read"] > 0:
-            round_cache_read = buckets["cache_read"]
-        if buckets["cache_write"] > 0:
-            round_cache_write = buckets["cache_write"]
+        round_out_tokens = round_out
         stream_usage_in = committed_in + round_in
         stream_usage_out = committed_out + round_out
         stream_cache_hit = committed_cache_read + round_cache_read
@@ -5644,11 +5730,13 @@ async def _run_agent_stream(
         Also called when a tool-result batch starts the next round: some
         providers close a round without a finish_reason chunk, and the budget
         and context-pressure counters must still see each round's prompt.
+        An absolute sample becomes exactly the provider's snapshot here because
+        ``round_*`` holds its difference from the attempt's accounted total.
         """
         nonlocal committed_in, committed_out
         nonlocal committed_cache_read, committed_cache_write
         nonlocal round_in, round_out, round_cache_read, round_cache_write
-        nonlocal round_out_tokens
+        nonlocal round_out_tokens, round_is_absolute
         nonlocal stream_usage_in, stream_usage_out
         nonlocal stream_cache_hit, stream_cache_write
 
@@ -5665,6 +5753,7 @@ async def _run_agent_stream(
         round_cache_read = 0
         round_cache_write = 0
         round_out_tokens = 0
+        round_is_absolute = False
 
     async def _publish_live_usage() -> None:
         """Refresh the in-flight usage overlay; never fail the turn on Redis."""
@@ -5705,6 +5794,15 @@ async def _run_agent_stream(
 
     while True:
         attempt += 1
+        # Issue #682 — every attempt is a fresh ``agent.run``, so MAF restarts
+        # its run-cumulative usage series.  Flush anything still pending from
+        # the previous attempt and measure absolute samples against this
+        # attempt's starting total.
+        _commit_round_usage()
+        attempt_base_in = committed_in
+        attempt_base_out = committed_out
+        attempt_base_cache_read = committed_cache_read
+        attempt_base_cache_write = committed_cache_write
         stream_exhausted_cleanly = False
         finish_reason = None
         if function_invocation_kwargs is not None:
@@ -5832,6 +5930,8 @@ async def _run_agent_stream(
             # round-trip so the input-token budget can bind during the run.  The
             # OpenAI-compatible clients receive ``stream_options={"include_usage":
             # True}``, so each round's final chunk carries a ``usage`` content.
+            # Issue #682 — how a sample is accumulated depends on its shape: MAF
+            # 1.22+ tags run-cumulative snapshots with merge_mode="replace".
             update_usage_seen = False
             for content in update.contents:
                 if getattr(content, "type", None) != "usage":
@@ -5842,11 +5942,15 @@ async def _run_agent_stream(
                 )
                 if buckets is None:
                     continue
-                _merge_usage_buckets(buckets)
+                _merge_usage_buckets(
+                    buckets,
+                    absolute=_usage_sample_is_absolute(content),
+                )
                 update_usage_seen = True
             if not update_usage_seen:
                 # Some clients attach usage directly to the update instead of
-                # emitting a usage content.  Never count both shapes.
+                # emitting a usage content.  Never count both shapes.  That
+                # shape carries no merge-mode contract, so it is an increment.
                 buckets = usage_buckets(
                     getattr(update, "usage_details", None),
                     provider=getattr(model, "provider", None),
@@ -6595,10 +6699,11 @@ async def _run_agent_stream(
                 "Token extraction for session %s: final type=%s, usage=%s",
                 session_id, type(final).__name__, usage,
             )
-            # Streamed usage is authoritative for a multi-round turn: the final
-            # response's usage_details aggregates every round, so replacing the
-            # streamed totals with it would double count.  Use it only when the
-            # provider never streamed a usage sample.
+            # The streamed totals are authoritative for the turn: the final
+            # response aggregates the rounds of the *last* attempt only, while
+            # the turn may also have earlier retry attempts and a wrap-up call.
+            # Use the final response only when the provider never streamed a
+            # usage sample (Issue #682 keeps the streamed accumulation exact).
             if (
                 usage
                 and isinstance(usage, dict)
@@ -6621,6 +6726,41 @@ async def _run_agent_stream(
                     if buckets["total_input"] > 0:
                         token_counts["last_in"] = buckets["total_input"]
                         stream_last_in = buckets["total_input"]
+
+        # Issue #682 — the run's own final response is MAF's authoritative
+        # aggregate for the attempt.  It is not used to overwrite the totals
+        # (it excludes earlier attempts and the wrap-up call, and a downward
+        # correction could contradict an already-recorded context_pressure_at
+        # value), so this is a tripwire: with the pinned MAF the two totals are
+        # equal, and a large disagreement means a provider changed its streamed
+        # usage semantics and the accountant needs another look.
+        if (
+            usage_seen
+            and final is not None
+            and attempt == 1
+            and stop_reason is None
+        ):
+            final_usage = getattr(final, "usage_details", None)
+            final_buckets = usage_buckets(
+                final_usage, provider=getattr(model, "provider", None)
+            )
+            if (
+                final_buckets is not None
+                and final_buckets["total_input"] > 0
+            ):
+                mismatch = abs(
+                    stream_usage_in - final_buckets["total_input"]
+                )
+                if mismatch > max(1000, final_buckets["total_input"] // 100):
+                    logger.warning(
+                        "Usage reconciliation mismatch for session %s: "
+                        "streamed input is %d tokens but the run's final "
+                        "response reports %d — a provider changed its usage "
+                        "sample semantics (Issue #682)?",
+                        session_id,
+                        stream_usage_in,
+                        final_buckets["total_input"],
+                    )
 
         # Hand off timing/metrics to the caller via token_counts["metrics"].
         if token_counts is not None:
@@ -7647,7 +7787,8 @@ def _compute_turn_metrics(
         telemetry keys ``tool_calls``, ``budget``, ``budget_exceeded``,
         ``budget_kind``, ``budget_enforced`` and, from Issue #639,
         ``finish_reason`` (why the final model round ended), ``provider_usage``
-        (the provider-reported totals summed over the turn's rounds),
+        (the provider-reported totals for the turn — one increment per model
+        request, not the sum of whatever shape the stream carried, Issue #682),
         ``reasoning_only_retried`` and, from Issue #642, ``stream_end``
         (``clean`` / ``abort`` / ``idle_timeout`` / ``loop`` / ``budget`` /
         ``turn_deadline``),

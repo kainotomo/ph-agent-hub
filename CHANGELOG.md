@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.21.0] — 2026-12-08
+
+### Added
+- **Model deletion impact confirmation** — deleting a model from **Admin Area →
+  Models** now opens a confirmation dialog that shows the affected
+  conversations and messages, workflow role bindings, embed/widget defaults,
+  and any currently running sessions. The backend requires
+  `delete_sessions=true` together with the confirmed session count, so a stale
+  dialog or script cannot delete unseen conversations; a matching live run
+  returns `409 sessions_running` without cancelling the run.
+
+### Changed
+- **Deleting a model now deletes the conversations that used it** — every
+  session in the model's tenant that selected it or contains a message
+  produced by it is deleted with its messages, uploads, memories, tags,
+  autopilot runs and run history. Role bindings are removed, embed/widget
+  defaults are cleared, and user/skill defaults are cleared. `usage_logs`
+  remain as historical cost records.
+
+### Fixed
+- **Deleting a model used by sessions returned 500** — `delete_model` removed
+  session/message references but not `model_role_bindings` or
+  `embed_configs.default_model_id`, so the `models` delete violated a foreign
+  key and surfaced as `{"detail": "Internal server error"}`. The deletion path
+  now cleans both, and the affected sessions are removed through the existing
+  session-deletion cascade.
+
 ## [3.20.1] — 2026-12-07
 
 ### Fixed

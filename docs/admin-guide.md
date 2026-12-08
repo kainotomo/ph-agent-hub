@@ -360,6 +360,21 @@ The backend re-validates on save: a model that does not exist, or that belongs t
 
 The change takes effect for subsequent runs; no restart is required.
 
+### 6.5 Delete a Model
+
+Deleting a model can be destructive. Deleting it from **Admin Area → Models** opens a confirmation dialog that reports:
+
+- the number of conversations that will be permanently deleted,
+- the total number of messages in those conversations, and how many came from this model,
+- workflow role bindings that will be removed,
+- embed/widget configs whose default model will be cleared.
+
+**Which conversations are deleted:** every session in the model's tenant that has the model selected or contains at least one message produced by it. The whole conversation is removed — including messages from other models in that conversation — together with its uploads, memories, tags, attachment metadata, autopilot runs, and run history. This cannot be undone.
+
+If any affected conversation is currently running, deletion is refused with **409 Conflict**. Stop the run(s) and retry; the model and conversations are left untouched.
+
+Deleting a model also clears user-profile and skill defaults that point to it, removes its workflow role bindings, and clears embed/widget defaults. `usage_logs` are retained as historical cost records.
+
 ---
 
 ## 7. Managing Tools

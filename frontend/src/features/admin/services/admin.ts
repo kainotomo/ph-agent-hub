@@ -432,8 +432,34 @@ export function updateModel(id: string, data: Partial<ModelData> & { api_key?: s
   return api<ModelData>(`/admin/models/${id}`, { method: "PUT", body: data });
 }
 
-export function deleteModel(id: string): Promise<void> {
-  return api<void>(`/admin/models/${id}`, { method: "DELETE" });
+export interface ModelDeleteImpact {
+  sessions: number;
+  messages: number;
+  model_messages: number;
+  role_bindings: number;
+  embed_configs: number;
+  running_sessions: number;
+}
+
+export function getModelDeleteImpact(id: string): Promise<ModelDeleteImpact> {
+  return api<ModelDeleteImpact>(`/admin/models/${id}/delete-impact`);
+}
+
+export function deleteModel(
+  id: string,
+  options?: { deleteSessions?: boolean; expectedSessions?: number },
+): Promise<void> {
+  const params = new URLSearchParams();
+  if (options?.deleteSessions) {
+    params.set("delete_sessions", "true");
+  }
+  if (options?.expectedSessions !== undefined) {
+    params.set("expected_sessions", String(options.expectedSessions));
+  }
+  const qs = params.toString();
+  return api<void>(`/admin/models/${id}${qs ? `?${qs}` : ""}`, {
+    method: "DELETE",
+  });
 }
 
 // =============================================================================

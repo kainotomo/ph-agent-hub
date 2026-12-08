@@ -22,7 +22,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "3.20.1"
+APP_VERSION = "3.21.0"
 """Version of the running application.  Bumped once per release."""
 
 # backend/src/core/build_info.py → the repository's backend directory, which

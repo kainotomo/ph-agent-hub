@@ -611,8 +611,15 @@ DELETE /admin/tenants/:id
 GET    /admin/models
 POST   /admin/models
 PUT    /admin/models/:id
-DELETE /admin/models/:id
+GET    /admin/models/:id/delete-impact
+DELETE /admin/models/:id?delete_sessions=true&expected_sessions=N
 ```
+`GET /admin/models/:id/delete-impact` returns the session, message, role-binding,
+embed-config and running-session counts used by the admin confirmation dialog.
+`DELETE` requires `delete_sessions=true` when any session uses the model; those
+sessions are deleted with it. `expected_sessions` is the count the administrator
+confirmed, so a stale dialog cannot delete unseen conversations. A live run
+returns `409 sessions_running` and nothing is deleted or cancelled.
 
 ### **3.10 Admin / Manager MCP Servers** *(added in v1.10)*
 ```

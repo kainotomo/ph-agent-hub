@@ -8,19 +8,28 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { ModelList } from "./ModelList";
 
-const { mockListModels, mockListTenants } = vi.hoisted(() => ({
+const {
+  mockListModels,
+  mockListTenants,
+  mockDeleteModel,
+  mockGetModelDeleteImpact,
+} = vi.hoisted(() => ({
   mockListModels: vi.fn(),
   mockListTenants: vi.fn(),
+  mockDeleteModel: vi.fn(),
+  mockGetModelDeleteImpact: vi.fn(),
 }));
 
 vi.mock("../../services/admin", () => ({
   listModels: (...args: unknown[]) => mockListModels(...args),
   listTenants: (...args: unknown[]) => mockListTenants(...args),
-  deleteModel: vi.fn(),
+  deleteModel: (...args: unknown[]) => mockDeleteModel(...args),
+  getModelDeleteImpact: (...args: unknown[]) => mockGetModelDeleteImpact(...args),
   updateModel: vi.fn(),
 }));
 
@@ -134,5 +143,56 @@ describe("ModelList", () => {
     for (const removed of ["API Key", "Max Tokens", "Input Price", "Output Price"]) {
       expect(screen.queryByText(removed)).not.toBeInTheDocument();
     }
+  });
+
+  it("shows the session impact and confirms the cascade", async () => {
+    mockListModels.mockResolvedValue({
+      items: MOCK_MODELS,
+      total: 2,
+      page: 1,
+      page_size: 25,
+      total_pages: 1,
+    });
+    mockGetModelDeleteImpact.mockResolvedValue({
+      sessions: 2,
+      messages: 10,
+      model_messages: 4,
+      role_bindings: 1,
+      embed_configs: 1,
+      running_sessions: 0,
+    });
+    mockDeleteModel.mockResolvedValue(undefined);
+
+    renderModelList();
+
+    await screen.findByText("DeepSeek V4");
+    await userEvent.click(
+      screen.getByLabelText("Delete model DeepSeek V4"),
+    );
+
+    expect(
+      await screen.findByText(
+        "This will permanently delete 2 conversations and 10 messages.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("1 workflow role binding will be removed."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("1 embed/widget default will be cleared."),
+    ).toBeInTheDocument();
+
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: "Delete model and 2 sessions",
+      }),
+    );
+
+    await waitFor(() => {
+      expect(mockDeleteModel).toHaveBeenCalledWith("model-1", {
+        deleteSessions: true,
+        expectedSessions: 2,
+      });
+    });
   });
 });

@@ -65,8 +65,9 @@ from ..services.user_service import (
 )
 from ..services.model_service import (
     create_model as _svc_create_model,
-    delete_model as _svc_delete_model,
+    delete_model_with_sessions as _svc_delete_model_with_sessions,
     get_model_by_id,
+    get_model_delete_impact as _svc_get_model_delete_impact,
     list_models as _svc_list_models,
     update_model as _svc_update_model,
 )
@@ -411,6 +412,15 @@ class ModelResponse(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class ModelDeleteImpactResponse(BaseModel):
+    sessions: int
+    messages: int
+    model_messages: int
+    role_bindings: int
+    embed_configs: int
+    running_sessions: int
 
 
 class ToolCreate(BaseModel):
@@ -1357,14 +1367,49 @@ async def list_tools(
     )
 
 
+@router.get(
+    "/models/{model_id}/delete-impact",
+    response_model=ModelDeleteImpactResponse,
+)
+async def get_model_delete_impact(
+    model_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(require_admin_or_manager),
+):
+    """Report what deleting a model would remove or clear.
+
+    Used by the admin confirmation dialog before a cascading delete.
+    """
+    target = await get_model_by_id(db, model_id)
+
+    if target is None:
+        raise NotFoundError("Model not found")
+
+    if current_user.role == "manager":
+        if target.tenant_id != current_user.tenant_id:
+            raise ForbiddenError(
+                "Managers can only inspect models in their own tenant"
+            )
+
+    impact = await _svc_get_model_delete_impact(db, model_id)
+    return ModelDeleteImpactResponse(**impact)
+
+
 @router.delete("/models/{model_id}", status_code=204)
 async def delete_model(
     model_id: str,
     request: Request,
+    delete_sessions: bool = False,
+    expected_sessions: int | None = None,
     db: AsyncSession = Depends(get_db),
     current_user: UserORM = Depends(require_admin_or_manager),
 ):
-    """Delete a model. Manager scoped to own tenant."""
+    """Delete a model. Manager scoped to own tenant.
+
+    When sessions use the model, ``delete_sessions=true`` is required and
+    those sessions are deleted with it.  ``expected_sessions`` is the count
+    the administrator confirmed; a mismatch aborts the operation.
+    """
     target = await get_model_by_id(db, model_id)
 
     if target is None:
@@ -1374,7 +1419,15 @@ async def delete_model(
         if target.tenant_id != current_user.tenant_id:
             raise ForbiddenError("Managers can only delete models in their own tenant")
 
-    await _svc_delete_model(db, model_id)
+    result = await _svc_delete_model_with_sessions(
+        db,
+        model_id,
+        actor_user_id=current_user.id,
+        actor_tenant_id=current_user.tenant_id,
+        allow_session_deletion=delete_sessions,
+        expected_sessions=expected_sessions,
+    )
+
     await write_audit_log(
         db,
         actor=current_user,
@@ -1382,6 +1435,13 @@ async def delete_model(
         target_type="model",
         target_id=model_id,
         tenant_id=target.tenant_id,
+        payload={
+            "name": target.name,
+            "sessions_deleted": result["deleted_sessions"],
+            "messages_deleted": result["deleted_messages"],
+            "role_bindings_removed": result["role_bindings"],
+            "embed_configs_cleared": result["embed_configs"],
+        },
         ip_address=_get_client_ip(request),
     )
 

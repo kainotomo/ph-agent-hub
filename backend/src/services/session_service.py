@@ -557,6 +557,7 @@ async def delete_sessions_batch(
     user_id: str,
     tenant_id: str,
     admin_override: bool = False,
+    cancel_busy: bool = True,
 ) -> dict:
     """Delete multiple sessions by ID in a single transaction.
 
@@ -569,6 +570,10 @@ async def delete_sessions_batch(
 
     When ``admin_override=True``, skips user ownership checks (the caller is
     responsible for any authorization, e.g. manager tenant scoping).
+
+    When ``cancel_busy=False``, a session with a live run is skipped without
+    requesting its cancellation.  Model deletion uses this so a run that
+    starts during the operation is never silently cancelled.
 
     The function processes DB sessions in bulk using ``.in_(session_ids)``
     for FK-dependent tables (same cascade pattern as ``_purge_empty_sessions``),
@@ -632,7 +637,8 @@ async def delete_sessions_batch(
     for sid in db_session_ids + temp_session_ids:
         lease = await get_run(sid)
         if lease is not None:
-            await request_run_cancel(sid, lease.run_id)
+            if cancel_busy:
+                await request_run_cancel(sid, lease.run_id)
             skipped.append({"id": sid, "reason": "Agent is running"})
             continue
         token = await begin_session_delete(sid)

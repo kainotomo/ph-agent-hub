@@ -11,7 +11,6 @@ import {
   Button,
   Space,
   Tag,
-  Popconfirm,
   Switch,
   message,
   Grid,
@@ -20,6 +19,9 @@ import {
   Typography,
   Select,
   Input,
+  Modal,
+  Alert,
+  Spin,
 } from "antd";
 import { EditOutlined, DeleteOutlined, CopyOutlined, SearchOutlined } from "@ant-design/icons";
 import { useSearchParams } from "react-router-dom";
@@ -27,6 +29,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   listModels,
   deleteModel,
+  getModelDeleteImpact,
   updateModel,
   listTenants,
   ModelData,
@@ -41,6 +44,7 @@ const { Text } = Typography;
 export function ModelList() {
   const [editingModel, setEditingModel] = useState<ModelData | null>(null);
   const [duplicatingModel, setDuplicatingModel] = useState<ModelData | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ModelData | null>(null);
   const [creating, setCreating] = useState(false);
   const [searchText, setSearchText] = useState("");
   const screens = useBreakpoint();
@@ -68,14 +72,46 @@ export function ModelList() {
 
   const tenantNameById = new Map((tenants?.items || []).map((t) => [t.id, t.name]));
 
+  const {
+    data: deleteImpact,
+    isLoading: impactLoading,
+    isError: impactError,
+  } = useQuery({
+    queryKey: ["admin-model-delete-impact", deleteTarget?.id],
+    queryFn: () => {
+      if (!deleteTarget) {
+        throw new Error("No model selected");
+      }
+      return getModelDeleteImpact(deleteTarget.id);
+    },
+    enabled: !!deleteTarget,
+    retry: false,
+  });
+
   const deleteMutation = useMutation({
-    mutationFn: deleteModel,
+    mutationFn: ({
+      id,
+      deleteSessions,
+      expectedSessions,
+    }: {
+      id: string;
+      deleteSessions: boolean;
+      expectedSessions?: number;
+    }) => deleteModel(id, { deleteSessions, expectedSessions }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["admin-models"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-models-selector"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-models-enabled"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-model-role-bindings"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-embed-configs"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-sessions"] });
+      queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      setDeleteTarget(null);
       message.success("Model deleted");
     },
     onError: (error: Error) => {
       message.error(error.message || "Failed to delete model");
+      queryClient.invalidateQueries({ queryKey: ["admin-model-delete-impact"] });
     },
   });
 
@@ -196,12 +232,13 @@ export function ModelList() {
             onClick={() => setDuplicatingModel(record)}
             title="Duplicate"
           />
-          <Popconfirm
-            title="Delete this model?"
-            onConfirm={() => deleteMutation.mutate(record.id)}
-          >
-            <Button icon={<DeleteOutlined />} size="small" danger />
-          </Popconfirm>
+          <Button
+            icon={<DeleteOutlined />}
+            size="small"
+            danger
+            aria-label={`Delete model ${record.name}`}
+            onClick={() => setDeleteTarget(record)}
+          />
         </Space>
       ),
     },
@@ -286,12 +323,13 @@ export function ModelList() {
                   onClick={() => setDuplicatingModel(model)}
                   title="Duplicate"
                 />,
-                <Popconfirm
-                  title="Delete?"
-                  onConfirm={() => deleteMutation.mutate(model.id)}
-                >
-                  <Button icon={<DeleteOutlined />} type="link" danger />
-                </Popconfirm>,
+                <Button
+                  icon={<DeleteOutlined />}
+                  type="link"
+                  danger
+                  aria-label={`Delete model ${model.name}`}
+                  onClick={() => setDeleteTarget(model)}
+                />,
               ]}
             >
               <Card.Meta
@@ -340,6 +378,115 @@ export function ModelList() {
           onChange={handleTableChange}
         />
       )}
+
+      <Modal
+        title={
+          deleteTarget
+            ? `Delete model "${deleteTarget.name}"?`
+            : "Delete model?"
+        }
+        open={!!deleteTarget}
+        onCancel={() => {
+          if (!deleteMutation.isPending) {
+            setDeleteTarget(null);
+          }
+        }}
+        onOk={() => {
+          if (!deleteTarget || !deleteImpact) {
+            return;
+          }
+          deleteMutation.mutate({
+            id: deleteTarget.id,
+            deleteSessions: deleteImpact.sessions > 0,
+            expectedSessions: deleteImpact.sessions,
+          });
+        }}
+        okText={
+          deleteImpact
+            ? deleteImpact.sessions > 0
+              ? `Delete model and ${deleteImpact.sessions} session${
+                  deleteImpact.sessions === 1 ? "" : "s"
+                }`
+              : "Delete model"
+            : "Delete"
+        }
+        okButtonProps={{
+          danger: true,
+          disabled:
+            impactLoading ||
+            impactError ||
+            !deleteImpact ||
+            (deleteImpact?.running_sessions ?? 0) > 0,
+        }}
+        confirmLoading={deleteMutation.isPending}
+        cancelButtonProps={{ disabled: deleteMutation.isPending }}
+        width={560}
+      >
+        {impactLoading ? (
+          <div style={{ padding: 24, textAlign: "center" }}>
+            <Spin />
+          </div>
+        ) : impactError || !deleteImpact ? (
+          <Alert
+            type="error"
+            showIcon
+            message="Could not load deletion impact"
+            description="Close this dialog and try again. Nothing has been deleted."
+          />
+        ) : (
+          <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+            {deleteImpact.sessions > 0 ? (
+              <Alert
+                type="error"
+                showIcon
+                message={`This will permanently delete ${deleteImpact.sessions} conversation${
+                  deleteImpact.sessions === 1 ? "" : "s"
+                } and ${deleteImpact.messages} message${
+                  deleteImpact.messages === 1 ? "" : "s"
+                }.`}
+                description={`Any conversation containing a message from this model is deleted, including messages from other models in that conversation. ${deleteImpact.model_messages} message${
+                  deleteImpact.model_messages === 1 ? "" : "s"
+                } came from this model. This action cannot be undone.`}
+              />
+            ) : (
+              <Alert
+                type="info"
+                showIcon
+                message="No sessions use this model."
+                description="The model will be removed without deleting any conversations."
+              />
+            )}
+
+            {deleteImpact.running_sessions > 0 ? (
+              <Alert
+                type="warning"
+                showIcon
+                message={`${deleteImpact.running_sessions} affected session${
+                  deleteImpact.running_sessions === 1 ? " is" : "s are"
+                } currently running.`}
+                description="Stop the run(s) before deleting this model. Deletion is blocked until they finish."
+              />
+            ) : null}
+
+            {deleteImpact.role_bindings > 0 ? (
+              <Text>
+                {deleteImpact.role_bindings} workflow role binding
+                {deleteImpact.role_bindings === 1 ? "" : "s"} will be removed.
+              </Text>
+            ) : null}
+            {deleteImpact.embed_configs > 0 ? (
+              <Text>
+                {deleteImpact.embed_configs} embed/widget default
+                {deleteImpact.embed_configs === 1 ? "" : "s"} will be cleared.
+              </Text>
+            ) : null}
+            <Text type="secondary">
+              User and skill defaults pointing to this model will also be
+              cleared.
+            </Text>
+          </Space>
+        )}
+      </Modal>
 
       <ModelForm
         open={!!editingModel || creating}

@@ -1756,7 +1756,7 @@ export const SessionSidebar = React.memo(function SessionSidebar() {
         onCancel={() => setEditingSession(null)}
         confirmLoading={updateMutation.isPending}
       >
-        <Space direction="vertical" style={{ width: "100%" }}>
+        <Space orientation="vertical" style={{ width: "100%" }}>
           <Input
             placeholder="Chat title"
             value={editTitle}
@@ -1843,7 +1843,7 @@ export const SessionSidebar = React.memo(function SessionSidebar() {
           createFolderMutation.isPending || saveFolderMutation.isPending
         }
       >
-        <Space direction="vertical" style={{ width: "100%" }}>
+        <Space orientation="vertical" style={{ width: "100%" }}>
           <Input
             placeholder="Folder name"
             value={folderName}

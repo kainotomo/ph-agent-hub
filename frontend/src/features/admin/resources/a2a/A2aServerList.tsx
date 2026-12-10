@@ -342,7 +342,7 @@ export function A2aServerList() {
   if (isMobile) {
     return (
       <div style={{ padding: 16 }}>
-        <Space direction="vertical" style={{ width: "100%" }} size="middle">
+        <Space orientation="vertical" style={{ width: "100%" }} size="middle">
           <Space wrap>
             <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>
               Add A2A Server
@@ -423,7 +423,7 @@ export function A2aServerList() {
                       </Space>
                     }
                     description={
-                      <Space direction="vertical" size={0}>
+                      <Space orientation="vertical" size={0}>
                         <Text ellipsis={{ tooltip: item.url }}>{item.url}</Text>
                         <Switch
                           checked={item.enabled}
@@ -514,7 +514,7 @@ export function A2aServerList() {
         }}
         onChange={handleTableChange}
         scroll={{ x: 800 }}
-        size="middle"
+        size="medium"
       />
 
       <A2aServerForm

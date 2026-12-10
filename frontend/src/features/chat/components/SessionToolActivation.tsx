@@ -186,7 +186,7 @@ export function SessionToolActivation({
       onClose={onClose}
       width={420}
       keyboard
-      maskClosable
+      mask={{ closable: true }}
     >
       <div style={{ marginBottom: 16, display: "flex", alignItems: "center", gap: 8 }}>
         <Switch
@@ -204,7 +204,7 @@ export function SessionToolActivation({
       ) : (
         groupedTools.map(([category, tools]) => (
           <div key={category}>
-            <Divider orientation="left" plain style={{ margin: "12px 0 8px" }}>
+            <Divider titlePlacement="left" plain style={{ margin: "12px 0 8px" }}>
               <Text strong style={{ fontSize: 13 }}>
                 {CATEGORY_LABELS[category] || category}
               </Text>
@@ -255,7 +255,7 @@ export function SessionToolActivation({
                       </Space>
                     }
                     description={
-                      <Space direction="vertical" size={0}>
+                      <Space orientation="vertical" size={0}>
                         {tool.description ? (
                           <Text type="secondary">{tool.description}</Text>
                         ) : (tool.capabilities && tool.capabilities.length > 0) ? (

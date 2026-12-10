@@ -600,7 +600,7 @@ export function ScheduledTasksPage() {
           columns={columns}
           rowKey="id"
           loading={isLoading || isRefetching}
-          size="middle"
+          size="medium"
           scroll={{ x: 700 }}
           pagination={
             data && data.total > 50

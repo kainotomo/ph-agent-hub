@@ -9,13 +9,11 @@
 # =============================================================================
 
 # ── Build stage ────────────────────────────────────────────────────────────
-FROM node:20-alpine AS build
+FROM node:24-alpine AS build
 
 WORKDIR /app
 
 # Copy the lockfile so the exact dependency tree is installed.
-# `npm install` without it crashes npm 10.8.2 (bundled in node:20-alpine)
-# while resolving vitest's nested vite dependency.
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 

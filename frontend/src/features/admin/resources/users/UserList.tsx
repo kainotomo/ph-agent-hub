@@ -316,7 +316,7 @@ export function UserList() {
               <Card.Meta
                 title={user.display_name}
                 description={
-                  <Space direction="vertical" size={2}>
+                  <Space orientation="vertical" size={2}>
                     <Text>{user.email}</Text>
                     <Space>
                       <Tag

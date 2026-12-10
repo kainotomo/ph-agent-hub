@@ -2514,7 +2514,7 @@ export const ChatWindow = React.memo(function ChatWindow({
             }}
           />
           <div style={{ width: "100%" }}>
-            <Space direction="vertical" style={{ width: "100%" }}>
+            <Space orientation="vertical" style={{ width: "100%" }}>
               {/* antd 5.29 Slider no longer accepts `title`; keep the native hint on a wrapper. */}
               <span
                 title={temperatureDisabled ? "Temperature is ignored while thinking mode is on (DeepSeek)." : undefined}

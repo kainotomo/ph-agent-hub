@@ -183,7 +183,7 @@ export function EmbedConfigForm({ open, config, onClose, onSuccess }: EmbedConfi
           <Switch />
         </Form.Item>
 
-        <Divider orientation="left" plain>Theme</Divider>
+        <Divider titlePlacement="left" plain>Theme</Divider>
 
         <Space size="large" wrap>
           <Form.Item name="primary_color" label="Primary Color">
@@ -205,7 +205,7 @@ export function EmbedConfigForm({ open, config, onClose, onSuccess }: EmbedConfi
           <Input placeholder="Hi! How can I help?" />
         </Form.Item>
 
-        <Divider orientation="left" plain>Default Selections</Divider>
+        <Divider titlePlacement="left" plain>Default Selections</Divider>
 
         <Space size="large" wrap>
           <Form.Item name="default_model_id" label="Default Model">
@@ -240,7 +240,7 @@ export function EmbedConfigForm({ open, config, onClose, onSuccess }: EmbedConfi
           </Form.Item>
         </Space>
 
-        <Divider orientation="left" plain>Features</Divider>
+        <Divider titlePlacement="left" plain>Features</Divider>
 
         <Space size="large" wrap>
           <Form.Item name="file_upload" label="File Upload" valuePropName="checked">
@@ -254,7 +254,7 @@ export function EmbedConfigForm({ open, config, onClose, onSuccess }: EmbedConfi
         {/* Show embed snippet after creation */}
         {embedSnippet && (
           <>
-            <Divider orientation="left" plain>Embed Snippet</Divider>
+            <Divider titlePlacement="left" plain>Embed Snippet</Divider>
             <div
               style={{
                 background: "#f5f5f5",

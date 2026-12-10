@@ -410,7 +410,7 @@ export function MemoryList() {
           rowKey="id"
           rowSelection={rowSelection}
           loading={isLoading}
-          size="middle"
+          size="medium"
           pagination={{
             current: data?.page || 1,
             pageSize: data?.page_size || 25,
@@ -465,7 +465,7 @@ export function MemoryList() {
 
       <Modal
         title={
-          <Space direction="vertical" style={{ width: "100%" }}>
+          <Space orientation="vertical" style={{ width: "100%" }}>
             <Text strong>Memory Value</Text>
             <Text type="secondary">Key: {viewingRecord?.key}</Text>
           </Space>

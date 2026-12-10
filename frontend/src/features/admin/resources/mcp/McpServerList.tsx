@@ -246,7 +246,7 @@ export function McpServerList() {
   if (isMobile) {
     return (
       <div style={{ padding: 16 }}>
-        <Space direction="vertical" style={{ width: "100%" }} size="middle">
+        <Space orientation="vertical" style={{ width: "100%" }} size="middle">
           <Space wrap>
             <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>
               Add MCP Server
@@ -311,7 +311,7 @@ export function McpServerList() {
                       </Space>
                     }
                     description={
-                      <Space direction="vertical" size={0}>
+                      <Space orientation="vertical" size={0}>
                         <Switch
                           checked={item.enabled}
                           size="small"
@@ -398,7 +398,7 @@ export function McpServerList() {
         }}
         onChange={handleTableChange}
         scroll={{ x: 800 }}
-        size="middle"
+        size="medium"
       />
 
       <McpServerForm

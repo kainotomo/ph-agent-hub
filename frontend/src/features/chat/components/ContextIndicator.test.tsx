@@ -479,7 +479,7 @@ describe("ring sizing", () => {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 100));
     });
-    const inner = container.querySelector(".ant-progress-inner") as HTMLElement;
+    const inner = container.querySelector(".ant-progress-body") as HTMLElement;
     expect(inner).not.toBeNull();
     expect(inner.style.width).toBe("24px");
     expect(inner.style.height).toBe("24px");

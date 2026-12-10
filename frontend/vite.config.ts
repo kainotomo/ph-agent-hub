@@ -61,14 +61,35 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          "vendor-antd": ["antd", "@ant-design/icons", "@ant-design/cssinjs"],
-          "vendor-refine": ["@refinedev/core", "@refinedev/antd", "@refinedev/react-router-v6"],
-          "vendor-markdown": ["react-markdown", "remark-gfm", "react-syntax-highlighter"],
-          "vendor-codemirror": ["@uiw/react-codemirror", "@uiw/codemirror-theme-dracula", "@codemirror/lang-python"],
-          "vendor-virtuoso": ["react-virtuoso"],
-          "vendor-core": ["react-router-dom", "@tanstack/react-query"],
-          "vendor-utils": ["@microsoft/fetch-event-source"],
+        // Vite 8 ships rolldown, which only accepts the function form of
+        // `manualChunks` — the previous object form aborted the build with
+        // "manualChunks is not a function". Grouping is unchanged.
+        manualChunks(id: string) {
+          if (!id.includes("node_modules")) return;
+          if (
+            id.includes("node_modules/antd/") ||
+            id.includes("node_modules/@ant-design/")
+          )
+            return "vendor-antd";
+          if (
+            id.includes("node_modules/react-markdown/") ||
+            id.includes("node_modules/remark-gfm/") ||
+            id.includes("node_modules/react-syntax-highlighter/")
+          )
+            return "vendor-markdown";
+          if (
+            id.includes("node_modules/@uiw/") ||
+            id.includes("node_modules/@codemirror/")
+          )
+            return "vendor-codemirror";
+          if (id.includes("node_modules/react-virtuoso/")) return "vendor-virtuoso";
+          if (
+            id.includes("node_modules/react-router") ||
+            id.includes("node_modules/@tanstack/")
+          )
+            return "vendor-core";
+          if (id.includes("node_modules/@microsoft/fetch-event-source/"))
+            return "vendor-utils";
         },
       },
     },

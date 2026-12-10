@@ -184,7 +184,7 @@ export function WorkflowList() {
                 <Card.Meta
                   title={workflow.name}
                   description={
-                    <Space direction="vertical" size={2}>
+                    <Space orientation="vertical" size={2}>
                       <Space>
                         <Tag>{workflow.key}</Tag>
                         <Tag>{workflow.visibility}</Tag>

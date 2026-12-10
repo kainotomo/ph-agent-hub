@@ -427,6 +427,9 @@ Active tools for a session are tracked via a join table. A user can only activat
 **Table: session_active_tools**
 - session_id (UUID, FK → sessions.id)
 - tool_id (UUID, FK → tools.id)
+- credential_id (UUID, FK → user_tool_credentials.id, nullable) — Issue #687:
+  optional per-session account binding for the email/calendar/tasks tools.
+  NULL means "expose every connected account" (legacy behaviour).
 - created_at (timestamp)
 
 ---

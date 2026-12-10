@@ -184,6 +184,8 @@ export function createSession(data: {
   reasoning_effort?: string | null;
   temperature?: number;
   active_tool_ids?: string[];
+  /** Issue #687 — per-session account bindings buffered before creation. */
+  tool_accounts?: Record<string, string> | null;
 }): Promise<SessionData> {
   return api<SessionData>("/chat/session", {
     method: "POST",
@@ -594,6 +596,33 @@ export function setToolAlwaysOn(
 
 export function listAlwaysOnTools(): Promise<string[]> {
   return api<string[]>("/chat/session/tools/always-on");
+}
+
+// ---------------------------------------------------------------------------
+// Per-session account binding (Issue #687)
+// ---------------------------------------------------------------------------
+
+export interface SessionToolAccounts {
+  assignments: Record<string, string>;
+}
+
+/** Return `{tool_id: credential_id}` account bindings for a session. */
+export function getSessionToolAccounts(
+  sessionId: string,
+): Promise<SessionToolAccounts> {
+  return api<SessionToolAccounts>(`/chat/session/${sessionId}/tool-accounts`);
+}
+
+/** Bind (or with `null` unbind) one connected account to a session's tool. */
+export function setSessionToolAccount(
+  sessionId: string,
+  toolId: string,
+  credentialId: string | null,
+): Promise<void> {
+  return api<void>(`/chat/session/${sessionId}/tools/${toolId}/account`, {
+    method: "PUT",
+    body: { credential_id: credentialId },
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -2217,3 +2217,54 @@ class TestEmailCredentialResolution:
             to="r@example.com", subject="Test", body="Body",
         )
         assert "error" in result
+
+
+class TestSingleCredentialFallback:
+    """Issue #687 — a session-bound account must not be overridable by a label.
+
+    When a session pins its tool to one account the factory receives exactly
+    one credential.  If the model passes a different ``account_label`` the
+    resolution must still use the bound account instead of returning None.
+    """
+
+    def test_email_single_credential_ignores_unknown_label(self):
+        from src.tools.email import _find_credential
+
+        cred = _make_mock_credential(label="Work", email="work@example.com")
+        assert _find_credential([cred], "Personal") is cred
+
+    def test_email_single_credential_exact_label_still_wins(self):
+        from src.tools.email import _find_credential
+
+        cred = _make_mock_credential(label="Work", email="work@example.com")
+        assert _find_credential([cred], "Work") is cred
+
+    def test_email_multiple_credentials_keep_unknown_label_error(self):
+        from src.tools.email import _find_credential
+
+        creds = [
+            _make_mock_credential(label="Work", email="work@example.com"),
+            _make_mock_credential(label="Personal", email="p@example.com"),
+        ]
+        assert _find_credential(creds, "Missing") is None
+
+    def test_email_single_inactive_credential_returns_none(self):
+        from src.tools.email import _find_credential
+
+        cred = _make_mock_credential(label="Work", status="inactive")
+        assert _find_credential([cred], "Personal") is None
+
+    def test_tasks_single_credential_ignores_unknown_label(self):
+        from src.tools.tasks import _find_credential
+
+        cred = _make_mock_credential(label="Work", email="work@example.com")
+        assert _find_credential([cred], "Personal") is cred
+
+    def test_tasks_multiple_credentials_keep_unknown_label_error(self):
+        from src.tools.tasks import _find_credential
+
+        creds = [
+            _make_mock_credential(label="Work", email="work@example.com"),
+            _make_mock_credential(label="Personal", email="p@example.com"),
+        ]
+        assert _find_credential(creds, "Missing") is None

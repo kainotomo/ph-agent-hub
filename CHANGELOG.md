@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+- **Per-session account selection for Email, Calendar and Tasks (Issue #687)** —
+  a chat session can now pin its Email, Calendar or Tasks tool to one connected
+  account. The choice is stored per session (none of the Account Settings, tool
+  configuration or credentials change), it survives reopening the session and
+  temporary→permanent finalization, and sessions without a selection keep
+  today's behaviour of exposing every connected account.
+
 ## [3.22.0] — 2026-12-10
 
 ### Changed

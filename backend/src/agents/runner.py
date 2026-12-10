@@ -2615,6 +2615,53 @@ def apply_tool_approval_modes(callables: list, approval_names: set[str]) -> list
     return callables
 
 
+#: Tool types whose sessions may pin one connected account (Issue #687).
+_PERSONAL_ACCOUNT_TOOL_TYPES = frozenset({"email", "calendar", "tasks"})
+
+
+def _bind_session_accounts(
+    user_credentials_map: dict[str, list],
+    tools: list,
+    tool_accounts: dict[str, str] | None,
+) -> None:
+    """Restrict personal-tool credentials to the session's chosen account.
+
+    ``tool_accounts`` maps ``tool_id -> credential_id`` for the accounts the
+    user picked in the session tool drawer (Issue #687).  Tools without a
+    binding keep every connected account (legacy behaviour).  A binding that
+    points at a credential which no longer exists falls back to the default
+    account so a session can never silently regain access to every account.
+    """
+    if not tool_accounts:
+        return
+
+    tools_by_id = {getattr(tool, "id", ""): tool for tool in tools}
+    for tool_id, credential_id in tool_accounts.items():
+        credentials = user_credentials_map.get(tool_id)
+        tool = tools_by_id.get(tool_id)
+        if not credentials or tool is None:
+            continue
+        if (getattr(tool, "type", "") or "") not in _PERSONAL_ACCOUNT_TOOL_TYPES:
+            continue
+
+        selected = [
+            cred for cred in credentials
+            if getattr(cred, "id", None) == credential_id
+        ]
+        if not selected:
+            logger.warning(
+                "Session account binding for tool %s points at a missing "
+                "credential %s; falling back to the default account",
+                tool_id, credential_id,
+            )
+            selected = [
+                cred for cred in credentials
+                if getattr(cred, "is_default", False)
+            ] or credentials[:1]
+
+        user_credentials_map[tool_id] = selected
+
+
 async def _resolve_tool_callables(
     db: AsyncSession,
     session_data: dict,
@@ -2769,6 +2816,11 @@ async def _resolve_tool_callables(
                 "Failed to load user credentials for tools (user=%s)", user_id,
                 exc_info=True,
             )
+
+    # Issue #687 — apply the session's per-tool account bindings.
+    _bind_session_accounts(
+        user_credentials_map, tools, session_data.get("tool_accounts")
+    )
 
     # Build callables for each tool, deduplicating MCP tools by server_id
     # to avoid opening multiple connections to the same server.
@@ -3313,6 +3365,13 @@ async def _auto_select_tools(
                     user_credentials_map.setdefault(cred.tool_id, []).append(cred)
         except Exception:
             logger.warning("Failed to load user credentials in auto-select (user=%s)", user_id, exc_info=True)
+
+    # Issue #687 — apply the session's per-tool account bindings.
+    _bind_session_accounts(
+        user_credentials_map,
+        shortlisted_tools,
+        session_data.get("tool_accounts"),
+    )
 
     callables: list = []
     mcp_by_server: dict[str, list[Tool]] = {}

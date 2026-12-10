@@ -6048,3 +6048,299 @@ class TestGetMessageStep:
         data = resp.json()
         assert "Πως μαγειρεύουμε" in data["full_output"]
         assert _ascii_escaped("Πως") not in data["full_output"]
+
+
+# =============================================================================
+# Session tool account binding (Issue #687)
+# =============================================================================
+
+
+class TestSessionToolAccounts:
+    """Tests for per-session account selection on personal tools."""
+
+    @pytest.fixture
+    async def email_tool(self, db_session, test_tenant):
+        from src.db.orm.tools import Tool
+
+        tool = Tool(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            name="Email",
+            type="email",
+            category="communication",
+            config=None,
+            enabled=True,
+        )
+        db_session.add(tool)
+        await db_session.flush()
+        return tool
+
+    @pytest.fixture
+    async def work_credential(
+        self, db_session, test_user, test_tenant, email_tool
+    ):
+        from src.db.orm.user_tool_credentials import UserToolCredential
+
+        cred = UserToolCredential(
+            id=str(uuid.uuid4()),
+            user_id=test_user.id,
+            tenant_id=test_tenant.id,
+            tool_id=email_tool.id,
+            label="Work",
+            provider="gmail",
+            email_address="work@example.com",
+            is_default=True,
+            status="active",
+        )
+        db_session.add(cred)
+        await db_session.flush()
+        return cred
+
+    async def test_set_and_get_binding(
+        self, async_client, auth_headers, test_user, test_session,
+        email_tool, work_credential,
+    ):
+        headers = auth_headers(test_user)
+        add = await async_client.post(
+            f"/api/chat/session/{test_session.id}/tools/{email_tool.id}",
+            headers=headers,
+        )
+        assert add.status_code == 204, add.text
+
+        resp = await async_client.put(
+            f"/api/chat/session/{test_session.id}/tools/{email_tool.id}/account",
+            json={"credential_id": work_credential.id},
+            headers=headers,
+        )
+        assert resp.status_code == 204, resp.text
+
+        listing = await async_client.get(
+            f"/api/chat/session/{test_session.id}/tool-accounts",
+            headers=headers,
+        )
+        assert listing.status_code == 200, listing.text
+        assert listing.json()["assignments"] == {
+            email_tool.id: work_credential.id
+        }
+
+    async def test_clear_binding(
+        self, async_client, auth_headers, test_user, test_session,
+        email_tool, work_credential,
+    ):
+        headers = auth_headers(test_user)
+        await async_client.post(
+            f"/api/chat/session/{test_session.id}/tools/{email_tool.id}",
+            headers=headers,
+        )
+        await async_client.put(
+            f"/api/chat/session/{test_session.id}/tools/{email_tool.id}/account",
+            json={"credential_id": work_credential.id},
+            headers=headers,
+        )
+
+        resp = await async_client.put(
+            f"/api/chat/session/{test_session.id}/tools/{email_tool.id}/account",
+            json={"credential_id": None},
+            headers=headers,
+        )
+        assert resp.status_code == 204, resp.text
+
+        listing = await async_client.get(
+            f"/api/chat/session/{test_session.id}/tool-accounts",
+            headers=headers,
+        )
+        assert listing.json()["assignments"] == {}
+
+    async def test_requires_active_tool(
+        self, async_client, auth_headers, test_user, test_session,
+        email_tool, work_credential,
+    ):
+        headers = auth_headers(test_user)
+        resp = await async_client.put(
+            f"/api/chat/session/{test_session.id}/tools/{email_tool.id}/account",
+            json={"credential_id": work_credential.id},
+            headers=headers,
+        )
+        assert resp.status_code == 404
+
+    async def test_rejects_foreign_credential(
+        self, async_client, auth_headers, test_user, test_tenant,
+        email_tool, db_session, test_session,
+    ):
+        from src.db.orm.users import User
+        from src.db.orm.user_tool_credentials import UserToolCredential
+
+        other = User(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            email=f"other-{uuid.uuid4().hex[:8]}@example.com",
+            password_hash="pbkdf2:sha256:600000$salt$hash",
+            display_name="Other",
+            role="user",
+            is_active=True,
+        )
+        db_session.add(other)
+        await db_session.flush()
+
+        other_cred = UserToolCredential(
+            id=str(uuid.uuid4()),
+            user_id=other.id,
+            tenant_id=test_tenant.id,
+            tool_id=email_tool.id,
+            label="Someone else",
+            provider="gmail",
+            email_address="other@example.com",
+            is_default=True,
+            status="active",
+        )
+        db_session.add(other_cred)
+        await db_session.flush()
+
+        headers = auth_headers(test_user)
+        await async_client.post(
+            f"/api/chat/session/{test_session.id}/tools/{email_tool.id}",
+            headers=headers,
+        )
+        resp = await async_client.put(
+            f"/api/chat/session/{test_session.id}/tools/{email_tool.id}/account",
+            json={"credential_id": other_cred.id},
+            headers=headers,
+        )
+        assert resp.status_code == 404
+
+    async def test_rejects_credential_of_another_tool(
+        self, async_client, auth_headers, test_user, test_tenant,
+        email_tool, db_session, test_session,
+    ):
+        from src.db.orm.tools import Tool
+        from src.db.orm.user_tool_credentials import UserToolCredential
+
+        calendar_tool = Tool(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            name="Calendar",
+            type="calendar",
+            category="productivity",
+            config=None,
+            enabled=True,
+        )
+        db_session.add(calendar_tool)
+
+        email_cred = UserToolCredential(
+            id=str(uuid.uuid4()),
+            user_id=test_user.id,
+            tenant_id=test_tenant.id,
+            tool_id=email_tool.id,
+            label="Work",
+            provider="gmail",
+            email_address="work@example.com",
+            is_default=True,
+            status="active",
+        )
+        db_session.add(email_cred)
+        await db_session.flush()
+
+        headers = auth_headers(test_user)
+        await async_client.post(
+            f"/api/chat/session/{test_session.id}/tools/{calendar_tool.id}",
+            headers=headers,
+        )
+        resp = await async_client.put(
+            f"/api/chat/session/{test_session.id}/tools/{calendar_tool.id}/account",
+            json={"credential_id": email_cred.id},
+            headers=headers,
+        )
+        assert resp.status_code == 404
+
+    async def test_rejects_non_personal_tool(
+        self, async_client, auth_headers, test_user, test_session,
+        test_tool, test_credential,
+    ):
+        headers = auth_headers(test_user)
+        await async_client.post(
+            f"/api/chat/session/{test_session.id}/tools/{test_tool.id}",
+            headers=headers,
+        )
+        resp = await async_client.put(
+            f"/api/chat/session/{test_session.id}/tools/{test_tool.id}/account",
+            json={"credential_id": test_credential.id},
+            headers=headers,
+        )
+        assert resp.status_code == 422, resp.text
+
+    async def test_cross_tenant_forbidden(
+        self, async_client, auth_headers, second_user, test_session, email_tool,
+    ):
+        headers = auth_headers(second_user)
+        resp = await async_client.get(
+            f"/api/chat/session/{test_session.id}/tool-accounts",
+            headers=headers,
+        )
+        assert resp.status_code == 403
+
+    async def test_temporary_session_binding(
+        self, async_client, auth_headers, test_user, email_tool, work_credential,
+    ):
+        headers = auth_headers(test_user)
+        created = await async_client.post(
+            "/api/chat/session",
+            json={"title": "Temp", "is_temporary": True},
+            headers=headers,
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+
+        add = await async_client.post(
+            f"/api/chat/session/{session_id}/tools/{email_tool.id}",
+            headers=headers,
+        )
+        assert add.status_code == 204, add.text
+
+        resp = await async_client.put(
+            f"/api/chat/session/{session_id}/tools/{email_tool.id}/account",
+            json={"credential_id": work_credential.id},
+            headers=headers,
+        )
+        assert resp.status_code == 204, resp.text
+
+        listing = await async_client.get(
+            f"/api/chat/session/{session_id}/tool-accounts",
+            headers=headers,
+        )
+        assert listing.status_code == 200, listing.text
+        assert listing.json()["assignments"] == {
+            email_tool.id: work_credential.id
+        }
+
+    async def test_lazy_created_session_carries_account_binding(
+        self, db_session, test_user, test_session, test_tenant,
+        email_tool, work_credential,
+    ):
+        """First message of a new chat must already see the buffered binding."""
+        from src.api.chat import SessionCreate, _lazy_create_session
+        from src.db.orm.sessions import SessionActiveTool
+        from sqlalchemy import select
+
+        session_id = str(uuid.uuid4())
+        created = await _lazy_create_session(
+            db_session,
+            session_id,
+            SessionCreate(
+                title="New Chat",
+                active_tool_ids=[email_tool.id],
+                tool_accounts={email_tool.id: work_credential.id},
+                selected_model_id=None,
+            ),
+            test_user,
+        )
+
+        assert created["tool_accounts"] == {email_tool.id: work_credential.id}
+
+        result = await db_session.execute(
+            select(SessionActiveTool).where(
+                SessionActiveTool.session_id == session_id
+            )
+        )
+        rows = list(result.scalars().all())
+        assert len(rows) == 1
+        assert rows[0].credential_id == work_credential.id

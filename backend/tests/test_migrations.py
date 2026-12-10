@@ -318,11 +318,11 @@ class TestMigrationDAG:
     def test_migration_count(self, migrations):
         """Snapshot the total migration count to detect unintended additions."""
         count = len(migrations)
-        # 2026-11-24: 82 files — the chat_runs durable heartbeat
-        # (last_heartbeat_at) was added for Issue #632 on top of the previous
-        # 81 (the rag_documents.file_id ON DELETE CASCADE migration).
-        assert count == 82, (
-            f"Expected 82 migration files, found {count}. "
+        # 2026-12-10: 83 files — session_active_tools.credential_id for
+        # per-session account binding of email/calendar/tasks (Issue #687),
+        # on top of the previous 82 (chat_runs durable heartbeat, Issue #632).
+        assert count == 83, (
+            f"Expected 83 migration files, found {count}. "
             "Update this assertion after adding/removing migrations."
         )
 

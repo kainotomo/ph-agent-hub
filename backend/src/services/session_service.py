@@ -872,6 +872,144 @@ async def _get_session_tool_ids(
     return [row[0] for row in result.all()]
 
 
+# ---------------------------------------------------------------------------
+# Per-session account binding (Issue #687)
+# ---------------------------------------------------------------------------
+
+#: Tool types whose sessions may pin one connected account instead of
+#: exposing every account the user has connected.
+PERSONAL_ACCOUNT_TOOL_TYPES = frozenset({"email", "calendar", "tasks"})
+
+
+async def get_session_tool_accounts(
+    db: AsyncSession, session_id: str
+) -> dict[str, str]:
+    """Return ``{tool_id: credential_id}`` for a session's account bindings."""
+    result = await db.execute(
+        select(SessionActiveTool.tool_id, SessionActiveTool.credential_id).where(
+            SessionActiveTool.session_id == session_id,
+            SessionActiveTool.credential_id.isnot(None),
+        )
+    )
+    return {row[0]: row[1] for row in result.all()}
+
+
+async def validate_tool_account_binding(
+    db: AsyncSession,
+    tool_id: str,
+    credential_id: str,
+    user_id: str,
+) -> None:
+    """Raise when *credential_id* cannot be bound to *tool_id* for *user_id*.
+
+    Raises:
+        NotFoundError: tool or credential does not exist / is not usable.
+        ValidationError: the tool type does not support account selection.
+    """
+    from ..db.orm.user_tool_credentials import UserToolCredential
+
+    tool_result = await db.execute(select(Tool).where(Tool.id == tool_id))
+    tool = tool_result.scalar_one_or_none()
+    if tool is None:
+        raise NotFoundError("Tool not found")
+    if (tool.type or "") not in PERSONAL_ACCOUNT_TOOL_TYPES:
+        raise ValidationError(
+            "Account selection is only supported for email, calendar and tasks"
+        )
+
+    cred_result = await db.execute(
+        select(UserToolCredential).where(
+            UserToolCredential.id == credential_id,
+            UserToolCredential.user_id == user_id,
+            UserToolCredential.tool_id == tool_id,
+            UserToolCredential.status == "active",
+        )
+    )
+    if cred_result.scalar_one_or_none() is None:
+        raise NotFoundError("Account not found")
+
+
+async def set_session_tool_account(
+    db: AsyncSession,
+    session_id: str,
+    tool_id: str,
+    credential_id: str | None,
+    user_id: str,
+) -> None:
+    """Bind (or with ``None`` unbind) one account to a session's tool.
+
+    Raises:
+        NotFoundError: the tool is not active in the session, or the
+            credential does not belong to *user_id* / this tool / is inactive.
+        ValidationError: the tool type does not support account selection.
+    """
+    result = await db.execute(
+        select(SessionActiveTool).where(
+            SessionActiveTool.session_id == session_id,
+            SessionActiveTool.tool_id == tool_id,
+        )
+    )
+    sat = result.scalar_one_or_none()
+    if sat is None:
+        raise NotFoundError("Tool is not active for this session")
+
+    if credential_id is not None:
+        await validate_tool_account_binding(db, tool_id, credential_id, user_id)
+
+    sat.credential_id = credential_id
+    await db.commit()
+
+
+async def apply_session_tool_accounts(
+    db: AsyncSession,
+    session_id: str,
+    assignments: dict[str, str] | None,
+    user_id: str,
+) -> dict[str, str]:
+    """Best-effort binding used when a session is created (Issue #687).
+
+    Entries targeting tools that are not active, or credentials that do not
+    belong to the user / tool, are skipped instead of failing session
+    creation — the drawer sends this map opportunistically for a brand-new
+    chat.
+
+    Returns:
+        The assignments that were actually applied, for the caller to hand
+        to the agent runner straight away (first message of a new session).
+    """
+    if not assignments:
+        return {}
+
+    result = await db.execute(
+        select(SessionActiveTool).where(SessionActiveTool.session_id == session_id)
+    )
+    rows_by_tool = {row.tool_id: row for row in result.scalars().all()}
+
+    applied: dict[str, str] = {}
+    for tool_id, credential_id in assignments.items():
+        sat = rows_by_tool.get(tool_id)
+        if sat is None or not credential_id:
+            continue
+        try:
+            await validate_tool_account_binding(
+                db, tool_id, credential_id, user_id
+            )
+        except (NotFoundError, ValidationError):
+            import logging
+
+            logging.getLogger(__name__).debug(
+                "Skipping invalid account binding tool=%s credential=%s",
+                tool_id, credential_id,
+            )
+            continue
+        sat.credential_id = credential_id
+        applied[tool_id] = credential_id
+
+    if applied:
+        await db.commit()
+    return applied
+
+
 async def add_session_tool(
     db: AsyncSession,
     session_id: str,
@@ -1097,9 +1235,29 @@ async def finalize_session(
     await db.flush()
 
     # 3. Migrate active tool associations
+    #    Issue #687 — carry the per-session account bindings (stored in the
+    #    Redis blob) onto the permanent rows, dropping ids whose credential
+    #    no longer exists so the FK never fails.
     active_tool_ids: list[str] = temp_data.get("active_tool_ids") or []
+    tool_accounts: dict[str, str] = temp_data.get("tool_accounts") or {}
+    valid_credential_ids: set[str] = set()
+    if tool_accounts:
+        from ..db.orm.user_tool_credentials import UserToolCredential
+
+        cred_result = await db.execute(
+            select(UserToolCredential.id).where(
+                UserToolCredential.id.in_(list(tool_accounts.values()))
+            )
+        )
+        valid_credential_ids = {row[0] for row in cred_result.all()}
+
     for tool_id in active_tool_ids:
-        sat = SessionActiveTool(session_id=session_id, tool_id=tool_id)
+        bound = tool_accounts.get(tool_id)
+        sat = SessionActiveTool(
+            session_id=session_id,
+            tool_id=tool_id,
+            credential_id=bound if bound in valid_credential_ids else None,
+        )
         db.add(sat)
     await db.flush()
 

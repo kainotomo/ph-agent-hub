@@ -17,7 +17,6 @@ function App() {
   return (
     <ConfigProvider
       theme={{
-        cssVar: true,
         token: {
           colorPrimary: "#1677ff",
           borderRadius: 6,
@@ -30,10 +29,7 @@ function App() {
             <ImpersonationBanner />
             <TenantProvider>
               <StreamingProvider>
-                <RouterProvider
-                  router={router}
-                  future={{ v7_startTransition: true }}
-                />
+                <RouterProvider router={router} />
               </StreamingProvider>
             </TenantProvider>
           </AuthProvider>

@@ -112,7 +112,8 @@ async function settle() {
 
 /** Open the antd Select dropdown by clicking the selector */
 async function openSelect(user: ReturnType<typeof userEvent.setup>) {
-  const selector = document.querySelector(".ant-select-selector");
+  // antd 6 replaced the `.ant-select-selector` wrapper with `.ant-select-content`.
+  const selector = document.querySelector(".ant-select-content");
   if (!selector) throw new Error("Select selector not found");
   await user.click(selector);
 }
@@ -185,9 +186,8 @@ describe("ModelSelector", () => {
 
     // With value="model-xyz", clicking the selector should show GPT-5 as selected
     // We verify that the Select displays the selected label.
-    // In antd, when the Select has a value, it shows the label text somewhere
-    // inside the .ant-select-selection-item.
-    const selectionItem = document.querySelector(".ant-select-selection-item");
+    // In antd 6 the selected label renders directly inside `.ant-select-content`.
+    const selectionItem = document.querySelector(".ant-select-content");
     expect(selectionItem?.textContent).toMatch(/GPT-5/i);
   });
 

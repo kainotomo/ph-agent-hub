@@ -367,7 +367,7 @@ export function BackgroundTasksPage() {
               ),
             }}
             scroll={{ x: screens.xs ? 600 : undefined }}
-            size="middle"
+            size="medium"
           />
         </Card>
       </div>

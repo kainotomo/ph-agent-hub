@@ -225,7 +225,7 @@ export function AutopilotPanel({ state, onStop, sessionId, onResume }: Autopilot
                 Agent says: {pauseReason}
               </Text>
             )}
-            <Space direction="vertical" style={{ width: "100%" }} size={4}>
+            <Space orientation="vertical" style={{ width: "100%" }} size={4}>
               <TextArea
                 placeholder="Enter a steering instruction for the agent…"
                 value={steerInput}

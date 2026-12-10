@@ -909,7 +909,7 @@ class TestBuildApprovalResponses:
                 None, "tenant-1", fake_target, fake_checkpoint_storage, []
             )
 
-        result = asyncio.get_event_loop().run_until_complete(_run())
+        result = asyncio.run(_run())
         assert result == {}
 
     def test_single_approval_approved(self, fake_checkpoint, fake_target, fake_checkpoint_storage):
@@ -927,7 +927,7 @@ class TestBuildApprovalResponses:
                 None, "tenant-1", fake_target, fake_checkpoint_storage, approvals
             )
 
-        result = asyncio.get_event_loop().run_until_complete(_run())
+        result = asyncio.run(_run())
         assert len(result) == 1
         resp = result["req-1"]
         assert isinstance(resp, Content)
@@ -949,7 +949,7 @@ class TestBuildApprovalResponses:
                 None, "tenant-1", fake_target, fake_checkpoint_storage, approvals
             )
 
-        result = asyncio.get_event_loop().run_until_complete(_run())
+        result = asyncio.run(_run())
         assert len(result) == 1
         resp = result["req-2"]
         assert isinstance(resp, Content)
@@ -971,7 +971,7 @@ class TestBuildApprovalResponses:
             )
 
         with pytest.raises(ValidationError, match="Unknown approval request id"):
-            asyncio.get_event_loop().run_until_complete(_run())
+            asyncio.run(_run())
 
     def test_checkpoint_no_pending_raises(self, fake_target, fake_checkpoint_storage):
         """Checkpoint with no pending requests raises ValidationError."""
@@ -991,7 +991,7 @@ class TestBuildApprovalResponses:
             )
 
         with pytest.raises(ValidationError, match="Checkpoint has no pending approval requests"):
-            asyncio.get_event_loop().run_until_complete(_run())
+            asyncio.run(_run())
 
     def test_multiple_approvals(self, fake_checkpoint, fake_target, fake_checkpoint_storage):
         """Multiple approvals produce multiple Content responses."""
@@ -1011,7 +1011,7 @@ class TestBuildApprovalResponses:
                 None, "tenant-1", fake_target, fake_checkpoint_storage, approvals
             )
 
-        result = asyncio.get_event_loop().run_until_complete(_run())
+        result = asyncio.run(_run())
         assert len(result) == 2
         for resp in result.values():
             assert isinstance(resp, Content)

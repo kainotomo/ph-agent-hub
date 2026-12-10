@@ -60,7 +60,7 @@ export function SessionSearchBar({
         borderBottom: "1px solid #f0f0f0",
       }}
     >
-      <Space direction="vertical" size={6} style={{ width: "100%" }}>
+      <Space orientation="vertical" size={6} style={{ width: "100%" }}>
         {/* Scope Segmented */}
         <Segmented
           block

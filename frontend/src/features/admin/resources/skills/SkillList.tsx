@@ -276,7 +276,7 @@ export function SkillList() {
               <Card.Meta
                 title={skill.title}
                 description={
-                  <Space direction="vertical" size={2}>
+                  <Space orientation="vertical" size={2}>
                     <Space>
                       <Tag color="blue">{skill.execution_type}</Tag>
                       <Tag>{skill.visibility}</Tag>

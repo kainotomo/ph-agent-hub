@@ -180,7 +180,7 @@ def _sanitize_storage_filename(original_filename: str) -> str:
     * Normalizes Unicode (NFKD) and encodes to ASCII, replacing non-ASCII
       characters with underscores.
     * Removes path separators (``/``, ``\\``), null bytes, and characters
-      unsafe for HTTP headers (``"'\;:*?<>|``).
+      unsafe for HTTP headers (``"'\\;:*?<>|``).
     * Collapses consecutive underscores and strips leading/trailing dots,
       spaces, and underscores.
     * Truncates to 200 characters, preserving the file extension.

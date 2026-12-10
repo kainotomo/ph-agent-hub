@@ -89,7 +89,7 @@ export function AuditList() {
       ellipsis: true,
       sorter: true,
       render: (_: string, record: AuditData) => (
-        <Space direction="vertical" size={0}>
+        <Space orientation="vertical" size={0}>
           <Text strong>{record.actor_full_name || record.actor_email || record.actor_id.slice(0, 8) + "…"}</Text>
           <Text type="secondary" style={{ fontSize: 11 }}>
             {record.actor_role}

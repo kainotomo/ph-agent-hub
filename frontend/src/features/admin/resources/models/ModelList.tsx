@@ -335,7 +335,7 @@ export function ModelList() {
               <Card.Meta
                 title={model.name}
                 description={
-                  <Space direction="vertical" size={2}>
+                  <Space orientation="vertical" size={2}>
                     <Tag>{model.provider}</Tag>
                     <Text type="secondary">
                       Max tokens: {model.max_tokens} · Temp: {model.temperature}
@@ -434,7 +434,7 @@ export function ModelList() {
             description="Close this dialog and try again. Nothing has been deleted."
           />
         ) : (
-          <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+          <Space orientation="vertical" size="middle" style={{ width: "100%" }}>
             {deleteImpact.sessions > 0 ? (
               <Alert
                 type="error"

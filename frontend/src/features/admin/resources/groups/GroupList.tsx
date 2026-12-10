@@ -445,7 +445,7 @@ function ExpandablePanels({
             </Space>
           }
         >
-          <Space direction="vertical" style={{ width: "100%" }}>
+          <Space orientation="vertical" style={{ width: "100%" }}>
             <Space.Compact style={{ width: "100%" }}>
               <Select
                 placeholder="Add user..."
@@ -513,7 +513,7 @@ function ExpandablePanels({
             </Space>
           }
         >
-          <Space direction="vertical" style={{ width: "100%" }}>
+          <Space orientation="vertical" style={{ width: "100%" }}>
             <Space.Compact style={{ width: "100%" }}>
               <Select
                 placeholder="Assign model..."
@@ -589,7 +589,7 @@ function ExpandablePanels({
             </Space>
           }
         >
-          <Space direction="vertical" style={{ width: "100%" }}>
+          <Space orientation="vertical" style={{ width: "100%" }}>
             <Space.Compact style={{ width: "100%" }}>
               <Select
                 placeholder="Assign tool..."

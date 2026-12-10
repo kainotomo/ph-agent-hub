@@ -149,7 +149,7 @@ export function NotificationSettingsSection() {
       extra={<Tag color={device.color}>{device.text}</Tag>}
       style={{ marginBottom: 24 }}
     >
-      <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+      <Space orientation="vertical" size="middle" style={{ width: "100%" }}>
         <div>
           <Space align="center">
             <Switch
@@ -168,7 +168,7 @@ export function NotificationSettingsSection() {
 
         <Divider style={{ margin: "4px 0" }} />
 
-        <Space direction="vertical" size={4}>
+        <Space orientation="vertical" size={4}>
           <Space>
             <Switch
               checked={prefs.on_completion}

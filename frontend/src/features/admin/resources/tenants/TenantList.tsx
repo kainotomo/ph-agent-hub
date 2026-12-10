@@ -415,7 +415,7 @@ export function TenantList() {
                   </Space>
                 }
                 description={
-                  <Space direction="vertical" size={2}>
+                  <Space orientation="vertical" size={2}>
                     <Text type="secondary">
                       Balance: {tenant.balance_euros !== null ? formatCurrency(tenant.balance_euros) : "Unlimited"}
                       {tenant.balance_warning && (

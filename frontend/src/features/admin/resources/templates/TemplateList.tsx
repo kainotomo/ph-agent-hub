@@ -198,7 +198,7 @@ export function TemplateList() {
               <Card.Meta
                 title={template.title}
                 description={
-                  <Space direction="vertical" size={2}>
+                  <Space orientation="vertical" size={2}>
                     <Tag>{template.scope}</Tag>
                   </Space>
                 }

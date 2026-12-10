@@ -78,7 +78,7 @@ export function LoginPage() {
         style={{ width: "100%", maxWidth: 400 }}
         styles={{ body: { padding: 32 } }}
       >
-        <Space direction="vertical" size="large" style={{ width: "100%" }}>
+        <Space orientation="vertical" size="large" style={{ width: "100%" }}>
           <div style={{ textAlign: "center" }}>
             <div style={{ marginBottom: 12, display: "flex", justifyContent: "center" }}>
               <Logo size={64} />

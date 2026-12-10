@@ -470,7 +470,7 @@ export function MemoryManager({
           return (
             <div key={idx} style={{ marginBottom: 16, paddingBottom: 16, borderBottom: "1px solid #f0f0f0" }}>
               <div style={{ marginBottom: 8 }}>
-                <Space direction="vertical" size={2} style={{ width: "100%" }}>
+                <Space orientation="vertical" size={2} style={{ width: "100%" }}>
                   {group.entries.map((e) => (
                     <Tag key={e.id} color={e.id === target.id ? "green" : "orange"}>
                       {e.key}

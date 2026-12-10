@@ -1307,7 +1307,7 @@ describe("SessionSidebar — folders (Issue #526)", () => {
 
     // Open the folder Select and choose "Personal".
     await user.click(
-      document.querySelector(".ant-select-selector") as HTMLElement,
+      document.querySelector(".ant-select-content") as HTMLElement,
     );
     const options = Array.from(
       document.querySelectorAll(".ant-select-item-option"),

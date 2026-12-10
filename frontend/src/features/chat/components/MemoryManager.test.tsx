@@ -226,7 +226,8 @@ describe("MemoryManager — pagination calls listMemory", () => {
     // Navigate to page 2 — Ant Design renders pagination items as <li> elements
     // with a `title` attribute matching the page number.
     await act(async () => {
-      await user.click(screen.getByTitle("2"));
+      // antd 6 moved the pagination click handler onto the inner <a role="button">.
+      await user.click(screen.getByRole("button", { name: "Page 2" }));
     });
     await settle();
 
@@ -245,7 +246,8 @@ describe("MemoryManager — pagination calls listMemory", () => {
 
     const user = userEvent.setup();
     await act(async () => {
-      await user.click(screen.getByTitle("2"));
+      // antd 6 moved the pagination click handler onto the inner <a role="button">.
+      await user.click(screen.getByRole("button", { name: "Page 2" }));
     });
     await settle();
 

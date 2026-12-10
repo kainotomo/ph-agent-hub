@@ -7,7 +7,7 @@ class TestTypeCapabilities:
     """Test capability extraction for known tool types."""
 
     def test_calculator_capabilities(self):
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         caps = type_capabilities("calculator")
         assert isinstance(caps, list)
@@ -15,14 +15,14 @@ class TestTypeCapabilities:
         assert any("calculate" in c.lower() for c in caps)
 
     def test_web_search_capabilities(self):
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         caps = type_capabilities("web_search")
         assert isinstance(caps, list)
         assert len(caps) >= 1
 
     def test_memory_capabilities(self):
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         caps = type_capabilities("memory")
         assert isinstance(caps, list)
@@ -32,7 +32,7 @@ class TestTypeCapabilities:
         assert any("save" in n for n in names_lower)
 
     def test_file_list_capabilities(self):
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         caps = type_capabilities("file_list")
         assert isinstance(caps, list)
@@ -40,14 +40,14 @@ class TestTypeCapabilities:
 
     def test_erpnext_capabilities(self):
         """Regression: erpnext uses @tool(name=...) Call form — expects 11."""
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         caps = type_capabilities("erpnext")
         assert isinstance(caps, list)
         assert len(caps) == 11
 
     def test_sql_query_excludes_not_configured(self):
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         caps = type_capabilities("sql_query")
         assert isinstance(caps, list)
@@ -60,7 +60,7 @@ class TestTypeCapabilities:
 
     def test_excluded_types_empty(self):
         """mcp, a2a, membrane, custom, subagent should return empty lists."""
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         for t in ("mcp", "a2a", "membrane", "custom", "subagent"):
             caps = type_capabilities(t)
@@ -71,7 +71,7 @@ class TestCustomCapabilities:
     """Test capability extraction from custom Python code strings."""
 
     def test_simple_tool_docstring(self):
-        from backend.src.tools.descriptions import custom_capabilities
+        from src.tools.descriptions import custom_capabilities
 
         code = '''
 from agent_framework import tool
@@ -87,7 +87,7 @@ def greet(name):
         assert "Say hello to a person" in caps[0]
 
     def test_multiple_tools(self):
-        from backend.src.tools.descriptions import custom_capabilities
+        from src.tools.descriptions import custom_capabilities
 
         code = '''
 from agent_framework import tool
@@ -108,7 +108,7 @@ def subtract(a, b):
         assert any("Subtract" in c for c in caps)
 
     def test_format_wrapped_docstring(self):
-        from backend.src.tools.descriptions import custom_capabilities
+        from src.tools.descriptions import custom_capabilities
 
         code = '''
 from agent_framework import tool
@@ -123,7 +123,7 @@ def process(data):
         assert len(caps) >= 1
 
     def test_async_tool(self):
-        from backend.src.tools.descriptions import custom_capabilities
+        from src.tools.descriptions import custom_capabilities
 
         code = '''
 from agent_framework import tool
@@ -137,7 +137,7 @@ async def fetch(url):
         assert len(caps) == 1
 
     def test_filters_underscore_prefix(self):
-        from backend.src.tools.descriptions import custom_capabilities
+        from src.tools.descriptions import custom_capabilities
 
         code = '''
 from agent_framework import tool
@@ -156,7 +156,7 @@ def public():
         assert len(caps) == 1
 
     def test_filters_placeholder(self):
-        from backend.src.tools.descriptions import custom_capabilities
+        from src.tools.descriptions import custom_capabilities
 
         code = '''
 from agent_framework import tool
@@ -170,7 +170,7 @@ def broken():
         assert len(caps) == 0
 
     def test_filters_not_configured(self):
-        from backend.src.tools.descriptions import custom_capabilities
+        from src.tools.descriptions import custom_capabilities
 
         code = '''
 from agent_framework import tool
@@ -188,14 +188,14 @@ class TestResolveCapabilities:
     """Test the combined resolver: stored description → derived capabilities."""
 
     def test_stored_description_takes_precedence(self):
-        from backend.src.tools.descriptions import resolve_capabilities
+        from src.tools.descriptions import resolve_capabilities
 
         caps = resolve_capabilities("calculator", None)
         # With no code, should fall back to type_capabilities for calculator
         assert len(caps) >= 1
 
     def test_code_overrides_type(self):
-        from backend.src.tools.descriptions import resolve_capabilities
+        from src.tools.descriptions import resolve_capabilities
 
         code = '''
 from agent_framework import tool
@@ -215,12 +215,12 @@ class TestGuardrails:
 
     def test_all_valid_types_produce_capabilities(self):
         """Every non-excluded type in VALID_TOOL_TYPES yields ≥1 capability."""
-        from backend.src.services.tool_service import VALID_TOOL_TYPES
+        from src.services.tool_service import VALID_TOOL_TYPES
 
         excluded = {"mcp", "a2a", "membrane", "custom", "subagent"}
 
         for tool_type in sorted(VALID_TOOL_TYPES):
-            from backend.src.tools.descriptions import type_capabilities
+            from src.tools.descriptions import type_capabilities
             caps = type_capabilities(tool_type)
             if tool_type not in excluded:
                 assert len(caps) >= 1, (
@@ -232,7 +232,7 @@ class TestCaching:
     """Verify lru_cache returns consistent results."""
 
     def test_type_capabilities_cached(self):
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         caps1 = type_capabilities("calculator")
         caps2 = type_capabilities("calculator")
@@ -241,14 +241,14 @@ class TestCaching:
         assert len(caps1) == len(caps2)
 
     def test_different_types_not_cached(self):
-        from backend.src.tools.descriptions import type_capabilities
+        from src.tools.descriptions import type_capabilities
 
         caps1 = type_capabilities("calculator")
         caps2 = type_capabilities("erpnext")
         assert caps1 != caps2
 
     def test_custom_capabilities_consistent(self):
-        from backend.src.tools.descriptions import custom_capabilities
+        from src.tools.descriptions import custom_capabilities
 
         code = '''
 from agent_framework import tool

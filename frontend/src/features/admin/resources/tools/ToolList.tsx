@@ -356,7 +356,7 @@ export function ToolList() {
               <Card.Meta
                 title={tool.name}
                 description={
-                  <Space direction="vertical" size={2}>
+                  <Space orientation="vertical" size={2}>
                     <Space size={4}>
                       <Tag color={CATEGORY_COLORS[tool.category] || "default"}>
                         {CATEGORY_LABELS[tool.category] || tool.category}

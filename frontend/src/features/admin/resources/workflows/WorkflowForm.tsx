@@ -388,14 +388,14 @@ export function WorkflowForm({ id }: { id?: string }) {
 
       {/* Unbound roles alerts (edit mode) */}
       {isEdit && unboundRoles && unboundRoles.length > 0 && (
-        <Space direction="vertical" style={{ width: "100%", marginBottom: 16 }} size="middle">
+        <Space orientation="vertical" style={{ width: "100%", marginBottom: 16 }} size="middle">
           {unboundRoles.map((role: UnboundRoleData, idx: number) => (
             <Alert
               key={idx}
               type="warning"
               message={`Unbound role: ${role.role}`}
               description={
-                <Space direction="vertical" size={2}>
+                <Space orientation="vertical" size={2}>
                   <Text>Models: {(role.models || []).join(", ") || "none"}</Text>
                   <Text>
                     Workflows: {(role.workflow_keys || []).join(", ") || "none"}
@@ -417,7 +417,7 @@ export function WorkflowForm({ id }: { id?: string }) {
             type="info"
             message="Workflow branches (read-only)"
             description={
-              <Space direction="vertical" size={2}>
+              <Space orientation="vertical" size={2}>
                 {workflow.definition.branches.map((b, idx) => (
                   <Text key={idx} code>
                     {b.source} --{b.condition}-{">"} {b.target}
@@ -446,7 +446,7 @@ export function WorkflowForm({ id }: { id?: string }) {
       >
         {/* ---- Metadata fields ---- */}
         <Card style={{ marginBottom: 16 }}>
-          <Space direction="vertical" style={{ width: "100%" }}>
+          <Space orientation="vertical" style={{ width: "100%" }}>
             <Form.Item
               name="key"
               label="Key"
@@ -528,7 +528,7 @@ export function WorkflowForm({ id }: { id?: string }) {
                         </Space>
                       }
                     >
-                      <Space direction="vertical" style={{ width: "100%" }}>
+                      <Space orientation="vertical" style={{ width: "100%" }}>
                         <Form.Item
                           {...field}
                           name={[field.name, "id"]}
@@ -811,7 +811,7 @@ export function WorkflowForm({ id }: { id?: string }) {
 
         {/* ---- Guardrails block ---- */}
         <Card style={{ marginBottom: 16 }} title="Guardrails">
-          <Space direction="vertical" style={{ width: "100%" }}>
+          <Space orientation="vertical" style={{ width: "100%" }}>
             <Form.Item
               name="max_total_tokens"
               label="Max Total Tokens"

@@ -225,7 +225,7 @@ export function SettingsPage() {
         <SettingOutlined /> Settings
       </Title>
 
-      <Space direction="vertical" size="large" style={{ width: "100%", maxWidth: 600 }}>
+      <Space orientation="vertical" size="large" style={{ width: "100%", maxWidth: 600 }}>
         {/* Tenant capacity banner */}
         {tenantData && !tenantData.can_create && (
           <Alert
@@ -250,7 +250,7 @@ export function SettingsPage() {
         {/* License status summary */}
         {licenseStatus !== "not_set" && (
           <Card size="small" id="license">
-            <Space direction="vertical" style={{ width: "100%" }}>
+            <Space orientation="vertical" style={{ width: "100%" }}>
               <Space>
                 <LicenseStatusBadge status={licenseStatus} />
                 <Text type="secondary">
@@ -323,7 +323,7 @@ export function SettingsPage() {
                 key: "demo-features",
                 label: "Configure which features are available in the demo",
                 children: (
-                  <Space direction="vertical" style={{ width: "100%" }}>
+                  <Space orientation="vertical" style={{ width: "100%" }}>
                     <Form.Item name="demo_file_upload" valuePropName="checked" style={{ marginBottom: 8 }}>
                       <Checkbox>File Upload</Checkbox>
                     </Form.Item>

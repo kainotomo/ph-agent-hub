@@ -1656,3 +1656,235 @@ class TestSidebarSessions:
         assert len(sessions) == 1
         assert sessions[0].id == perm.id
         assert total == 1
+
+
+# ===========================================================================
+# Per-session account binding (Issue #687)
+# ===========================================================================
+
+
+class TestSessionToolAccounts:
+    """Tests for binding a session's personal tool to one account."""
+
+    @pytest.fixture
+    async def email_tool(self, db_session: AsyncSession, test_tenant):
+        tool = Tool(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            name="Email",
+            type="email",
+            category="communication",
+            config=None,
+            enabled=True,
+        )
+        db_session.add(tool)
+        await db_session.flush()
+        return tool
+
+    @pytest.fixture
+    async def email_credentials(self, db_session, test_user, test_tenant, email_tool):
+        from src.db.orm.user_tool_credentials import UserToolCredential
+
+        rows = []
+        for label, address, is_default in (
+            ("Work", "work@example.com", True),
+            ("Personal", "personal@example.com", False),
+        ):
+            cred = UserToolCredential(
+                id=str(uuid.uuid4()),
+                user_id=test_user.id,
+                tenant_id=test_tenant.id,
+                tool_id=email_tool.id,
+                label=label,
+                provider="gmail",
+                email_address=address,
+                is_default=is_default,
+                status="active",
+            )
+            db_session.add(cred)
+            rows.append(cred)
+        await db_session.flush()
+        return rows
+
+    async def test_set_and_get_binding(
+        self, db_session, test_session, test_tenant, test_user,
+        email_tool, email_credentials,
+    ):
+        from src.services.session_service import (
+            get_session_tool_accounts, set_session_tool_account,
+        )
+
+        await add_session_tool(
+            db_session, test_session.id, email_tool.id, test_tenant.id
+        )
+        await set_session_tool_account(
+            db_session, test_session.id, email_tool.id,
+            email_credentials[0].id, test_user.id,
+        )
+
+        assert await get_session_tool_accounts(
+            db_session, test_session.id
+        ) == {email_tool.id: email_credentials[0].id}
+
+        await set_session_tool_account(
+            db_session, test_session.id, email_tool.id, None, test_user.id
+        )
+        assert await get_session_tool_accounts(db_session, test_session.id) == {}
+
+    async def test_requires_active_tool(
+        self, db_session, test_session, test_user, email_credentials,
+    ):
+        from src.services.session_service import set_session_tool_account
+
+        with pytest.raises(NotFoundError):
+            await set_session_tool_account(
+                db_session, test_session.id, email_credentials[0].tool_id,
+                email_credentials[0].id, test_user.id,
+            )
+
+    async def test_rejects_other_users_credential(
+        self, db_session, test_session, test_tenant, test_user,
+        email_tool, email_credentials,
+    ):
+        from src.db.orm.users import User
+        from src.services.session_service import set_session_tool_account
+
+        other = User(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            email=f"other-{uuid.uuid4().hex[:8]}@example.com",
+            password_hash="pbkdf2:sha256:600000$salt$hash",
+            display_name="Other",
+            role="user",
+            is_active=True,
+        )
+        db_session.add(other)
+        await db_session.flush()
+
+        await add_session_tool(
+            db_session, test_session.id, email_tool.id, test_tenant.id
+        )
+        with pytest.raises(NotFoundError):
+            await set_session_tool_account(
+                db_session, test_session.id, email_tool.id,
+                email_credentials[0].id, other.id,
+            )
+
+    async def test_rejects_credential_of_another_tool(
+        self, db_session, test_session, test_tenant, test_user,
+        email_tool, email_credentials,
+    ):
+        from src.services.session_service import set_session_tool_account
+
+        other_tool = Tool(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            name="Calendar",
+            type="calendar",
+            category="productivity",
+            config=None,
+            enabled=True,
+        )
+        db_session.add(other_tool)
+        await db_session.flush()
+
+        await add_session_tool(
+            db_session, test_session.id, other_tool.id, test_tenant.id
+        )
+        with pytest.raises(NotFoundError):
+            await set_session_tool_account(
+                db_session, test_session.id, other_tool.id,
+                email_credentials[0].id, test_user.id,
+            )
+
+    async def test_rejects_non_personal_tool(
+        self, db_session, test_session, test_tenant, test_user,
+        test_tool, test_credential,
+    ):
+        from src.services.session_service import set_session_tool_account
+
+        await add_session_tool(
+            db_session, test_session.id, test_tool.id, test_tenant.id
+        )
+        with pytest.raises(ValidationError):
+            await set_session_tool_account(
+                db_session, test_session.id, test_tool.id,
+                test_credential.id, test_user.id,
+            )
+
+    async def test_apply_skips_invalid_entries(
+        self, db_session, test_session, test_tenant, test_user,
+        email_tool, email_credentials,
+    ):
+        from src.services.session_service import (
+            apply_session_tool_accounts, get_session_tool_accounts,
+        )
+
+        await add_session_tool(
+            db_session, test_session.id, email_tool.id, test_tenant.id
+        )
+        await apply_session_tool_accounts(
+            db_session,
+            test_session.id,
+            {
+                email_tool.id: email_credentials[0].id,
+                str(uuid.uuid4()): str(uuid.uuid4()),  # tool not active
+            },
+            test_user.id,
+        )
+        assert await get_session_tool_accounts(
+            db_session, test_session.id
+        ) == {email_tool.id: email_credentials[0].id}
+
+    async def test_finalize_copies_binding(
+        self, db_session, test_user, test_tenant, test_model,
+        email_tool, email_credentials,
+    ):
+        session_id = str(uuid.uuid4())
+        temp_data = {
+            "id": session_id,
+            "tenant_id": test_tenant.id,
+            "user_id": test_user.id,
+            "title": "Bound",
+            "is_pinned": False,
+            "selected_model_id": test_model.id,
+            "active_tool_ids": [email_tool.id],
+            "tool_accounts": {email_tool.id: email_credentials[1].id},
+        }
+
+        await finalize_session(db_session, temp_data, [])
+
+        result = await db_session.execute(
+            select(SessionActiveTool).where(
+                SessionActiveTool.session_id == session_id
+            )
+        )
+        rows = list(result.scalars().all())
+        assert len(rows) == 1
+        assert rows[0].credential_id == email_credentials[1].id
+
+    async def test_finalize_drops_missing_credential(
+        self, db_session, test_user, test_tenant, test_model, email_tool,
+    ):
+        session_id = str(uuid.uuid4())
+        temp_data = {
+            "id": session_id,
+            "tenant_id": test_tenant.id,
+            "user_id": test_user.id,
+            "title": "Stale",
+            "is_pinned": False,
+            "selected_model_id": test_model.id,
+            "active_tool_ids": [email_tool.id],
+            "tool_accounts": {email_tool.id: str(uuid.uuid4())},
+        }
+
+        await finalize_session(db_session, temp_data, [])
+
+        result = await db_session.execute(
+            select(SessionActiveTool).where(
+                SessionActiveTool.session_id == session_id
+            )
+        )
+        rows = list(result.scalars().all())
+        assert len(rows) == 1
+        assert rows[0].credential_id is None

@@ -315,6 +315,10 @@ export const ChatWindow = React.memo(function ChatWindow({
   const [pendAutoSelectTools, setPendAutoSelectTools] =
     useState<boolean>(true);
   const [pendActiveToolIds, setPendActiveToolIds] = useState<string[]>([]);
+  // Issue #687 — account bindings chosen before the session exists.
+  const [pendToolAccounts, setPendToolAccounts] = useState<
+    Record<string, string>
+  >({});
   const [pendingFlag, setPendingFlag] = useState(isPending);
 
   // Sync pendingFlag with isPending on every change.
@@ -1677,6 +1681,9 @@ export const ChatWindow = React.memo(function ChatWindow({
           reasoning_effort: reasoningEffort,
           temperature: sessionTemperature,
           active_tool_ids: pendActiveToolIds.length > 0 ? pendActiveToolIds : null,
+          // Issue #687 — account bindings picked before the session exists.
+          tool_accounts:
+            Object.keys(pendToolAccounts).length > 0 ? pendToolAccounts : null,
           // Issue #526 — file the lazily-created session into the folder the
           // user started it from.  undefined (no folder pick) becomes null,
           // which means "Unfiled".
@@ -1805,7 +1812,7 @@ export const ChatWindow = React.memo(function ChatWindow({
         },
       );
     }
-  }, [inputValue, streaming, sessionId, startStream, queryClient, pendingFiles, editingMsgId, pendingFlag, folderId, pendModelId, pendTemplateId, pendSkillId, pendAutoRoute, pendAutoSelectTools, pendActiveToolIds, thinkingEnabled, reasoningEffort, sessionTemperature, isAutopilotMode, setAutopilotState, beginRun, dispatchRunState, addStreamingSession]);
+  }, [inputValue, streaming, sessionId, startStream, queryClient, pendingFiles, editingMsgId, pendingFlag, folderId, pendModelId, pendTemplateId, pendSkillId, pendAutoRoute, pendAutoSelectTools, pendActiveToolIds, pendToolAccounts, thinkingEnabled, reasoningEffort, sessionTemperature, isAutopilotMode, setAutopilotState, beginRun, dispatchRunState, addStreamingSession]);
 
   /**
    * Issue #609 — retry the last submitted turn after a failed/lost run.
@@ -3184,6 +3191,18 @@ export const ChatWindow = React.memo(function ChatWindow({
                 ? [...prev, toolId]
                 : prev.filter((id) => id !== toolId)
             );
+          }}
+          pendingToolAccounts={pendToolAccounts}
+          onPendingToolAccountChange={(toolId, credentialId) => {
+            setPendToolAccounts((prev) => {
+              const next = { ...prev };
+              if (credentialId) {
+                next[toolId] = credentialId;
+              } else {
+                delete next[toolId];
+              }
+              return next;
+            });
           }}
         />
       )}

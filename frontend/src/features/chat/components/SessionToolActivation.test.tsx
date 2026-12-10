@@ -15,13 +15,16 @@ import { SessionToolActivation } from "./SessionToolActivation";
 // Mock external dependencies
 // ---------------------------------------------------------------------------
 
-const { mockApi, mockListSessionTools, mockAddSessionTool, mockRemoveSessionTool, mockSetToolAlwaysOn, mockListAlwaysOnTools } = vi.hoisted(() => ({
+const { mockApi, mockListSessionTools, mockAddSessionTool, mockRemoveSessionTool, mockSetToolAlwaysOn, mockListAlwaysOnTools, mockGetSessionToolAccounts, mockSetSessionToolAccount, mockListCredentials } = vi.hoisted(() => ({
   mockApi: vi.fn(),
   mockListSessionTools: vi.fn(),
   mockAddSessionTool: vi.fn(),
   mockRemoveSessionTool: vi.fn(),
   mockSetToolAlwaysOn: vi.fn(),
   mockListAlwaysOnTools: vi.fn(),
+  mockGetSessionToolAccounts: vi.fn(),
+  mockSetSessionToolAccount: vi.fn(),
+  mockListCredentials: vi.fn(),
 }));
 
 vi.mock("../../../services/api", () => ({
@@ -35,6 +38,12 @@ vi.mock("../services/chat", () => ({
   removeSessionTool: mockRemoveSessionTool,
   setToolAlwaysOn: mockSetToolAlwaysOn,
   listAlwaysOnTools: mockListAlwaysOnTools,
+  getSessionToolAccounts: mockGetSessionToolAccounts,
+  setSessionToolAccount: mockSetSessionToolAccount,
+}));
+
+vi.mock("../../../services/credentials", () => ({
+  listCredentials: mockListCredentials,
 }));
 
 // Mock Ant Design's Grid.useBreakpoint for desktop
@@ -144,6 +153,9 @@ describe("SessionToolActivation", () => {
     mockAddSessionTool.mockResolvedValue(undefined);
     mockRemoveSessionTool.mockResolvedValue(undefined);
     mockSetToolAlwaysOn.mockResolvedValue(undefined);
+    mockGetSessionToolAccounts.mockResolvedValue({ assignments: {} });
+    mockSetSessionToolAccount.mockResolvedValue(undefined);
+    mockListCredentials.mockResolvedValue({ items: [], total: 0 });
   });
 
   afterEach(() => {
@@ -301,5 +313,150 @@ describe("SessionToolActivation", () => {
     await settle();
 
     expect(screen.getByText("No tools available for your tenant")).toBeInTheDocument();
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Issue #687 — per-session account binding
+// ---------------------------------------------------------------------------
+
+const EMAIL_TOOL = {
+  id: "tool-email",
+  name: "Email",
+  type: "email",
+  description: "Send and read email",
+  category: "communication",
+  enabled: true,
+  tenant_id: "t1",
+  config: {},
+  created_at: "2024-01-01T00:00:00Z",
+  updated_at: "2024-01-01T00:00:00Z",
+};
+
+const CALC_TOOL = {
+  id: "tool-calc",
+  name: "Calculator",
+  type: "calculator",
+  description: "Perform calculations",
+  category: "utility",
+  enabled: true,
+  tenant_id: "t1",
+  config: {},
+  created_at: "2024-01-01T00:00:00Z",
+  updated_at: "2024-01-01T00:00:00Z",
+};
+
+function credential(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "cred-1",
+    user_id: "u1",
+    tool_id: "tool-email",
+    tool_type: "email",
+    label: "Work",
+    provider: "gmail",
+    email_address: "work@example.com",
+    is_default: true,
+    status: "active",
+    created_at: "2024-01-01T00:00:00Z",
+    updated_at: "2024-01-01T00:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("SessionToolActivation account binding", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockApi.mockImplementation((url: string) => {
+      if (url === "/chat/session/tools/available") {
+        return Promise.resolve([CALC_TOOL, EMAIL_TOOL]);
+      }
+      if (url === "/skills") return Promise.resolve({ items: [] });
+      return Promise.resolve([]);
+    });
+    mockListAlwaysOnTools.mockResolvedValue([]);
+    mockGetSessionToolAccounts.mockResolvedValue({ assignments: {} });
+    mockSetSessionToolAccount.mockResolvedValue(undefined);
+    mockListCredentials.mockResolvedValue({ items: [credential()], total: 1 });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("shows the account selector for an active personal tool and saves the choice", async () => {
+    mockListSessionTools.mockResolvedValue([EMAIL_TOOL]);
+
+    const user = userEvent.setup();
+    renderToolActivation();
+    await settle();
+
+    const selector = document.querySelector(".ant-select-content");
+    expect(selector).toBeTruthy();
+
+    await user.click(selector as HTMLElement);
+    const options = Array.from(
+      document.querySelectorAll(".ant-select-item-option"),
+    );
+    const work = options.find((o) => o.textContent?.includes("work@example.com"));
+    expect(work).toBeTruthy();
+    await user.click(work as HTMLElement);
+
+    expect(mockSetSessionToolAccount).toHaveBeenCalledWith(
+      "test-session",
+      "tool-email",
+      "cred-1",
+    );
+  });
+
+  it("hides the account selector for a non-personal tool", async () => {
+    mockListSessionTools.mockResolvedValue([CALC_TOOL]);
+    mockListCredentials.mockResolvedValue({
+      items: [credential({ tool_id: "tool-calc", tool_type: "calculator" })],
+      total: 1,
+    });
+
+    renderToolActivation();
+    await settle();
+
+    expect(document.querySelector(".ant-select-content")).toBeNull();
+  });
+
+  it("shows the account selector only when the tool is active", async () => {
+    mockListSessionTools.mockResolvedValue([]);
+
+    renderToolActivation();
+    await settle();
+
+    expect(document.querySelector(".ant-select-content")).toBeNull();
+  });
+
+  it("buffers the choice locally for a pending session", async () => {
+    const onPendingToolAccountChange = vi.fn();
+
+    const user = userEvent.setup();
+    renderToolActivation({
+      isPending: true,
+      pendingActiveToolIds: ["tool-email"],
+      pendingToolAccounts: {},
+      onPendingToolAccountChange,
+    });
+    await settle();
+
+    const selector = document.querySelector(".ant-select-content");
+    expect(selector).toBeTruthy();
+    await user.click(selector as HTMLElement);
+
+    const options = Array.from(
+      document.querySelectorAll(".ant-select-item-option"),
+    );
+    const work = options.find((o) => o.textContent?.includes("work@example.com"));
+    await user.click(work as HTMLElement);
+
+    expect(onPendingToolAccountChange).toHaveBeenCalledWith(
+      "tool-email",
+      "cred-1",
+    );
+    expect(mockSetSessionToolAccount).not.toHaveBeenCalled();
   });
 });

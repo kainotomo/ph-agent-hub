@@ -3482,3 +3482,81 @@ class TestTurnProvenanceMetrics:
 
         assert metrics["cumulative_input_tokens"] == 5_000
         assert metrics["avg_input_tokens_per_step"] == 500
+
+
+# =============================================================================
+# Per-session account binding (Issue #687)
+# =============================================================================
+
+
+class TestBindSessionAccounts:
+    """Unit tests for ``_bind_session_accounts`` (pure, no DB)."""
+
+    @staticmethod
+    def _tool(tool_id: str, tool_type: str):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(id=tool_id, type=tool_type)
+
+    @staticmethod
+    def _cred(cred_id: str, is_default: bool = False):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            id=cred_id, is_default=is_default, status="active", label=cred_id
+        )
+
+    def _call(self, bound_map, tools, tool_accounts):
+        from src.agents.runner import _bind_session_accounts
+
+        _bind_session_accounts(bound_map, tools, tool_accounts)
+        return bound_map
+
+    def test_keeps_only_the_bound_credential(self):
+        creds = [self._cred("c1", is_default=True), self._cred("c2")]
+        tools = [self._tool("t1", "email")]
+        result = self._call({"t1": list(creds)}, tools, {"t1": "c2"})
+        assert [c.id for c in result["t1"]] == ["c2"]
+
+    def test_unbound_tool_is_untouched(self):
+        creds = [self._cred("c1", is_default=True), self._cred("c2")]
+        tools = [self._tool("t1", "email"), self._tool("t2", "email")]
+        result = self._call(
+            {"t1": list(creds), "t2": list(creds)}, tools, {"t1": "c2"}
+        )
+        assert [c.id for c in result["t2"]] == ["c1", "c2"]
+
+    def test_non_personal_tool_type_is_untouched(self):
+        creds = [self._cred("c1", is_default=True), self._cred("c2")]
+        tools = [self._tool("t1", "erpnext")]
+        result = self._call({"t1": list(creds)}, tools, {"t1": "c2"})
+        assert [c.id for c in result["t1"]] == ["c1", "c2"]
+
+    def test_empty_binding_map_is_a_noop(self):
+        creds = [self._cred("c1", is_default=True)]
+        tools = [self._tool("t1", "email")]
+        result = self._call({"t1": list(creds)}, tools, {})
+        assert [c.id for c in result["t1"]] == ["c1"]
+
+    def test_stale_binding_falls_back_to_default(self):
+        creds = [self._cred("c1"), self._cred("c2", is_default=True)]
+        tools = [self._tool("t1", "calendar")]
+        result = self._call({"t1": list(creds)}, tools, {"t1": "deleted"})
+        assert [c.id for c in result["t1"]] == ["c2"]
+
+    def test_stale_binding_without_default_keeps_one_account(self):
+        creds = [self._cred("c1"), self._cred("c2")]
+        tools = [self._tool("t1", "tasks")]
+        result = self._call({"t1": list(creds)}, tools, {"t1": "deleted"})
+        assert [c.id for c in result["t1"]] == ["c1"]
+
+    def test_binding_for_unknown_tool_is_ignored(self):
+        creds = [self._cred("c1", is_default=True)]
+        tools = [self._tool("t1", "email")]
+        result = self._call({"t1": list(creds)}, tools, {"missing": "c1"})
+        assert [c.id for c in result["t1"]] == ["c1"]
+
+    def test_tool_without_credentials_is_ignored(self):
+        tools = [self._tool("t1", "email")]
+        result = self._call({}, tools, {"t1": "c1"})
+        assert result == {}

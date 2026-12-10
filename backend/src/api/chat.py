@@ -113,6 +113,9 @@ class SessionCreate(BaseModel):
     selected_skill_id: str | None = None
     selected_model_id: str | None = None
     active_tool_ids: list[str] | None = None
+    # Issue #687 — optional ``{tool_id: credential_id}`` account bindings the
+    # drawer buffers before the session exists (pending sessions only).
+    tool_accounts: dict[str, str] | None = None
     thinking_enabled: bool | None = None
     reasoning_effort: str | None = None
     temperature: float | None = None
@@ -585,8 +588,19 @@ async def _lazy_create_session(
         except Exception:
             pass
 
+    # Issue #687 — apply any account bindings buffered by the drawer on the
+    # pending session (best effort; invalid entries are skipped).  The applied
+    # map is returned in the session dict so the first run already honours it.
+    applied_accounts = await session_service.apply_session_tool_accounts(
+        db, session.id, session_data.tool_accounts, current_user.id
+    )
+
     await db.refresh(session)
-    return _session_to_dict(session, active_tool_ids=active_tool_ids)
+    return _session_to_dict(
+        session,
+        active_tool_ids=active_tool_ids,
+        tool_accounts=applied_accounts,
+    )
 
 
 # =============================================================================
@@ -597,13 +611,15 @@ async def _lazy_create_session(
 def _session_to_dict(
     session: Session,
     active_tool_ids: list[str] | None = None,
+    tool_accounts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Convert a Session ORM object to a plain dict for runner consumption.
 
     When *active_tool_ids* is provided, it is included in the output so
     that ``_resolve_tool_callables`` (which reads ``session_data`` for
     temporary sessions) can find the active tool IDs directly without an
-    extra DB query.
+    extra DB query.  *tool_accounts* carries the per-session account
+    bindings for personal tools (Issue #687).
     """
     result = {
         "id": session.id,
@@ -627,6 +643,8 @@ def _session_to_dict(
     }
     if active_tool_ids is not None:
         result["active_tool_ids"] = active_tool_ids
+    if tool_accounts is not None:
+        result["tool_accounts"] = tool_accounts
     return result
 
 
@@ -640,18 +658,27 @@ async def _load_session(
     # Try DB first
     session = await session_service.get_session_by_id(db, session_id)
     if session is not None:
-        # Also load active tool IDs for permanent sessions
+        # Also load active tool IDs and account bindings for permanent sessions
         active_tool_ids: list[str] = []
+        tool_accounts: dict[str, str] = {}
         try:
             sa_result = await db.execute(
-                select(SessionActiveTool.tool_id).where(
-                    SessionActiveTool.session_id == session_id
-                )
+                select(
+                    SessionActiveTool.tool_id,
+                    SessionActiveTool.credential_id,
+                ).where(SessionActiveTool.session_id == session_id)
             )
-            active_tool_ids = [row[0] for row in sa_result.all()]
+            for tool_id, credential_id in sa_result.all():
+                active_tool_ids.append(tool_id)
+                if credential_id:
+                    tool_accounts[tool_id] = credential_id
         except Exception:
             pass
-        return _session_to_dict(session, active_tool_ids=active_tool_ids)
+        return _session_to_dict(
+            session,
+            active_tool_ids=active_tool_ids,
+            tool_accounts=tool_accounts,
+        )
 
     # Try Redis
     temp = await get_temp_session(session_id)
@@ -659,6 +686,36 @@ async def _load_session(
         return temp
 
     raise NotFoundError("Session not found")
+
+
+async def _valid_pending_tool_accounts(
+    db: AsyncSession,
+    assignments: dict[str, str] | None,
+    active_tool_ids: list[str],
+    user_id: str,
+) -> dict[str, str]:
+    """Return the subset of *assignments* that may be stored for a temp session.
+
+    Issue #687 — temporary sessions have no activation rows to update, so the
+    drawer's pending map is validated once and kept in the Redis blob.
+    Invalid entries are dropped instead of failing session creation.
+    """
+    if not assignments:
+        return {}
+
+    active = set(active_tool_ids)
+    valid: dict[str, str] = {}
+    for tool_id, credential_id in assignments.items():
+        if tool_id not in active or not credential_id:
+            continue
+        try:
+            await session_service.validate_tool_account_binding(
+                db, tool_id, credential_id, user_id
+            )
+        except (NotFoundError, ValidationError):
+            continue
+        valid[tool_id] = credential_id
+    return valid
 
 
 async def _require_session_owner(
@@ -1004,6 +1061,11 @@ async def create_session(
             "reasoning_effort": body.reasoning_effort,
             "temperature": body.temperature,
             "active_tool_ids": active_tool_ids,
+            # Issue #687 — account bindings for personal tools (email,
+            # calendar, tasks) buffered by the drawer before creation.
+            "tool_accounts": await _valid_pending_tool_accounts(
+                db, body.tool_accounts, active_tool_ids, current_user.id
+            ),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -1065,6 +1127,12 @@ async def create_session(
                     tool_id,
                     session.id,
                 )
+
+        # Issue #687 — account bindings sent with the session creation
+        # request (best effort; invalid entries are skipped).
+        await session_service.apply_session_tool_accounts(
+            db, session.id, body.tool_accounts, current_user.id
+        )
 
         return SessionResponse.model_validate(session)
 
@@ -5897,12 +5965,98 @@ async def remove_session_tool(
         if tool_id in tool_ids:
             tool_ids.remove(tool_id)
             data["active_tool_ids"] = tool_ids
+            # Issue #687 — the binding lives with the activation.
+            accounts = dict(data.get("tool_accounts") or {})
+            accounts.pop(tool_id, None)
+            data["tool_accounts"] = accounts
             await store_temp_session(session_id, data)
     else:
         await session_service.remove_session_tool(
             db=db,
             session_id=session_id,
             tool_id=tool_id,
+        )
+
+
+# =============================================================================
+# Per-session account binding (Issue #687)
+# =============================================================================
+
+
+class SessionToolAccountsResponse(BaseModel):
+    assignments: dict[str, str] = {}
+
+
+class SessionToolAccountUpdate(BaseModel):
+    credential_id: str | None = None
+
+
+@router.get(
+    "/session/{session_id}/tool-accounts",
+    response_model=SessionToolAccountsResponse,
+)
+async def get_session_tool_accounts(
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """Return ``{tool_id: credential_id}`` account bindings for a session.
+
+    Empty for sessions that expose every connected account (the default).
+    """
+    data = await _load_session(db, session_id)
+    await _require_session_owner(data, current_user)
+
+    if data.get("is_temporary", False):
+        assignments = dict(data.get("tool_accounts") or {})
+    else:
+        assignments = await session_service.get_session_tool_accounts(
+            db, session_id
+        )
+
+    return SessionToolAccountsResponse(assignments=assignments)
+
+
+@router.put(
+    "/session/{session_id}/tools/{tool_id}/account",
+    status_code=204,
+)
+async def set_session_tool_account(
+    session_id: str,
+    tool_id: str,
+    body: SessionToolAccountUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """Bind (or unbind, with ``credential_id: null``) one account to a tool.
+
+    Only email, calendar and tasks tools support account selection.
+    """
+    data = await _load_session(db, session_id)
+    await _require_session_owner(data, current_user)
+
+    if data.get("is_temporary", False):
+        active_ids = list(data.get("active_tool_ids") or [])
+        if tool_id not in active_ids:
+            raise NotFoundError("Tool is not active for this session")
+        if body.credential_id is not None:
+            await session_service.validate_tool_account_binding(
+                db, tool_id, body.credential_id, current_user.id
+            )
+        accounts = dict(data.get("tool_accounts") or {})
+        if body.credential_id is None:
+            accounts.pop(tool_id, None)
+        else:
+            accounts[tool_id] = body.credential_id
+        data["tool_accounts"] = accounts
+        await store_temp_session(session_id, data)
+    else:
+        await session_service.set_session_tool_account(
+            db=db,
+            session_id=session_id,
+            tool_id=tool_id,
+            credential_id=body.credential_id,
+            user_id=current_user.id,
         )
 
 

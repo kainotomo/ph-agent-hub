@@ -197,6 +197,16 @@ def _find_credential(
         for c in user_credentials:
             if c.email_address and c.email_address.lower().strip() == key:
                 return c
+        # Issue #687 — a session may pin exactly one account.  A model-supplied
+        # label that does not match it must not fall back to another account,
+        # so the only available credential wins.
+        if len(user_credentials) == 1 and user_credentials[0].status == "active":
+            logger.debug(
+                "account_label %r does not match the session-bound account %r; "
+                "using the bound account",
+                account_label, getattr(user_credentials[0], "label", ""),
+            )
+            return user_credentials[0]
         return None
 
     for c in user_credentials:

@@ -2,7 +2,8 @@
 // PH Agent Hub — SessionToolActivation
 // =============================================================================
 // Ant Design Drawer+Switch list; GET/POST/DELETE /chat/session/:id/tools.
-// Tools are grouped by category with headers.
+// Tools are grouped by category with headers.  Email / Calendar / Tasks also
+// show a per-session account selector (Issue #687).
 // =============================================================================
 
 import { useMemo } from "react";
@@ -18,6 +19,7 @@ import {
   Tooltip,
   Divider,
   Popover,
+  Select,
 } from "antd";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import api from "../../../services/api";
@@ -27,10 +29,16 @@ import {
   removeSessionTool,
   setToolAlwaysOn,
   listAlwaysOnTools,
+  getSessionToolAccounts,
+  setSessionToolAccount,
   ToolData,
 } from "../services/chat";
+import { listCredentials } from "../../../services/credentials";
 
 const { Text } = Typography;
+
+/** Tool types that support picking one connected account per session. */
+const ACCOUNT_TOOL_TYPES = new Set(["email", "calendar", "tasks"]);
 
 const CATEGORY_ORDER: Record<string, number> = {
   financial: 1,
@@ -76,6 +84,12 @@ interface SessionToolActivationProps {
   isPending?: boolean;
   pendingActiveToolIds?: string[];
   onPendingToolToggle?: (toolId: string, checked: boolean) => void;
+  /** Issue #687 — account bindings buffered before the session exists. */
+  pendingToolAccounts?: Record<string, string>;
+  onPendingToolAccountChange?: (
+    toolId: string,
+    credentialId: string | null,
+  ) => void;
 }
 
 export function SessionToolActivation({
@@ -88,6 +102,8 @@ export function SessionToolActivation({
   isPending = false,
   pendingActiveToolIds = [],
   onPendingToolToggle,
+  pendingToolAccounts = {},
+  onPendingToolAccountChange,
 }: SessionToolActivationProps) {
   const queryClient = useQueryClient();
 
@@ -127,6 +143,40 @@ export function SessionToolActivation({
     ? new Set([...pendingActiveToolIds, ...(skillToolIds || [])])
     : new Set((activeTools || []).map((t) => t.id));
 
+  // Issue #687 — per-session account bindings (skipped when pending, where the
+  // selection is buffered locally until the session exists).
+  const { data: toolAccounts } = useQuery({
+    queryKey: ["session-tool-accounts", sessionId],
+    queryFn: () => getSessionToolAccounts(sessionId),
+    enabled: open && !isPending,
+  });
+
+  // Connected accounts, used as the account-selector options.
+  const { data: credentialList } = useQuery({
+    queryKey: ["credentials"],
+    queryFn: () => listCredentials(),
+    enabled: open,
+  });
+
+  const accountsByTool = useMemo(() => {
+    const grouped: Record<string, { value: string; label: string }[]> = {};
+    for (const cred of credentialList?.items ?? []) {
+      if (cred.status !== "active") continue;
+      const label = cred.email_address
+        ? `${cred.label} — ${cred.email_address}`
+        : cred.label;
+      (grouped[cred.tool_id] ||= []).push({
+        value: cred.id,
+        label: cred.is_default ? `${label} (default)` : label,
+      });
+    }
+    return grouped;
+  }, [credentialList]);
+
+  const accountAssignments = isPending
+    ? pendingToolAccounts
+    : toolAccounts?.assignments ?? {};
+
   // Group tools by category, excluding hidden categories
   const groupedTools = useMemo(() => {
     const tools = availableTools || [];
@@ -156,6 +206,10 @@ export function SessionToolActivation({
     mutationFn: (toolId: string) => removeSessionTool(sessionId, toolId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["session-tools", sessionId] });
+      // Issue #687 — deactivating a tool also clears its account binding.
+      queryClient.invalidateQueries({
+        queryKey: ["session-tool-accounts", sessionId],
+      });
     },
     onError: () => message.error("Failed to remove tool"),
   });
@@ -176,6 +230,33 @@ export function SessionToolActivation({
       addMutation.mutate(toolId);
     } else {
       removeMutation.mutate(toolId);
+    }
+  };
+
+  const setAccountMutation = useMutation({
+    mutationFn: ({
+      toolId,
+      credentialId,
+    }: {
+      toolId: string;
+      credentialId: string | null;
+    }) => setSessionToolAccount(sessionId, toolId, credentialId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: ["session-tool-accounts", sessionId],
+      });
+    },
+    onError: () => message.error("Failed to set the session account"),
+  });
+
+  const handleAccountChange = (
+    toolId: string,
+    credentialId: string | null,
+  ) => {
+    if (isPending) {
+      onPendingToolAccountChange?.(toolId, credentialId);
+    } else {
+      setAccountMutation.mutate({ toolId, credentialId });
     }
   };
 
@@ -289,6 +370,25 @@ export function SessionToolActivation({
                         ) : null}
                         {!tool.enabled ? (
                           <Text type="danger">Disabled</Text>
+                        ) : null}
+                        {ACCOUNT_TOOL_TYPES.has(tool.type) &&
+                        activeIds.has(tool.id) &&
+                        (accountsByTool[tool.id]?.length ?? 0) > 0 ? (
+                          <Select
+                            size="small"
+                            style={{ minWidth: 210, marginTop: 4 }}
+                            placeholder="All connected accounts (default)"
+                            allowClear
+                            value={accountAssignments[tool.id] ?? undefined}
+                            options={accountsByTool[tool.id]}
+                            loading={setAccountMutation.isPending}
+                            onChange={(value) =>
+                              handleAccountChange(
+                                tool.id,
+                                value ? String(value) : null,
+                              )
+                            }
+                          />
                         ) : null}
                       </Space>
                     }

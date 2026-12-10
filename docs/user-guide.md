@@ -239,6 +239,12 @@ Tools let the AI interact with external systems — query databases, call APIs, 
 
 You can only activate tools that your administrator has approved for your tenant.
 
+**Choosing an account.** When an active Email, Calendar or Tasks tool has more
+than one connected account, an account dropdown appears under it. Pick the
+account this chat may use; leaving it on *All connected accounts (default)*
+keeps the current behaviour where the agent can use any connected account. The
+choice applies to this session only and is remembered when you reopen it.
+
 **Subagents.** A subagent appears as `delegate_to_<name>` when the AI decides to hand work off. With **Auto Tool Selection** on (the default), a subagent your administrator shared with you is offered automatically and is not dropped by the selection limit. With it off, activate the subagent here or mark it **Always-on**. If you cannot see a subagent, ask your administrator to make it Public or add you to its group.
 
 ### 6.3 Always-On Tools

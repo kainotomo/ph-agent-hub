@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.23.0] — 2026-12-10
+
+### Added
+- **Per-session account selection for Email, Calendar and Tasks (Issue #687)** —
+  a chat session can now pin its Email, Calendar or Tasks tool to one connected
+  account. The choice is stored per session (none of the Account Settings, tool
+  configuration or credentials change), it survives reopening the session and
+  temporary→permanent finalization, and sessions without a selection keep
+  today's behaviour of exposing every connected account.
+- **Session account API** — `GET /chat/session/{id}/tool-accounts` returns the
+  per-session `{tool_id: credential_id}` bindings and
+  `PUT /chat/session/{id}/tools/{tool_id}/account` sets or clears one. Account
+  options come from the existing `/credentials` list; no new tool rows, no
+  reconnect and no data backfill are involved.
+- **Session tool drawer account picker** — Email, Calendar and Tasks rows show
+  an account dropdown once the tool is active ("All connected accounts
+  (default)" plus each connected account, with the default marked). A brand-new
+  chat buffers the picker choice locally and sends it with the first message,
+  so the very first run already honours it.
+
+### Changed
+- **Schema** — `session_active_tools.credential_id` (nullable, FK to
+  `user_tool_credentials.id`, `ON DELETE SET NULL`) with migration
+  `f3a4b5c6d7e8`. Disconnecting an account unbinds it; deleting the tool from
+  the session clears the binding. Existing rows stay `NULL`, so every existing
+  session keeps working unchanged.
+- **Tool credential resolution** — when a session binds one account, the
+  email/calendar/tasks factories receive exactly that credential in both the
+  manual and auto-select build paths; a model-supplied `account_label` can no
+  longer reach a different account, and a stale binding falls back to the
+  default account with a warning.
+- **Version metadata** — `backend/src/core/build_info.py` (`APP_VERSION`) and
+  `frontend/package-lock.json` had drifted one release behind `package.json`;
+  all three are now `3.23.0`.
+
 ## [3.22.0] — 2026-12-10
 
 ### Changed

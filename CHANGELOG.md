@@ -7,6 +7,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.22.0] — 2026-12-10
+
+### Changed
+- **Runtimes moved onto supported, non-EOL lines** — Python 3.11 → **3.14**,
+  Node 20 → **24 LTS**. Node 20 reached end of life on 2026-04-30, so the
+  frontend image had been building on an unpatched runtime since then. Python
+  3.14 is the only interpreter line still receiving bugfix releases (3.11,
+  3.12 and 3.13 are all security-only now), and it is what unblocks numpy 2.5
+  and scipy 1.18, which publish wheels only for 3.12+. Python 3.15 was
+  deliberately skipped: `markitdown` caps `requires_python` at `<3.15` and the
+  resolver silently back-solves it to a March 2025 release instead of failing.
+- **Frontend majors** — React 18 → 19, antd 5 → 6 (with
+  `@ant-design/icons` 5 → 6, which is incompatible with antd 5 and must move
+  together), `react-router-dom` 6 → 7, Vite 5 → 8, Vitest 4 → 5, jsdom 29 →
+  31, `@testing-library/jest-dom` 6 → 8, `vite-plugin-pwa` 0.20 → 2,
+  `react-markdown` 9 → 10, `react-syntax-highlighter` 15 → 16.
+  `@testing-library/jest-dom@8` requires Vitest `>=5 <6`, and Vitest 5 plus
+  jsdom 31 require Node ≥24.15 — the three only form a valid set on Node 24,
+  which is why the runtime and toolchain moved together.
+- **antd 6 API migration** — `Space` `direction` → `orientation` (37 sites),
+  `Table` `size="middle"` → `"medium"` (5), `Divider` label position
+  `orientation` → `titlePlacement` (5), `Drawer` `maskClosable` →
+  `mask.closable` (1), and `ConfigProvider` `theme.cssVar` dropped from all
+  three providers (CSS variables are the v6 default). Vite 8 ships rolldown,
+  which rejected the object form of `manualChunks` with "manualChunks is not a
+  function"; the vendor grouping is preserved as a function.
+- **Unused dependencies removed** — `@refinedev/core`, `@refinedev/antd` and
+  `@refinedev/react-router-v6` were imported by zero files (only a stale
+  comment and a `vite` chunk entry referenced them). Removing them avoided a
+  pointless Refine 5 + router-v7 migration.
+- **Backend dependencies refreshed to the 2026-12 releases** —
+  `agent-framework-core` 1.26.0 → **1.27.0** (kept exactly pinned: MAF marks
+  breaking changes inside 1.x minors), plus `fastapi` 0.166, `openai` 3.66,
+  `mcp` 2.3, `sqlalchemy` 2.1.10, `cryptography` 51, `pandas` 3.1.2,
+  `playwright` 1.65.3, `weasyprint` 70, `pytest` 9.2 and the remaining floors.
+  The duplicate `httpx` declaration is gone. Full analysis:
+  [`docs/dependency-review-2026-12-10.md`](docs/dependency-review-2026-12-10.md).
+- **Reproducible installs** — the new `backend/requirements.lock` pins all 162
+  packages for the image platform; the backend image and all three CI jobs now
+  install from it, and CI runs `npm ci` instead of `npm install`. The manifest
+  holds floors only, so until now an image rebuilt on any given day silently
+  installed newer code than the previous build.
+
+### Fixed
+- **Test harness path bug (pre-existing)** — `tests/test_tool_descriptions.py`
+  imported `backend.src.…` (21 sites) while every other test file imports
+  `src.…`. That fails whenever pytest runs from `backend/`, which is exactly
+  how CI invokes it, so the file could never pass there.
+- **antd 6 test environment** — jsdom implements neither `ResizeObserver` nor
+  `IntersectionObserver`, both of which antd 6 uses for measurement; mounting
+  any observed component previously threw `ResizeObserver is not defined`.
+  Both are now stubbed in `test-setup.ts`, and the tests that asserted on antd
+  internals were updated for v6's DOM (`.ant-select-selector` →
+  `.ant-select-content`, `.ant-progress-inner` → `.ant-progress-body`, and
+  pagination's click handler moving from `<li>` to the inner `<a>`).
+
+### Known issues
+- Two pre-existing failures remain and are unrelated to this change:
+  `test_tool_descriptions.py::TestTypeCapabilities::test_calculator_capabilities`
+  (expects the literal `"calculate"` in the capability list) and
+  `test_ollama_client.py::test_build_custom_endpoint_client_defaults_placeholders_and_requires_url`
+  (its regex does not match the actual "Custom endpoint provider requires a
+  base_url" message).
+- The suite is not reliable under `pytest -n auto`. Parallel workers share one
+  MariaDB schema, so the RAG/upload tests intermittently deadlock
+  (`(1213, 'Deadlock found when trying to get lock')`) and, before the fix in
+  this release, poisoned the session event loop (`Event loop is closed`). The
+  `asyncio.get_event_loop().run_until_complete(...)` calls that caused the loop
+  poisoning are fixed; the remaining deadlock is test-isolation work
+  (per-worker schema or a sequential run) and is tracked separately.
+- Three further tests are **order-dependent**: they pass in isolation but fail
+  in a full sequential run (`test_reasoning_only_round.py::TestZeroContentRoundWarning`
+  ×2 and `test_tools_utilities.py::TestFetchUrlSecUserAgent::test_warns_when_sec_user_agent_is_noncompliant`).
+  A module elsewhere in the suite leaves global logging/warning state behind.
+  Unrelated to the runtime change — the same three pass on their own — but the
+  polluter should be found and the global state restored.
+
 ## [3.21.0] — 2026-12-08
 
 ### Added

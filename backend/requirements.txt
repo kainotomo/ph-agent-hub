@@ -1,63 +1,74 @@
 # =============================================================================
 # PH Agent Hub — Backend Python Dependencies
 # =============================================================================
-# Reviewed 2026-11-25 against PyPI — see docs/dependency-review-2026-11-25.md.
-# Validated on Python 3.12 (dev venv); resolves on Python 3.11 (image / CI).
+# Reviewed 2026-12-10 against PyPI — see docs/dependency-review-2026-12-10.md.
+# Validated on Python 3.14 (dev venv, image and CI).
+#
+# Floors are the versions available at review time. Python 3.14 is required:
+# numpy 2.5+ and scipy 1.18+ only publish wheels for 3.12+, and 3.11/3.12/3.13
+# are already in security-only maintenance. Do NOT build on 3.15 yet —
+# markitdown caps requires_python at <3.15 and the resolver silently
+# back-solves to a 2025 release.
 
 # Web framework
-fastapi
-uvicorn[standard]
+fastapi>=0.166.0
+uvicorn[standard]>=0.56.0
 
 # Database
-sqlalchemy[asyncio]>=2.1
+sqlalchemy[asyncio]>=2.1.10
 aiomysql
 pymysql
-alembic>=1.20.0
+alembic>=1.20.1
 
 # Encryption & Auth
-cryptography
+cryptography>=51.0.1
 # passlib >= 1.9.5 is required for bcrypt >= 4.1: bcrypt 4.1 removed the
 # `__about__` module that passlib 1.7.4 reads at import time (the reason the
 # old pin was `bcrypt<4.1`). Existing $2b$ hashes still verify with this pair,
 # so no rehash / password reset is needed.
-passlib[bcrypt]>=1.9.5
+passlib[bcrypt]>=1.9.6
+# Accepted risk (2026-12-10): GHSA-3qf3-8w2g-rqmx / PYSEC-2026-4298 affect
+# python-jose through 3.5.0, which is the newest release — there is no fixed
+# version yet. Not exploitable here: every decode path passes an explicit
+# algorithms=["HS256"] with a symmetric secret (see src/core/jwt.py), which is
+# the condition the advisory requires. Revisit when upstream ships a fix.
 python-jose[cryptography]
 
 # Cache & Storage
-redis>=8.0
-boto3
+redis>=8.2.0
+boto3>=1.44.22
 
 # SSE
-sse-starlette
+sse-starlette>=3.7.1
 
 # A2A (Agent-to-Agent) Protocol
-a2a-sdk[http-server]>=1.3.0
+a2a-sdk[http-server]>=1.4.1
 
 # Web Search
-ddgs>=9.16
+ddgs>=9.16.1
 
 # Testing
-pytest>=9.0
+pytest>=9.2.0
 # pytest-asyncio 1.x requires asyncio_default_test_loop_scope /
 # asyncio_default_fixture_loop_scope = session (see pytest.ini).
-pytest-asyncio>=1.5
+pytest-asyncio>=1.5.0
 pytest-cov>=7.0
 pytest-xdist>=3.8
-httpx>=0.28
+httpx>=0.29.0
 
 # Config
-pydantic-settings
+pydantic-settings>=2.16.4
 
 # File uploads
-python-multipart
-markitdown
+python-multipart>=0.0.34
+markitdown>=0.1.10
 openpyxl
-pandas
-mammoth
+pandas>=3.1.2
+mammoth>=1.13.1
 python-pptx
-pdfplumber
-pdfminer-six
-pypdfium2
+pdfplumber>=0.11.11
+pdfminer-six>=20260107
+pypdfium2>=5.15.2
 
 # AI Agent Framework
 # MAF marks [BREAKING] changes inside 1.x minors, so the version is pinned and
@@ -66,55 +77,54 @@ pypdfium2
 #   agent_framework(.openai/.anthropic) clients and the MCP tools.
 # The `agent-framework` meta package would pull core[all] — ~35 unused (mostly
 # beta) plugins, including agent-framework-ag-ui which caps FastAPI below 0.142.
-agent-framework-core==1.26.0
+agent-framework-core==1.27.0
 agent-framework-openai>=1.18.2,<2
 agent-framework-anthropic>=1.0.0b261112,<2
 # MCP tool support (MCPStdioTool / MCPWebsocketTool and the MCP server bridge).
 # Imported lazily by agent-framework-core, previously supplied by core[all].
-mcp>=2.2.0,<3
-tenacity>=9.1.4,<10
+mcp>=2.3.0,<3
+tenacity>=9.2.1,<10
 # MAF permits openai<4; the old `<3` cap was stale — the deep type path used by
 # src/models/deepseek.py exists in openai 3.x and the dev venv already ran 3.x.
-openai>=2.25.0,<4
-
-# Async HTTP (ERPNext tool calls + fetch_url, weather, wikipedia, currency tools)
-httpx
+openai>=3.66.0,<4
 
 # HTML to text conversion (fetch_url tool)
 html2text
 
 # RSS/Atom feed parsing (rss_feed tool)
-feedparser
+feedparser>=6.0.14
 
 # Rate limiting
-slowapi
+slowapi>=0.1.10
 
 # Document generation / PDF
-weasyprint
-markdown
+weasyprint>=70.0
+markdown>=3.11.4
 
 # Browser automation (issue #159)
-playwright
+playwright>=1.65.3
 
 # User-scoped email, calendar, tasks (issue #312)
-aioimaplib
-msal
+aioimaplib>=2.0.3
+msal>=1.40.0
 
 # Financial / Investor Tools (issue #158)
-yfinance
+# numpy / scipy stay unpinned: on Python 3.14 they resolve to 2.5.5 / 1.18.1,
+# and a floor here would only re-block 3.11 unnecessarily.
+yfinance>=1.8.0
 numpy
 
 # Cron expression parsing (issue #297 — Scheduled Tasks)
-croniter>=7.0
+croniter>=7.0.0
 # Timezone math for scheduled tasks. Was only ever installed transitively via
 # yfinance/mem0ai while the code imports it directly (scheduled_task_service,
 # propose_schedule) inside `except ImportError: return None` — declare it.
-pytz
+pytz>=2026.6
 
 # Optional LLM output repair (src/agents/stabilizer.py)
-json-repair
+json-repair>=0.64.10
 
 # Financial / Investor Tools — market data helpers
 scipy
-beautifulsoup4
-edgartools>=6.4
+beautifulsoup4>=4.15.0
+edgartools>=6.5.0

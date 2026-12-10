@@ -7,7 +7,7 @@
 # =============================================================================
 
 # ── Builder stage ──────────────────────────────────────────────────────────
-FROM python:3.11-slim AS builder
+FROM python:3.14-slim AS builder
 
 WORKDIR /app
 
@@ -19,13 +19,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Install Python dependencies
 # Use increased timeout (1000s) and retries for large packages like claude_agent_sdk (~75MB)
-COPY requirements.txt .
+# Install from the pin file so an image built today matches one built at review
+# time (requirements.txt holds floors only; the `>=` ranges drifted silently).
+COPY requirements.txt requirements.lock ./
 RUN pip install --no-cache-dir --timeout=1000 --retries=5 \
     --user \
-    -r requirements.txt
+    -r requirements.lock
 
 # ── Final stage ────────────────────────────────────────────────────────────
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 WORKDIR /app
 

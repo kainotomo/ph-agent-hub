@@ -1,0 +1,521 @@
+a2a-sdk==1.4.1
+    # via -r backend/requirements.txt
+agent-framework-anthropic==1.0.0b261112
+    # via -r backend/requirements.txt
+agent-framework-core==1.27.0
+    # via
+    #   -r backend/requirements.txt
+    #   agent-framework-anthropic
+    #   agent-framework-openai
+agent-framework-openai==1.18.2
+    # via -r backend/requirements.txt
+aiofiles==25.1.0
+    # via httpxthrottlecache
+aioimaplib==2.0.3
+    # via -r backend/requirements.txt
+aiomysql==0.3.2
+    # via -r backend/requirements.txt
+alembic==1.20.1
+    # via -r backend/requirements.txt
+annotated-doc==0.0.7
+    # via fastapi
+annotated-types==0.8.0
+    # via pydantic
+anthropic==2.19.0
+    # via agent-framework-anthropic
+anyascii==0.3.3
+    # via edgartools
+anyio==4.16.0
+    # via
+    #   anthropic
+    #   fastapi
+    #   httpx
+    #   httpx2
+    #   mcp
+    #   openai
+    #   sse-starlette
+    #   starlette
+    #   watchfiles
+attrs==26.1.0
+    # via
+    #   jsonschema
+    #   referencing
+bcrypt==5.1.0
+    # via passlib
+beautifulsoup4==4.15.0
+    # via
+    #   -r backend/requirements.txt
+    #   markdownify
+    #   markitdown
+    #   yfinance
+boto3==1.44.22
+    # via -r backend/requirements.txt
+botocore==1.44.22
+    # via
+    #   boto3
+    #   s3transfer
+brotli==1.2.1
+    # via fonttools
+certifi==2026.11.20
+    # via
+    #   curl-cffi
+    #   httpcore
+    #   httpx
+    #   markitdown
+    #   requests
+cffi==2.1.1
+    # via
+    #   cryptography
+    #   curl-cffi
+    #   weasyprint
+charset-normalizer==3.5.3
+    # via
+    #   markitdown
+    #   pdfminer-six
+    #   requests
+click==8.5.1
+    # via
+    #   ddgs
+    #   magika
+    #   uvicorn
+cobble==0.1.4
+    # via mammoth
+coverage==7.18.0
+    # via pytest-cov
+croniter==7.0.0
+    # via -r backend/requirements.txt
+cryptography==51.0.1
+    # via
+    #   -r backend/requirements.txt
+    #   google-auth
+    #   msal
+    #   pdfminer-six
+    #   pyjwt
+    #   python-jose
+cssselect2==0.10.1
+    # via weasyprint
+curl-cffi==0.17.1
+    # via yfinance
+ddgs==9.16.1
+    # via -r backend/requirements.txt
+defusedxml==0.7.1
+    # via markitdown
+deprecated==3.0.1
+    # via limits
+docstring-parser==0.18.0
+    # via anthropic
+ecdsa==0.19.2
+    # via python-jose
+edgartools==6.5.0
+    # via -r backend/requirements.txt
+et-xmlfile==2.0.0
+    # via openpyxl
+execnet==2.1.2
+    # via pytest-xdist
+fastapi==0.166.0
+    # via -r backend/requirements.txt
+feedparser==6.0.14
+    # via -r backend/requirements.txt
+feedparser-sgmllib==2.1.0
+    # via feedparser
+filelock==4.4.2
+    # via httpxthrottlecache
+flatbuffers==25.12.19
+    # via onnxruntime
+fonttools==4.69.1
+    # via weasyprint
+google-api-core==2.46.0
+    # via a2a-sdk
+google-auth==2.63.4
+    # via google-api-core
+googleapis-common-protos==1.76.0
+    # via
+    #   a2a-sdk
+    #   google-api-core
+greenlet==3.5.6
+    # via
+    #   playwright
+    #   sqlalchemy
+h11==0.16.0
+    # via
+    #   httpcore
+    #   httpcore2
+    #   uvicorn
+html2text==2025.4.15
+    # via -r backend/requirements.txt
+httpcore==1.0.9
+    # via httpx
+httpcore2==2.18.1
+    # via httpx2
+httptools==0.9.0
+    # via uvicorn
+httpx==0.29.0
+    # via
+    #   -r backend/requirements.txt
+    #   a2a-sdk
+httpx2==2.18.1
+    # via
+    #   anthropic
+    #   edgartools
+    #   httpxthrottlecache
+    #   mcp
+    #   openai
+httpxthrottlecache==0.7.0
+    # via edgartools
+humanize==4.17.0
+    # via edgartools
+idna==3.21
+    # via
+    #   anyio
+    #   httpx
+    #   httpx2
+    #   requests
+iniconfig==2.3.1
+    # via pytest
+jinja2==3.1.6
+    # via edgartools
+jiter==0.19.0
+    # via
+    #   anthropic
+    #   openai
+jmespath==1.1.0
+    # via
+    #   boto3
+    #   botocore
+json-repair==0.64.10
+    # via -r backend/requirements.txt
+json-rpc==1.15.3
+    # via a2a-sdk
+jsonschema==4.26.0
+    # via mcp
+jsonschema-specifications==2025.9.1
+    # via jsonschema
+limits==5.8.0
+    # via slowapi
+lxml==6.2.1
+    # via
+    #   ddgs
+    #   edgartools
+    #   python-pptx
+    #   yfinance
+magika==1.0.3
+    # via markitdown
+mako==1.4.3
+    # via alembic
+mammoth==1.13.1
+    # via -r backend/requirements.txt
+markdown==3.11.4
+    # via -r backend/requirements.txt
+markdown-it-py==4.3.0
+    # via rich
+markdownify==1.2.4
+    # via markitdown
+markitdown==0.1.10
+    # via -r backend/requirements.txt
+markupsafe==3.0.4
+    # via
+    #   jinja2
+    #   mako
+mcp==2.3.0
+    # via -r backend/requirements.txt
+mcp-types==2.3.0
+    # via mcp
+mdurl==0.1.2
+    # via markdown-it-py
+msal==1.40.0
+    # via -r backend/requirements.txt
+msgspec==0.22.0
+    # via agent-framework-core
+numpy==2.5.5
+    # via
+    #   -r backend/requirements.txt
+    #   onnxruntime
+    #   pandas
+    #   rank-bm25
+    #   scipy
+    #   yfinance
+onnxruntime==1.32.0
+    # via magika
+openai==3.66.0
+    # via
+    #   -r backend/requirements.txt
+    #   agent-framework-openai
+openpyxl==3.1.5
+    # via -r backend/requirements.txt
+opentelemetry-api==1.46.1
+    # via
+    #   agent-framework-core
+    #   anthropic
+    #   fastapi
+    #   google-api-core
+    #   mcp
+orjson==3.13.0
+    # via edgartools
+packaging==26.4
+    # via
+    #   a2a-sdk
+    #   limits
+    #   onnxruntime
+    #   pytest
+pandas==3.1.2
+    # via
+    #   -r backend/requirements.txt
+    #   edgartools
+    #   yfinance
+passlib==1.9.6
+    # via -r backend/requirements.txt
+pdfminer-six==20260107
+    # via
+    #   -r backend/requirements.txt
+    #   pdfplumber
+pdfplumber==0.11.11
+    # via -r backend/requirements.txt
+peewee==4.5.3
+    # via yfinance
+pillow==13.0.0
+    # via
+    #   pdfplumber
+    #   python-pptx
+    #   weasyprint
+platformdirs==4.14.10
+    # via yfinance
+playwright==1.65.3
+    # via -r backend/requirements.txt
+pluggy==1.7.0
+    # via
+    #   pytest
+    #   pytest-cov
+primp==2.0.2
+    # via ddgs
+proto-plus==1.29.0
+    # via google-api-core
+protobuf==7.37.0
+    # via
+    #   a2a-sdk
+    #   google-api-core
+    #   googleapis-common-protos
+    #   onnxruntime
+    #   proto-plus
+    #   yfinance
+pyarrow==26.0.1
+    # via edgartools
+pyasn1==0.6.5
+    # via
+    #   pyasn1-modules
+    #   python-jose
+    #   rsa
+pyasn1-modules==0.4.2
+    # via google-auth
+pycparser==3.12
+    # via cffi
+pydantic==2.14.4
+    # via
+    #   a2a-sdk
+    #   agent-framework-core
+    #   anthropic
+    #   edgartools
+    #   fastapi
+    #   mcp
+    #   mcp-types
+    #   openai
+    #   pydantic-settings
+pydantic-core==2.50.5
+    # via pydantic
+pydantic-settings==2.16.4
+    # via -r backend/requirements.txt
+pydyf==0.13.0
+    # via weasyprint
+pygments==2.21.0
+    # via
+    #   pytest
+    #   rich
+pyjwt==2.15.1
+    # via
+    #   mcp
+    #   msal
+pymysql==1.2.4
+    # via
+    #   -r backend/requirements.txt
+    #   aiomysql
+pypdfium2==5.15.2
+    # via
+    #   -r backend/requirements.txt
+    #   pdfplumber
+pyphen==0.19.0
+    # via weasyprint
+pyrate-limiter==4.6.0
+    # via
+    #   edgartools
+    #   httpxthrottlecache
+pytest==9.2.0
+    # via
+    #   -r backend/requirements.txt
+    #   pytest-asyncio
+    #   pytest-cov
+    #   pytest-xdist
+pytest-asyncio==1.5.0
+    # via -r backend/requirements.txt
+pytest-cov==7.1.0
+    # via -r backend/requirements.txt
+pytest-xdist==3.8.0
+    # via -r backend/requirements.txt
+python-dateutil==2.9.0.post0
+    # via
+    #   botocore
+    #   croniter
+    #   pandas
+python-dotenv==1.2.4
+    # via
+    #   agent-framework-core
+    #   pydantic-settings
+    #   uvicorn
+python-jose==3.5.0
+    # via -r backend/requirements.txt
+python-multipart==0.0.34
+    # via
+    #   -r backend/requirements.txt
+    #   mcp
+python-pptx==1.0.2
+    # via -r backend/requirements.txt
+pytz==2026.6
+    # via
+    #   -r backend/requirements.txt
+    #   yfinance
+pyyaml==6.0.4
+    # via
+    #   agent-framework-core
+    #   uvicorn
+rank-bm25==0.2.2
+    # via edgartools
+rapidfuzz==3.14.7
+    # via edgartools
+redis==8.2.0
+    # via -r backend/requirements.txt
+referencing==0.37.0
+    # via
+    #   jsonschema
+    #   jsonschema-specifications
+regex==2026.12.8
+    # via agent-framework-core
+requests==2.34.2
+    # via
+    #   google-api-core
+    #   markitdown
+    #   msal
+    #   yfinance
+rich==15.0.0
+    # via edgartools
+rpds-py==2026.9.1
+    # via
+    #   jsonschema
+    #   referencing
+rsa==4.9.1
+    # via python-jose
+s3transfer==0.19.3
+    # via boto3
+scipy==1.18.1
+    # via -r backend/requirements.txt
+six==1.17.0
+    # via
+    #   ecdsa
+    #   python-dateutil
+slowapi==0.1.10
+    # via -r backend/requirements.txt
+sniffio==1.3.1
+    # via
+    #   anthropic
+    #   openai
+soupsieve==4.1.4
+    # via beautifulsoup4
+sqlalchemy==2.1.10
+    # via
+    #   -r backend/requirements.txt
+    #   alembic
+sse-starlette==3.7.1
+    # via
+    #   -r backend/requirements.txt
+    #   a2a-sdk
+    #   mcp
+stamina==26.2.0
+    # via edgartools
+starlette==1.10.0
+    # via
+    #   a2a-sdk
+    #   fastapi
+    #   mcp
+    #   sse-starlette
+tabulate==0.10.0
+    # via edgartools
+tenacity==9.2.1
+    # via
+    #   -r backend/requirements.txt
+    #   stamina
+tinycss2==1.5.1
+    # via
+    #   cssselect2
+    #   weasyprint
+tinyhtml5==2.1.0
+    # via weasyprint
+tqdm==4.70.1
+    # via edgartools
+truststore==0.10.5
+    # via
+    #   edgartools
+    #   httpcore2
+    #   httpx2
+typing-extensions==4.16.0
+    # via
+    #   agent-framework-core
+    #   alembic
+    #   anthropic
+    #   anyio
+    #   beautifulsoup4
+    #   fastapi
+    #   limits
+    #   mcp
+    #   mcp-types
+    #   openai
+    #   opentelemetry-api
+    #   pydantic
+    #   pydantic-core
+    #   pydantic-settings
+    #   python-pptx
+    #   sqlalchemy
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via
+    #   fastapi
+    #   mcp
+    #   pydantic
+    #   pydantic-settings
+urllib3==2.8.0
+    # via
+    #   botocore
+    #   requests
+uvicorn==0.56.0
+    # via
+    #   -r backend/requirements.txt
+    #   mcp
+uvloop==0.24.0
+    # via uvicorn
+watchfiles==1.3.0
+    # via uvicorn
+weasyprint==70.0
+    # via -r backend/requirements.txt
+webencodings==0.6.1
+    # via
+    #   cssselect2
+    #   tinycss2
+    #   tinyhtml5
+websockets==17.4
+    # via
+    #   uvicorn
+    #   yfinance
+wrapt==2.5.2
+    # via deprecated
+xlsxwriter==3.3.5
+    # via python-pptx
+yfinance==1.8.0
+    # via -r backend/requirements.txt
+zopfli==0.4.3
+    # via fonttools

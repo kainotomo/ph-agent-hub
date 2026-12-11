@@ -211,6 +211,8 @@ export function ChatPage() {
             crossSessionMemoryEnabled={session?.cross_session_retrieval_enabled ?? null}
             autoRouteEnabled={session?.auto_route_enabled ?? false}
             autoSelectTools={session?.auto_select_tools ?? true}
+            workspaceConnectionId={session?.workspace_connection_id ?? undefined}
+            workspaceName={session?.workspace_name ?? undefined}
             onSessionUpdate={handleSessionUpdate}
             settingsOpen={settingsOpen}
             onSettingsOpenChange={setSettingsOpen}

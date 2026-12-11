@@ -6,7 +6,7 @@
 # =============================================================================
 
 from cryptography.fernet import Fernet
-from sqlalchemy.types import TypeDecorator, String
+from sqlalchemy.types import TypeDecorator, String, Text
 
 from .config import settings
 
@@ -36,6 +36,27 @@ class EncryptedString(TypeDecorator):
 
     def __init__(self, length: int = 512):
         super().__init__(length)
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        return encrypt(value)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return decrypt(value)
+
+
+class EncryptedText(TypeDecorator):
+    """SQLAlchemy type that transparently encrypts/decrypts text columns.
+
+    Usage in ORM models:
+        api_key = Column(EncryptedText())
+    """
+
+    impl = Text
+    cache_ok = True
 
     def process_bind_param(self, value, dialect):
         if value is None:

@@ -1,0 +1,232 @@
+// =============================================================================
+// Workspace Connections section tests (Issue #692)
+// =============================================================================
+// Covers the empty state, the create → generate-key flow and the explicit
+// host-key trust flow.  The API service is mocked; no network is touched.
+// =============================================================================
+
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { WorkspaceConnectionsSection } from "./WorkspaceConnectionsSection";
+import type {
+  WorkspaceConnectionData,
+  WorkspaceCredentialData,
+  WorkspaceTestResult,
+} from "../../services/workspaces";
+
+const mocks = vi.hoisted(() => ({
+  listWorkspaces: vi.fn(),
+  createWorkspace: vi.fn(),
+  updateWorkspace: vi.fn(),
+  deleteWorkspace: vi.fn(),
+  enableWorkspace: vi.fn(),
+  disableWorkspace: vi.fn(),
+  testWorkspace: vi.fn(),
+  setWorkspaceCredential: vi.fn(),
+  deleteWorkspaceCredential: vi.fn(),
+  getWorkspaceCredential: vi.fn(),
+}));
+
+vi.mock("../../services/workspaces", () => mocks);
+
+vi.mock("../../providers/AuthProvider", () => ({
+  useAuth: () => ({
+    user: { id: "admin-1", role: "admin" },
+  }),
+}));
+
+function connection(
+  overrides: Partial<WorkspaceConnectionData> = {},
+): WorkspaceConnectionData {
+  return {
+    id: "conn-1",
+    tenant_id: "tenant-1",
+    owner_user_id: "admin-1",
+    name: "Dev box",
+    host: "dev.example.com",
+    port: 2222,
+    ssh_user: "dev",
+    root_path: "/srv/app",
+    host_key_fingerprint: null,
+    enabled: true,
+    shared: false,
+    can_manage: true,
+    has_credential: false,
+    credential_fingerprint: null,
+    last_used_at: null,
+    last_error: null,
+    created_at: "",
+    updated_at: "",
+    ...overrides,
+  };
+}
+
+function credential(): WorkspaceCredentialData {
+  return {
+    key_type: "ssh-ed25519",
+    fingerprint: "SHA256:generated",
+    public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST",
+    has_passphrase: false,
+  };
+}
+
+function testResult(
+  overrides: Partial<WorkspaceTestResult> = {},
+): WorkspaceTestResult {
+  return {
+    ok: false,
+    code: "host_key_unpinned",
+    message: "Verify the fingerprint",
+    checks: {
+      handshake: true,
+      host_key: false,
+      auth: false,
+      root: false,
+      helper: false,
+    },
+    observed_fingerprint: "SHA256:observed",
+    pinned_fingerprint: null,
+    helper_present: false,
+    helper_version: null,
+    warnings: [],
+    ...overrides,
+  };
+}
+
+function renderSection() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <WorkspaceConnectionsSection />
+    </QueryClientProvider>,
+  );
+}
+
+describe("WorkspaceConnectionsSection", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.listWorkspaces.mockResolvedValue({ items: [], total: 0 });
+  });
+
+  it("renders the empty state and opens the create form", async () => {
+    const user = userEvent.setup();
+    renderSection();
+
+    expect(
+      await screen.findByText(/No remote workspaces yet/i),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: /Add workspace/i })[0]);
+    expect(
+      await screen.findByText("Add remote workspace"),
+    ).toBeInTheDocument();
+  });
+
+  it("creates a workspace and shows the generated public key once", async () => {
+    const user = userEvent.setup();
+    mocks.createWorkspace.mockResolvedValue(connection({ id: "conn-new" }));
+    mocks.setWorkspaceCredential.mockResolvedValue(credential());
+
+    renderSection();
+    await user.click(
+      (await screen.findAllByRole("button", { name: /Add workspace/i }))[0],
+    );
+
+    await user.type(
+      screen.getByPlaceholderText("e.g. Staging server"),
+      "New box",
+    );
+    await user.type(
+      screen.getByPlaceholderText("dev.example.com or 10.0.0.5"),
+      "new.example.com",
+    );
+    await user.type(screen.getByPlaceholderText("dev"), "dev");
+    await user.type(screen.getByPlaceholderText("/srv/project"), "/srv/new");
+
+    await user.click(screen.getByRole("button", { name: "Create workspace" }));
+
+    await waitFor(() => expect(mocks.createWorkspace).toHaveBeenCalled());
+    expect(
+      await screen.findByText("SSH key — Dev box"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Install key" }));
+
+    await waitFor(() =>
+      expect(mocks.setWorkspaceCredential).toHaveBeenCalledWith(
+        "conn-new",
+        expect.objectContaining({ generate: true }),
+      ),
+    );
+    expect(
+      await screen.findByDisplayValue(credential().public_key),
+    ).toBeInTheDocument();
+  });
+
+  it("tests a connection and requires explicit host-key trust", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.testWorkspace
+      .mockResolvedValueOnce(testResult())
+      .mockResolvedValueOnce(
+        testResult({
+          ok: true,
+          code: null,
+          message: "Connection ready.",
+          checks: {
+            handshake: true,
+            host_key: true,
+            auth: true,
+            root: true,
+            helper: true,
+          },
+          warnings: [],
+        }),
+      );
+
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /Test/i }));
+
+    expect(
+      await screen.findByRole("button", {
+        name: /Trust this host key and test/i,
+      }),
+    ).toBeInTheDocument();
+    expect(mocks.testWorkspace).toHaveBeenCalledWith("conn-1", false);
+
+    await user.click(
+      screen.getByRole("button", { name: /Trust this host key and test/i }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.testWorkspace).toHaveBeenLastCalledWith("conn-1", true),
+    );
+    expect(
+      await screen.findByText("Connection ready."),
+    ).toBeInTheDocument();
+  });
+
+  it("disables an enabled connection", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.disableWorkspace.mockResolvedValue(connection({ enabled: false }));
+
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /Disable/i }));
+
+    await waitFor(() =>
+      expect(mocks.disableWorkspace).toHaveBeenCalledWith("conn-1"),
+    );
+  });
+});

@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Remote workspace connections (Issue #692)** — a tenant-scoped connection
+  object for one machine + SSH user + root directory, with personal ownership
+  or admin-shared visibility. Per-user SSH keys are stored encrypted at rest
+  with `EncryptedText`; a shared connection never reuses another user's key.
+  New `/api/workspace/connections` CRUD, key management, explicit host-key
+  pinning/test and enable/disable endpoints, a managed `type="mcp"`
+  `config={"connection_id": …}` Tool row per connection, and a single
+  `sessions.workspace_connection_id` binding managed through
+  `PUT /chat/session/{id}/workspace`. The chat UI gains a workspace picker,
+  an active-workspace badge and an empty state; Account Settings gains the
+  connection/key/test UI. Disabling a connection cancels its live runs through
+  the existing run registry. **No remote execution is wired in this release** —
+  the execution helper, approvals, audit and diff review are later children of
+  #688. Docs: `docs/remote-workspaces.md`.
+
 ### Fixed
 
 - **Dev frontend silently kept pre-upgrade dependencies (Issue #690)** —

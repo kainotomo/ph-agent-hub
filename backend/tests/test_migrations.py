@@ -318,11 +318,9 @@ class TestMigrationDAG:
     def test_migration_count(self, migrations):
         """Snapshot the total migration count to detect unintended additions."""
         count = len(migrations)
-        # 2026-12-10: 83 files — session_active_tools.credential_id for
-        # per-session account binding of email/calendar/tasks (Issue #687),
-        # on top of the previous 82 (chat_runs durable heartbeat, Issue #632).
-        assert count == 83, (
-            f"Expected 83 migration files, found {count}. "
+        # 2026-12-11: 84 files — remote workspace connections + per-user encrypted SSH credentials (Issue #692).
+        assert count == 84, (
+            f"Expected 84 migration files, found {count}. "
             "Update this assertion after adding/removing migrations."
         )
 
@@ -432,6 +430,8 @@ class TestMigrationRoundTrip:
             ("models", "api_key"): "Custom EncryptedString type",
             ("user_tool_credentials", "credentials"): "Custom EncryptedString type",
             ("user_tool_credentials", "oauth_tokens"): "Custom EncryptedString type",
+            ("workspace_connection_credentials", "private_key"): "Custom EncryptedText type",
+            ("workspace_connection_credentials", "passphrase"): "Custom EncryptedText type",
         }
 
         issues: list[str] = []

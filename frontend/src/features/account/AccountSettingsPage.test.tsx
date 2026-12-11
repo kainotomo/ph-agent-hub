@@ -34,6 +34,10 @@ vi.mock("./NotificationSettingsSection", () => ({
   NotificationSettingsSection: () => null,
 }));
 
+vi.mock("./WorkspaceConnectionsSection", () => ({
+  WorkspaceConnectionsSection: () => null,
+}));
+
 function credential(overrides: Partial<CredentialData>): CredentialData {
   return {
     id: "cred-1",

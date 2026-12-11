@@ -17,6 +17,7 @@ from .skills import Skill
 from .tools import Tool
 from .tags import Tag
 from .folders import Folder
+from .workspace_connections import WorkspaceConnection
 
 
 class Session(Base):
@@ -48,6 +49,13 @@ class Session(Base):
     selected_model_id: Mapped[str | None] = mapped_column(
         CHAR(36), ForeignKey("models.id"), nullable=True
     )
+    workspace_connection_id: Mapped[str | None] = mapped_column(
+        CHAR(36), ForeignKey("workspace_connections.id", ondelete="SET NULL"),
+        nullable=True, index=True
+    )
+    workspace_connection: Mapped[WorkspaceConnection | None] = relationship(
+        "WorkspaceConnection", lazy="selectin"
+    )
     thinking_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     reasoning_effort: Mapped[str | None] = mapped_column(String(10), nullable=True, default=None)
     temperature: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
@@ -67,6 +75,12 @@ class Session(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+    @property
+    def workspace_name(self) -> str | None:
+        """Active workspace name, read without triggering async lazy IO."""
+        connection = self.__dict__.get("workspace_connection")
+        return connection.name if connection is not None else None
 
     # Many-to-many: tags via session_tags join table
     tags: Mapped[list["Tag"]] = relationship(

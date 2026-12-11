@@ -1,0 +1,102 @@
+# =============================================================================
+# PH Agent Hub — ORM: Workspace Connections
+# =============================================================================
+# A workspace connection is one machine + SSH user + root directory, owned by a
+# user (personal) or shared by tenant admins (owner_user_id IS NULL).  SSH keys
+# are stored per user in WorkspaceConnectionCredential and encrypted at rest.
+# The matching Tool row has type="mcp" and config={"connection_id": <id>}.
+# =============================================================================
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import (
+    Boolean, DateTime, ForeignKey, Index, Integer, String,
+    UniqueConstraint, func,
+)
+from sqlalchemy.dialects.mysql import CHAR
+from sqlalchemy.orm import Mapped, mapped_column
+
+from ..base import Base
+from .tenants import Tenant
+from .users import User
+from .tools import Tool
+from ...core.encryption import EncryptedText
+
+
+class WorkspaceConnection(Base):
+    __tablename__ = "workspace_connections"
+
+    __table_args__ = (
+        UniqueConstraint("tool_id", name="uq_workspace_connections_tool_id"),
+        Index("ix_workspace_connections_tenant_owner", "tenant_id", "owner_user_id"),
+        Index("ix_workspace_connections_tenant_enabled", "tenant_id", "enabled"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        CHAR(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    tenant_id: Mapped[str] = mapped_column(
+        CHAR(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    )
+    owner_user_id: Mapped[str | None] = mapped_column(
+        CHAR(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    host: Mapped[str] = mapped_column(String(255), nullable=False)
+    port: Mapped[int] = mapped_column(Integer, nullable=False, default=22)
+    ssh_user: Mapped[str] = mapped_column(String(255), nullable=False)
+    root_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    host_key_fingerprint: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    tool_id: Mapped[str | None] = mapped_column(
+        CHAR(36), ForeignKey("tools.id", ondelete="SET NULL"), nullable=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class WorkspaceConnectionCredential(Base):
+    __tablename__ = "workspace_connection_credentials"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "connection_id", "user_id",
+            name="uq_workspace_credentials_connection_user",
+        ),
+        Index("ix_workspace_credentials_tenant_user", "tenant_id", "user_id"),
+        Index("ix_workspace_credentials_connection", "connection_id"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        CHAR(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    tenant_id: Mapped[str] = mapped_column(
+        CHAR(36), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False
+    )
+    connection_id: Mapped[str] = mapped_column(
+        CHAR(36),
+        ForeignKey("workspace_connections.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[str] = mapped_column(
+        CHAR(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    private_key: Mapped[str] = mapped_column(EncryptedText(), nullable=False)
+    passphrase: Mapped[str | None] = mapped_column(EncryptedText(), nullable=True)
+    key_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    public_key_fingerprint: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

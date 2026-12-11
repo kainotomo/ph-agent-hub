@@ -403,6 +403,36 @@ If you have a tenant-level GitHub token configured by your administrator, you ca
 
 ---
 
+## Remote Workspaces (Issue #692)
+
+Remote workspaces let a chat target a directory on another machine over SSH.
+The connection is created in **Account Settings → Remote workspaces**.
+
+1. Click **Add workspace** and enter a name, host, port, SSH user and an
+   absolute root directory.
+2. Install your own SSH key: either let the hub generate an Ed25519 key or
+   import an existing OpenSSH/PEM private key. The generated public key is
+   shown once so you can add it to `~/.ssh/authorized_keys` on the machine.
+3. Click **Test**. The test checks the SSH handshake, host key, authentication
+   and root directory. The first test reports the host-key fingerprint and asks
+   you to trust it explicitly; the pin is stored only after you confirm.
+4. Start a chat, open **Options → Workspace**, and choose the connection. A
+   workspace badge appears in the chat header. Each chat can use exactly one
+   workspace, and the choice is remembered across reloads.
+5. Use **Disable** to remove access immediately. Live runs are cancelled and no
+   new tool can be built until the connection is enabled again.
+
+A shared workspace (created by an administrator with the **Share** switch) is
+visible to everyone in the tenant, but **every user still installs their own
+SSH key** — one user's key is never used for another user.
+
+> **This release creates and binds the connection only.** Command execution,
+> file editing and diff review arrive in a later release; the remote helper is
+> not required yet.
+
+See [remote-workspaces.md](remote-workspaces.md) for the full design and the
+named test errors.
+
 ## 9. File Uploads
 
 You can attach files to your chat sessions for the AI to reference.

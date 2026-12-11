@@ -1505,6 +1505,15 @@ async def update_tool(
 ):
     """Update a tool. Manager scoped to own tenant."""
     target = await get_tool_by_id(db, tool_id)
+    if target is None:
+        raise NotFoundError("Tool not found")
+
+    from ..services.tool_service import is_workspace_tool
+
+    if is_workspace_tool(target):
+        raise ValidationError(
+            "Workspace-managed tools cannot be edited here"
+        )
 
     if current_user.role == "manager":
         if target.tenant_id != current_user.tenant_id:
@@ -1572,6 +1581,13 @@ async def delete_tool(
 
     if target is None:
         raise NotFoundError("Tool not found")
+
+    from ..services.tool_service import is_workspace_tool
+
+    if is_workspace_tool(target):
+        raise ValidationError(
+            "Workspace-managed tools cannot be deleted here"
+        )
 
     if current_user.role == "manager":
         if target.tenant_id != current_user.tenant_id:

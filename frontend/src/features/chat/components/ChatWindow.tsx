@@ -19,6 +19,7 @@ import {
   CloseOutlined,
   ToolOutlined,
   DatabaseOutlined,
+  CloudServerOutlined,
 } from "@ant-design/icons";
 import { useQuery, useInfiniteQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { MessageBubble } from "./MessageBubble";
@@ -49,6 +50,7 @@ import {
   PromptLibrary,
   TemporaryChatBadge,
   SessionToolActivation,
+  WorkspaceSelector,
   MemoryManager,
   SessionUsageToolbar,
 } from "./";
@@ -185,6 +187,9 @@ interface ChatWindowProps {
    * Only used while isPending is true — it rides along with the first
    * message's session_data so the backend creates the session in place. */
   folderId?: string;
+  /** Issue #692 — active remote workspace of a persisted session. */
+  workspaceConnectionId?: string | null;
+  workspaceName?: string | null;
   onSessionUpdate?: (data: Record<string, unknown>) => void;
   /** Issue #573 — controlled chat-options drawer.  ChatPage owns the state so
    * the mobile trigger can live in the page header row. */
@@ -212,6 +217,8 @@ export const ChatWindow = React.memo(function ChatWindow({
   featureFlags = {},
   isPending = false,
   folderId,
+  workspaceConnectionId = null,
+  workspaceName = null,
   onSessionUpdate,
   settingsOpen: settingsOpenProp,
   onSettingsOpenChange,
@@ -319,7 +326,15 @@ export const ChatWindow = React.memo(function ChatWindow({
   const [pendToolAccounts, setPendToolAccounts] = useState<
     Record<string, string>
   >({});
+  // Issue #692 — remote workspace chosen before the session exists.
+  const [pendWorkspaceId, setPendWorkspaceId] = useState<string | null>(null);
+  const [pendWorkspaceName, setPendWorkspaceName] = useState<string | null>(
+    null,
+  );
   const [pendingFlag, setPendingFlag] = useState(isPending);
+  // Issue #692 — the badge reflects the buffered pick for a pending session
+  // and the persisted session payload otherwise.
+  const activeWorkspaceName = pendingFlag ? pendWorkspaceName : workspaceName;
 
   // Sync pendingFlag with isPending on every change.
   // When navigating from an existing session to a new one (React Router
@@ -1684,6 +1699,8 @@ export const ChatWindow = React.memo(function ChatWindow({
           // Issue #687 — account bindings picked before the session exists.
           tool_accounts:
             Object.keys(pendToolAccounts).length > 0 ? pendToolAccounts : null,
+          // Issue #692 — workspace picked before the session exists.
+          workspace_connection_id: pendWorkspaceId,
           // Issue #526 — file the lazily-created session into the folder the
           // user started it from.  undefined (no folder pick) becomes null,
           // which means "Unfiled".
@@ -1812,7 +1829,7 @@ export const ChatWindow = React.memo(function ChatWindow({
         },
       );
     }
-  }, [inputValue, streaming, sessionId, startStream, queryClient, pendingFiles, editingMsgId, pendingFlag, folderId, pendModelId, pendTemplateId, pendSkillId, pendAutoRoute, pendAutoSelectTools, pendActiveToolIds, pendToolAccounts, thinkingEnabled, reasoningEffort, sessionTemperature, isAutopilotMode, setAutopilotState, beginRun, dispatchRunState, addStreamingSession]);
+  }, [inputValue, streaming, sessionId, startStream, queryClient, pendingFiles, editingMsgId, pendingFlag, folderId, pendModelId, pendTemplateId, pendSkillId, pendAutoRoute, pendAutoSelectTools, pendActiveToolIds, pendToolAccounts, pendWorkspaceId, thinkingEnabled, reasoningEffort, sessionTemperature, isAutopilotMode, setAutopilotState, beginRun, dispatchRunState, addStreamingSession]);
 
   /**
    * Issue #609 — retry the last submitted turn after a failed/lost run.
@@ -2350,7 +2367,7 @@ export const ChatWindow = React.memo(function ChatWindow({
           </Text>
         </div>
       ) : isMobile ? (
-        isTemporary ? (
+        isTemporary || activeWorkspaceName ? (
           <div
             style={{
               padding: "8px 16px 8px 56px",
@@ -2358,13 +2375,21 @@ export const ChatWindow = React.memo(function ChatWindow({
               display: "flex",
               alignItems: "center",
               gap: 8,
+              flexWrap: "wrap",
             }}
           >
-            <TemporaryChatBadge
-              isTemporary={isTemporary}
-              onFinalize={handleFinalize}
-              loading={finalizing}
-            />
+            {isTemporary && (
+              <TemporaryChatBadge
+                isTemporary={isTemporary}
+                onFinalize={handleFinalize}
+                loading={finalizing}
+              />
+            )}
+            {activeWorkspaceName && (
+              <Tag color="geekblue" icon={<CloudServerOutlined />}>
+                {activeWorkspaceName}
+              </Tag>
+            )}
           </div>
         ) : null
       ) : (
@@ -2384,6 +2409,11 @@ export const ChatWindow = React.memo(function ChatWindow({
               onFinalize={handleFinalize}
               loading={finalizing}
             />
+          )}
+          {activeWorkspaceName && (
+            <Tag color="geekblue" icon={<CloudServerOutlined />}>
+              {activeWorkspaceName}
+            </Tag>
           )}
           <ModelSelector
             value={pendingFlag
@@ -2491,6 +2521,17 @@ export const ChatWindow = React.memo(function ChatWindow({
           />
           <PromptLibrary
             onUse={(resolvedText) => setInputValue(resolvedText)}
+          />
+          <WorkspaceSelector
+            sessionId={sessionId}
+            isPending={pendingFlag}
+            workspaceConnectionId={workspaceConnectionId}
+            workspaceName={workspaceName}
+            pendingWorkspaceId={pendWorkspaceId}
+            onPendingWorkspaceChange={(id, name) => {
+              setPendWorkspaceId(id);
+              setPendWorkspaceName(name);
+            }}
           />
           <Button
             icon={<DatabaseOutlined />}

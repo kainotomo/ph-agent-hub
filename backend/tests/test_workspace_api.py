@@ -1,0 +1,588 @@
+# =============================================================================
+# PH Agent Hub — Workspace Connection API Tests (Issue #692)
+# =============================================================================
+# HTTP-level coverage for CRUD, per-user keys, shared visibility, the named
+# connection test, enable/disable, session binding and secret absence.
+# =============================================================================
+
+import json
+import logging
+from unittest.mock import patch
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+
+from src.core.redis import delete_temp_session
+from src.db.orm.audit_logs import AuditLog
+from src.main import app
+from src.services.workspace_ssh import WorkspaceProbeResult
+
+pytestmark = [pytest.mark.integration]
+
+
+@pytest_asyncio.fixture
+async def async_client(override_get_db) -> httpx.AsyncClient:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+
+
+async def _create_connection(
+    client: httpx.AsyncClient, headers: dict, **overrides
+) -> dict:
+    payload = {
+        "name": "Dev box",
+        "host": "dev.example.com",
+        "port": 2222,
+        "ssh_user": "dev",
+        "root_path": "/srv/app",
+    }
+    payload.update(overrides)
+    response = await client.post(
+        "/api/workspace/connections", json=payload, headers=headers
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def _add_generated_key(
+    client: httpx.AsyncClient, headers: dict, connection_id: str
+) -> dict:
+    response = await client.put(
+        f"/api/workspace/connections/{connection_id}/credential",
+        json={"generate": True},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _create_permanent_session(
+    client: httpx.AsyncClient, headers: dict
+) -> dict:
+    response = await client.post(
+        "/api/chat/session",
+        json={"title": "Workspace chat"},
+        headers=headers,
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+# ---------------------------------------------------------------------------
+# CRUD and key handling
+# ---------------------------------------------------------------------------
+
+
+class TestConnectionApi:
+    async def test_create_list_and_read(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+
+        assert created["name"] == "Dev box"
+        assert created["shared"] is False
+        assert created["has_credential"] is False
+        assert created["can_manage"] is True
+        assert created["enabled"] is True
+        assert "private_key" not in json.dumps(created)
+        assert "passphrase" not in json.dumps(created)
+
+        listing = await async_client.get(
+            "/api/workspace/connections", headers=headers
+        )
+        assert listing.status_code == 200, listing.text
+        assert listing.json()["total"] == 1
+        assert listing.json()["items"][0]["id"] == created["id"]
+
+        single = await async_client.get(
+            f"/api/workspace/connections/{created['id']}", headers=headers
+        )
+        assert single.status_code == 200
+        assert single.json()["id"] == created["id"]
+
+    async def test_generate_key_only_returns_public_material(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+
+        key = await _add_generated_key(
+            async_client, headers, connection["id"]
+        )
+        assert key["public_key"].startswith("ssh-ed25519 ")
+        assert key["fingerprint"].startswith("SHA256:")
+        assert "PRIVATE KEY" not in json.dumps(key)
+        assert "passphrase" not in key
+
+        read = await async_client.get(
+            f"/api/workspace/connections/{connection['id']}/credential",
+            headers=headers,
+        )
+        assert read.status_code == 200
+        assert read.json()["fingerprint"] == key["fingerprint"]
+        assert "PRIVATE KEY" not in json.dumps(read.json())
+
+        listing = await async_client.get(
+            "/api/workspace/connections", headers=headers
+        )
+        item = listing.json()["items"][0]
+        assert item["has_credential"] is True
+        assert item["credential_fingerprint"] == key["fingerprint"]
+
+    async def test_key_never_appears_in_logs_or_audit(
+        self, async_client, auth_headers, test_user, db_session, caplog
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        caplog.set_level(logging.DEBUG)
+
+        key = await _add_generated_key(
+            async_client, headers, connection["id"]
+        )
+        fake = WorkspaceProbeResult(
+            ok=True,
+            code=None,
+            message="Connection ready.",
+            checks={
+                "handshake": True,
+                "host_key": True,
+                "auth": True,
+                "root": True,
+                "helper": False,
+            },
+            helper_present=False,
+            warnings=["helper_missing"],
+        )
+        with patch(
+            "src.services.workspace_ssh.probe_connection",
+            return_value=fake,
+        ):
+            target = await async_client.post(
+                f"/api/workspace/connections/{connection['id']}/test",
+                json={},
+                headers=headers,
+            )
+        assert target.status_code == 200
+
+        rendered = json.dumps(
+            {"key": key, "test": target.json()}, default=str
+        )
+        assert "BEGIN OPENSSH PRIVATE KEY" not in rendered
+        assert "BEGIN OPENSSH PRIVATE KEY" not in caplog.text
+        assert "PRIVATE KEY" not in caplog.text
+
+        result = await db_session.execute(
+            select(AuditLog).where(
+                AuditLog.target_id == connection["id"]
+            )
+        )
+        for entry in result.scalars().all():
+            payload = entry.payload or {}
+            assert "private_key" not in payload
+            assert "passphrase" not in payload
+            assert "PRIVATE KEY" not in json.dumps(payload)
+
+    async def test_patch_and_pin_clear_on_host_change(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(
+            async_client,
+            headers,
+            host_key_fingerprint="SHA256:abc123",
+        )
+        assert created["host_key_fingerprint"] == "SHA256:abc123"
+
+        updated = await async_client.patch(
+            f"/api/workspace/connections/{created['id']}",
+            json={"name": "Renamed", "host": "new.example.com"},
+            headers=headers,
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["name"] == "Renamed"
+        assert updated.json()["host"] == "new.example.com"
+        assert updated.json()["host_key_fingerprint"] is None
+
+    async def test_validation_errors(self, async_client, auth_headers, test_user):
+        headers = auth_headers(test_user)
+        bad_port = await async_client.post(
+            "/api/workspace/connections",
+            json={
+                "name": "x",
+                "host": "example.com",
+                "port": 0,
+                "ssh_user": "dev",
+                "root_path": "/srv",
+            },
+            headers=headers,
+        )
+        assert bad_port.status_code == 422
+
+        relative_root = await async_client.post(
+            "/api/workspace/connections",
+            json={
+                "name": "x",
+                "host": "example.com",
+                "ssh_user": "dev",
+                "root_path": "relative/path",
+            },
+            headers=headers,
+        )
+        assert relative_root.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Tenant / ownership isolation
+# ---------------------------------------------------------------------------
+
+
+class TestWorkspaceIsolation:
+    async def test_other_user_cannot_see_or_read(
+        self, async_client, auth_headers, test_user, second_user
+    ):
+        owner_headers = auth_headers(test_user)
+        created = await _create_connection(async_client, owner_headers)
+
+        other_headers = auth_headers(second_user)
+        listing = await async_client.get(
+            "/api/workspace/connections", headers=other_headers
+        )
+        assert listing.status_code == 200
+        assert listing.json()["total"] == 0
+
+        read = await async_client.get(
+            f"/api/workspace/connections/{created['id']}",
+            headers=other_headers,
+        )
+        assert read.status_code == 404
+
+        update = await async_client.patch(
+            f"/api/workspace/connections/{created['id']}",
+            json={"name": "Hijacked"},
+            headers=other_headers,
+        )
+        assert update.status_code == 404
+
+        delete = await async_client.delete(
+            f"/api/workspace/connections/{created['id']}",
+            headers=other_headers,
+        )
+        assert delete.status_code == 404
+
+    async def test_shared_creation_requires_admin_and_is_visible(
+        self, async_client, auth_headers, test_user, admin_user
+    ):
+        user_headers = auth_headers(test_user)
+        admin_headers = auth_headers(admin_user)
+
+        forbidden = await async_client.post(
+            "/api/workspace/connections",
+            json={
+                "name": "Shared",
+                "host": "shared.example.com",
+                "ssh_user": "dev",
+                "root_path": "/srv/shared",
+                "shared": True,
+            },
+            headers=user_headers,
+        )
+        assert forbidden.status_code == 403
+
+        shared = await _create_connection(
+            async_client, admin_headers, name="Shared", shared=True
+        )
+        assert shared["shared"] is True
+        assert shared["owner_user_id"] is None
+
+        visible = await async_client.get(
+            "/api/workspace/connections", headers=user_headers
+        )
+        assert shared["id"] in [
+            item["id"] for item in visible.json()["items"]
+        ]
+        item = next(
+            i for i in visible.json()["items"] if i["id"] == shared["id"]
+        )
+        assert item["has_credential"] is False
+        assert item["can_manage"] is False
+
+    async def test_shared_connection_uses_caller_key(
+        self, async_client, auth_headers, admin_user, test_user
+    ):
+        admin_headers = auth_headers(admin_user)
+        user_headers = auth_headers(test_user)
+        shared = await _create_connection(
+            async_client, admin_headers, name="Shared", shared=True
+        )
+        # Admin adds their own key; the other user still cannot bind.
+        await _add_generated_key(async_client, admin_headers, shared["id"])
+
+        session = await _create_permanent_session(async_client, user_headers)
+        denied = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_connection_id": shared["id"]},
+            headers=user_headers,
+        )
+        assert denied.status_code == 422
+
+        # The user adds their own key and can bind.
+        await _add_generated_key(async_client, user_headers, shared["id"])
+        allowed = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_connection_id": shared["id"]},
+            headers=user_headers,
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["workspace_connection_id"] == shared["id"]
+
+
+# ---------------------------------------------------------------------------
+# Connection test
+# ---------------------------------------------------------------------------
+
+
+class TestConnectionTestApi:
+    async def test_missing_key_returns_named_result(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+        response = await async_client.post(
+            f"/api/workspace/connections/{created['id']}/test",
+            json={},
+            headers=headers,
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is False
+        assert body["code"] == "credential_missing"
+        assert "stack" not in json.dumps(body).lower()
+
+    async def test_probe_result_is_returned(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, created["id"])
+
+        fake = WorkspaceProbeResult(
+            ok=False,
+            code="host_key_unpinned",
+            message="Verify the fingerprint",
+            checks={
+                "handshake": True,
+                "host_key": False,
+                "auth": False,
+                "root": False,
+                "helper": False,
+            },
+            observed_fingerprint="SHA256:observed",
+        )
+        with patch(
+            "src.services.workspace_ssh.probe_connection",
+            return_value=fake,
+        ):
+            response = await async_client.post(
+                f"/api/workspace/connections/{created['id']}/test",
+                json={},
+                headers=headers,
+            )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["code"] == "host_key_unpinned"
+        assert body["observed_fingerprint"] == "SHA256:observed"
+        assert body["checks"]["handshake"] is True
+
+    async def test_disabled_connection_is_not_tested(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, created["id"])
+        await async_client.post(
+            f"/api/workspace/connections/{created['id']}/disable",
+            headers=headers,
+        )
+        response = await async_client.post(
+            f"/api/workspace/connections/{created['id']}/test",
+            json={},
+            headers=headers,
+        )
+        assert response.status_code == 200
+        assert response.json()["code"] == "connection_disabled"
+
+
+# ---------------------------------------------------------------------------
+# Session binding
+# ---------------------------------------------------------------------------
+
+
+class TestSessionBindingApi:
+    async def test_bind_exposes_name_and_clears(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+        session = await _create_permanent_session(async_client, headers)
+
+        bound = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_connection_id": connection["id"]},
+            headers=headers,
+        )
+        assert bound.status_code == 200, bound.text
+        assert bound.json()["workspace_name"] == "Dev box"
+
+        read = await async_client.get(
+            f"/api/chat/session/{session['id']}", headers=headers
+        )
+        assert read.status_code == 200
+        assert read.json()["workspace_connection_id"] == connection["id"]
+        assert read.json()["workspace_name"] == "Dev box"
+
+        cleared = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_connection_id": None},
+            headers=headers,
+        )
+        assert cleared.status_code == 200
+        read = await async_client.get(
+            f"/api/chat/session/{session['id']}", headers=headers
+        )
+        assert read.json()["workspace_connection_id"] is None
+        assert read.json()["workspace_name"] is None
+
+    async def test_binding_a_second_connection_replaces_the_first(
+        self, async_client, auth_headers, test_user, db_session
+    ):
+        headers = auth_headers(test_user)
+        first = await _create_connection(async_client, headers, name="First")
+        second = await _create_connection(
+            async_client, headers, name="Second", host="second.example.com"
+        )
+        await _add_generated_key(async_client, headers, first["id"])
+        await _add_generated_key(async_client, headers, second["id"])
+        session = await _create_permanent_session(async_client, headers)
+
+        for connection in (first, second):
+            response = await async_client.put(
+                f"/api/chat/session/{session['id']}/workspace",
+                json={"workspace_connection_id": connection["id"]},
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+
+        read = await async_client.get(
+            f"/api/chat/session/{session['id']}", headers=headers
+        )
+        assert read.json()["workspace_connection_id"] == second["id"]
+
+        # The internal workspace tool is not exposed as a user-selectable tool.
+        tools = await async_client.get(
+            f"/api/chat/session/{session['id']}/tools", headers=headers
+        )
+        assert tools.status_code == 200
+        for tool in tools.json():
+            assert not (
+                tool["type"] == "mcp"
+                and isinstance(tool.get("config"), dict)
+                and tool["config"].get("connection_id")
+            )
+
+    async def test_binding_while_running_returns_409(
+        self, async_client, auth_headers, test_user, monkeypatch
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+        session = await _create_permanent_session(async_client, headers)
+
+        class _Lease:
+            run_id = "run-1"
+            kind = "chat"
+
+        async def _fake_get_run(session_id):
+            return _Lease()
+
+        monkeypatch.setattr(
+            "src.services.workspace_service.run_registry.get_run",
+            _fake_get_run,
+        )
+
+        response = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_connection_id": connection["id"]},
+            headers=headers,
+        )
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "session_running"
+
+    async def test_delete_connection_unbinds_session(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+        session = await _create_permanent_session(async_client, headers)
+        await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_connection_id": connection["id"]},
+            headers=headers,
+        )
+
+        deleted = await async_client.delete(
+            f"/api/workspace/connections/{connection['id']}",
+            headers=headers,
+        )
+        assert deleted.status_code == 204
+
+        read = await async_client.get(
+            f"/api/chat/session/{session['id']}", headers=headers
+        )
+        assert read.json()["workspace_connection_id"] is None
+
+    async def test_temporary_session_binding(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+
+        created = await async_client.post(
+            "/api/chat/session",
+            json={
+                "title": "Temp",
+                "is_temporary": True,
+                "workspace_connection_id": connection["id"],
+            },
+            headers=headers,
+        )
+        assert created.status_code == 201, created.text
+        body = created.json()
+        assert body["workspace_connection_id"] == connection["id"]
+        assert body["workspace_name"] == "Dev box"
+
+        temp_id = body["id"]
+        try:
+            read = await async_client.get(
+                f"/api/chat/session/{temp_id}", headers=headers
+            )
+            assert read.json()["workspace_connection_id"] == connection["id"]
+
+            cleared = await async_client.put(
+                f"/api/chat/session/{temp_id}/workspace",
+                json={"workspace_connection_id": None},
+                headers=headers,
+            )
+            assert cleared.status_code == 200
+            read = await async_client.get(
+                f"/api/chat/session/{temp_id}", headers=headers
+            )
+            assert read.json()["workspace_connection_id"] is None
+        finally:
+            await delete_temp_session(temp_id)

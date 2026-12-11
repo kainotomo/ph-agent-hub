@@ -377,6 +377,7 @@ A session belongs to a user and a tenant.
 - reasoning_effort (string, nullable) — session-level reasoning-effort level (e.g. low/high/max for DeepSeek thinking mode); null means use model default
 - cross_session_retrieval_enabled (boolean, default false) — when enabled, the agent can semantically retrieve memory entries from other sessions during the conversation
 - temperature (float, nullable) — session-level temperature override
+- workspace_connection_id (UUID, FK → workspace_connections.id, nullable) — Issue #692: the single remote workspace bound to this session; NULL = no workspace
 - created_at (timestamp)
 - updated_at (timestamp)
 
@@ -434,7 +435,47 @@ Active tools for a session are tracked via a join table. A user can only activat
 
 ---
 
-## 3.2 Messages
+## 3.2 Remote Workspace Connections *(Issue #692)*
+
+A workspace connection is a tenant-scoped machine + SSH user + root directory.
+Personal connections are owned by one user; admin-shared connections have
+`owner_user_id = NULL` and are managed by tenant administrators. SSH keys are
+stored per user and encrypted at rest, so a shared connection never reuses
+another user's key. See [remote-workspaces.md](remote-workspaces.md) for the
+full design.
+
+**Table: workspace_connections**
+- id (UUID, PK)
+- tenant_id (UUID, FK → tenants.id, on delete cascade, indexed with owner)
+- owner_user_id (UUID, FK → users.id, nullable) — NULL = admin-shared
+- name (string, 255)
+- host (string, 255)
+- port (integer, default 22)
+- ssh_user (string, 255)
+- root_path (string, 1024) — absolute POSIX path
+- host_key_fingerprint (string, 255, nullable) — pinned `SHA256:` fingerprint
+- tool_id (UUID, FK → tools.id, nullable, unique) — the managed `type="mcp"`,
+  `config={"connection_id": id}` tool row; internal, not user-selectable
+- enabled (boolean, default true)
+- last_used_at (timestamp, nullable)
+- last_error (string, 1000, nullable) — sanitized named error, never key material
+- created_at (timestamp)
+- updated_at (timestamp)
+
+**Table: workspace_connection_credentials**
+- id (UUID, PK)
+- tenant_id (UUID, FK → tenants.id, on delete cascade)
+- connection_id (UUID, FK → workspace_connections.id, on delete cascade)
+- user_id (UUID, FK → users.id, on delete cascade)
+- private_key (text, encrypted at rest via `EncryptedText`)
+- passphrase (text, nullable, encrypted at rest via `EncryptedText`)
+- key_type (string, 32)
+- public_key_fingerprint (string, 255)
+- created_at (timestamp)
+- updated_at (timestamp)
+- unique (connection_id, user_id)
+
+## 3.3 Messages
 
 Messages belong to a session and support branching. Editing a message or regenerating a response creates a new branch rather than overwriting the original. The active branch is tracked per session.
 

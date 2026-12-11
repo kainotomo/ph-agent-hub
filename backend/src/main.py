@@ -33,6 +33,7 @@ from .api.skills import router as skills_router
 from .api.templates import router as templates_router
 from .api.users import router as users_router
 from .api.widget import router as widget_router
+from .api.workspace import router as workspace_router
 from .core.build_info import get_app_version
 from .core.config import settings
 
@@ -481,6 +482,7 @@ app.include_router(demo_router, prefix="/api")
 app.include_router(background_tasks_router, prefix="/api")
 app.include_router(notifications_router, prefix="/api")
 app.include_router(scheduled_tasks_router, prefix="/api")
+app.include_router(workspace_router, prefix="/api")
 
 
 @app.get("/health")

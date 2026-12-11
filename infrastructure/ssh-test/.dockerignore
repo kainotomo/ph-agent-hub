@@ -1,0 +1,3 @@
+# Never send generated key material to the Docker daemon.
+keys/
+*.key

@@ -1,0 +1,196 @@
+// =============================================================================
+// PH Agent Hub — Remote Workspace API Service (Issue #692)
+// =============================================================================
+// CRUD for workspace connections, per-user SSH keys, connection tests and the
+// single session binding.  The API never returns private key material; this
+// module only models the public fields the UI needs.
+// =============================================================================
+
+import api from "./api";
+
+export interface WorkspaceConnectionData {
+  id: string;
+  tenant_id: string;
+  owner_user_id: string | null;
+  name: string;
+  host: string;
+  port: number;
+  ssh_user: string;
+  root_path: string;
+  host_key_fingerprint: string | null;
+  enabled: boolean;
+  shared: boolean;
+  can_manage: boolean;
+  has_credential: boolean;
+  credential_fingerprint: string | null;
+  last_used_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceConnectionList {
+  items: WorkspaceConnectionData[];
+  total: number;
+}
+
+export interface CreateWorkspaceRequest {
+  name: string;
+  host: string;
+  port?: number;
+  ssh_user: string;
+  root_path: string;
+  host_key_fingerprint?: string | null;
+  shared?: boolean;
+}
+
+export type UpdateWorkspaceRequest = Partial<
+  Pick<
+    CreateWorkspaceRequest,
+    "name" | "host" | "port" | "ssh_user" | "root_path" | "host_key_fingerprint"
+  >
+>;
+
+export interface SetWorkspaceCredentialRequest {
+  private_key?: string | null;
+  passphrase?: string | null;
+  generate?: boolean;
+}
+
+export interface WorkspaceCredentialData {
+  key_type: string;
+  fingerprint: string;
+  public_key: string;
+  has_passphrase: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface WorkspaceTestResult {
+  ok: boolean;
+  code: string | null;
+  message: string;
+  checks: Record<string, boolean>;
+  observed_fingerprint: string | null;
+  pinned_fingerprint: string | null;
+  helper_present: boolean;
+  helper_version: string | null;
+  warnings: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+// ---------------------------------------------------------------------------
+
+export function listWorkspaces(): Promise<WorkspaceConnectionList> {
+  return api<WorkspaceConnectionList>("/workspace/connections");
+}
+
+export function getWorkspace(id: string): Promise<WorkspaceConnectionData> {
+  return api<WorkspaceConnectionData>(
+    `/workspace/connections/${encodeURIComponent(id)}`,
+  );
+}
+
+export function createWorkspace(
+  data: CreateWorkspaceRequest,
+): Promise<WorkspaceConnectionData> {
+  return api<WorkspaceConnectionData>("/workspace/connections", {
+    method: "POST",
+    body: data,
+  });
+}
+
+export function updateWorkspace(
+  id: string,
+  data: UpdateWorkspaceRequest,
+): Promise<WorkspaceConnectionData> {
+  return api<WorkspaceConnectionData>(
+    `/workspace/connections/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: data },
+  );
+}
+
+export function deleteWorkspace(id: string): Promise<void> {
+  return api<void>(`/workspace/connections/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export function enableWorkspace(id: string): Promise<WorkspaceConnectionData> {
+  return api<WorkspaceConnectionData>(
+    `/workspace/connections/${encodeURIComponent(id)}/enable`,
+    { method: "POST" },
+  );
+}
+
+export function disableWorkspace(id: string): Promise<WorkspaceConnectionData> {
+  return api<WorkspaceConnectionData>(
+    `/workspace/connections/${encodeURIComponent(id)}/disable`,
+    { method: "POST" },
+  );
+}
+
+export function testWorkspace(
+  id: string,
+  trustNewHostKey = false,
+): Promise<WorkspaceTestResult> {
+  return api<WorkspaceTestResult>(
+    `/workspace/connections/${encodeURIComponent(id)}/test`,
+    {
+      method: "POST",
+      body: { trust_new_host_key: trustNewHostKey },
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Per-user SSH keys
+// ---------------------------------------------------------------------------
+
+export function getWorkspaceCredential(
+  id: string,
+): Promise<WorkspaceCredentialData> {
+  return api<WorkspaceCredentialData>(
+    `/workspace/connections/${encodeURIComponent(id)}/credential`,
+  );
+}
+
+export function setWorkspaceCredential(
+  id: string,
+  data: SetWorkspaceCredentialRequest,
+): Promise<WorkspaceCredentialData> {
+  return api<WorkspaceCredentialData>(
+    `/workspace/connections/${encodeURIComponent(id)}/credential`,
+    { method: "PUT", body: data },
+  );
+}
+
+export function deleteWorkspaceCredential(id: string): Promise<void> {
+  return api<void>(
+    `/workspace/connections/${encodeURIComponent(id)}/credential`,
+    { method: "DELETE" },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Session binding (chat router)
+// ---------------------------------------------------------------------------
+
+export interface SessionWorkspaceBinding {
+  workspace_connection_id: string | null;
+  workspace_name: string | null;
+}
+
+export function setSessionWorkspace(
+  sessionId: string,
+  workspaceConnectionId: string | null,
+): Promise<SessionWorkspaceBinding> {
+  return api<SessionWorkspaceBinding>(
+    `/chat/session/${encodeURIComponent(sessionId)}/workspace`,
+    {
+      method: "PUT",
+      body: { workspace_connection_id: workspaceConnectionId },
+    },
+  );
+}

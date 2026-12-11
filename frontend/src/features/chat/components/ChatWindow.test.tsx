@@ -47,6 +47,7 @@ vi.mock("./", () => ({
   PromptLibrary: () => <div data-testid="prompt-library" />,
   TemporaryChatBadge: () => <div data-testid="temp-badge" />,
   SessionToolActivation: () => <div data-testid="tools-activation" />,
+  WorkspaceSelector: () => <div data-testid="workspace-selector" />,
   MemoryManager: () => <div data-testid="memory-manager" />,
   ContextIndicator: () => <div data-testid="context-indicator" />,
   SessionStatsButton: () => <div data-testid="session-stats-button" />,

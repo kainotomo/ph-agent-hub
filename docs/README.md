@@ -45,6 +45,7 @@ This folder contains role-based and architecture-focused documentation for PH Ag
 - [deployment.md](deployment.md)
 - [embed-widget.md](embed-widget.md)
 - [frontend-architecture.md](frontend-architecture.md)
+- [remote-workspaces.md](remote-workspaces.md) — remote workspace connections (Issue #692)
 - [security-testing.md](security-testing.md)
 - [testing-guide.md](testing-guide.md)
 - [user-guide.md](user-guide.md)

@@ -56,6 +56,7 @@ import {
   ToolInfo,
 } from "../../services/credentials";
 import { NotificationSettingsSection } from "./NotificationSettingsSection";
+import { WorkspaceConnectionsSection } from "./WorkspaceConnectionsSection";
 
 const { Content } = Layout;
 const { Title, Text } = Typography;
@@ -208,6 +209,7 @@ export function AccountSettingsPage() {
         </Text>
 
         <NotificationSettingsSection />
+        <WorkspaceConnectionsSection />
 
         {isLoading ? (
           <div style={{ textAlign: "center", padding: 60 }}>

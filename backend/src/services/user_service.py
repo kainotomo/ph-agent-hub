@@ -128,6 +128,13 @@ async def delete_user(db: AsyncSession, user_id: str) -> None:
     if user is None:
         raise NotFoundError("User not found")
 
+    # Issue #692 — a user deletion cascades personal workspace connections at
+    # the DB level, but their managed Tool rows must be deleted explicitly so
+    # no orphan workspace tool remains visible in the admin list.
+    from . import workspace_service
+
+    await workspace_service.remove_owned_connections_for_user(db, user_id)
+
     await db.delete(user)
     await db.commit()
 

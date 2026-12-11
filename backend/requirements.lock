@@ -36,12 +36,16 @@ anyio==4.16.0
     #   sse-starlette
     #   starlette
     #   watchfiles
+asyncssh==2.24.2
+    # via -r backend/requirements.txt
 attrs==26.1.0
     # via
     #   jsonschema
     #   referencing
 bcrypt==5.1.0
-    # via passlib
+    # via
+    #   asyncssh
+    #   passlib
 beautifulsoup4==4.15.0
     # via
     #   -r backend/requirements.txt
@@ -87,6 +91,7 @@ croniter==7.0.0
 cryptography==51.0.1
     # via
     #   -r backend/requirements.txt
+    #   asyncssh
     #   google-auth
     #   msal
     #   pdfminer-six
@@ -469,6 +474,7 @@ typing-extensions==4.16.0
     #   alembic
     #   anthropic
     #   anyio
+    #   asyncssh
     #   beautifulsoup4
     #   fastapi
     #   limits

@@ -34,6 +34,9 @@ passlib[bcrypt]>=1.9.6
 # the condition the advisory requires. Revisit when upstream ships a fix.
 python-jose[cryptography]
 
+# Remote workspaces (Issue #692) — SSH probe for workspace connection tests.
+asyncssh[bcrypt]>=2.21.0,<3
+
 # Cache & Storage
 redis>=8.2.0
 boto3>=1.44.22

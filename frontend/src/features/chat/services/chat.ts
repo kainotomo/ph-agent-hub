@@ -51,6 +51,9 @@ export interface SessionData {
   tags?: TagData[];
   /** Folder this session belongs to (Issue #526). null/undefined = "Unfiled". */
   folder_id?: string | null;
+  /** Issue #692 — remote workspace bound to this session. */
+  workspace_connection_id?: string | null;
+  workspace_name?: string | null;
   /** Which search scopes matched this session (title/content/tag). Only
    * populated on results from the session search endpoint. */
   matched_fields?: string[];
@@ -186,6 +189,8 @@ export function createSession(data: {
   active_tool_ids?: string[];
   /** Issue #687 — per-session account bindings buffered before creation. */
   tool_accounts?: Record<string, string> | null;
+  /** Issue #692 — pending workspace selection for a new session. */
+  workspace_connection_id?: string | null;
 }): Promise<SessionData> {
   return api<SessionData>("/chat/session", {
     method: "POST",

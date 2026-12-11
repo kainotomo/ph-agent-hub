@@ -259,6 +259,16 @@ class Settings(BaseSettings):
     (UTF-8 by default), pages by line with an exact ``continue_at`` and keeps
     every call under the model-context tool-output cap."""
 
+    # --- Remote Workspaces (Issue #692) ---
+    WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS: int = 10
+    """Maximum wall-clock seconds for SSH connection to a remote workspace."""
+    WORKSPACE_SSH_PROBE_TIMEOUT_SECONDS: int = 20
+    """Maximum wall-clock seconds for SSH probe during workspace connection tests."""
+    WORKSPACE_HELPER_BINARY: str = "phub-remote"
+    """Helper binary name for remote workspace operations."""
+    WORKSPACE_TEST_RATE_LIMIT: str = "10/minute"
+    """Rate limit for workspace connection tests."""
+
     # --- Context-pressure telemetry (Issue #653) ---
     AGENT_CONTEXT_PRESSURE_MULTIPLIER: float = 20.0
     """Multiple of the model's context window at which one turn's *cumulative*

@@ -572,6 +572,30 @@ POST   /chat/session/:id/tools/:toolId
 DELETE /chat/session/:id/tools/:toolId
 ```
 
+### **3.6.1 Remote Workspaces (Issue #692)**
+```
+GET    /workspace/connections
+GET    /workspace/connections/:id
+POST   /workspace/connections
+PATCH  /workspace/connections/:id
+POST   /workspace/connections/:id/enable
+POST   /workspace/connections/:id/disable
+DELETE /workspace/connections/:id
+PUT    /workspace/connections/:id/credential
+GET    /workspace/connections/:id/credential
+DELETE /workspace/connections/:id/credential
+POST   /workspace/connections/:id/test
+PUT    /chat/session/:id/workspace
+```
+
+`services/workspace_service.py` owns the connection lifecycle, per-user
+encrypted keys, the one managed `type="mcp"` Tool row per connection, and the
+session binding. `services/workspace_ssh.py` is the only module that talks to
+the remote machine: it pins the host key explicitly, authenticates with the
+caller's key, checks the root directory and probes for the future
+`phub-remote` helper. The execution plane is deliberately not wired in this
+release; `tools/mcp.py` returns no callables for a workspace tool.
+
 ### **3.7 Admin / Manager Users**
 ```
 GET    /admin/users

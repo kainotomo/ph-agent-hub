@@ -67,6 +67,20 @@ def derive_tool_category(tool_type: str) -> str:
     return TOOL_TYPE_TO_CATEGORY.get(tool_type, "general")
 
 
+def is_workspace_tool(tool) -> bool:
+    """Return True for the managed Tool row of a remote workspace connection.
+
+    Workspace tools carry ``type="mcp"`` and ``config={"connection_id": ...}``.
+    They are created/deleted by the workspace service and are never activated
+    manually, so the generic tool UIs must ignore or refuse them (Issue #692).
+    """
+
+    if getattr(tool, "type", None) != "mcp":
+        return False
+    config = getattr(tool, "config", None)
+    return isinstance(config, dict) and bool(config.get("connection_id"))
+
+
 async def list_tools(
     db: AsyncSession,
     tenant_id: str | None = None,

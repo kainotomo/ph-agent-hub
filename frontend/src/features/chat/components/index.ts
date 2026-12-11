@@ -8,6 +8,7 @@ export { PromptLibrary } from "./PromptLibrary";
 export { SkillSelector } from "./SkillSelector";
 export { PersonalSkillEditor } from "./PersonalSkillEditor";
 export { SessionToolActivation } from "./SessionToolActivation";
+export { WorkspaceSelector } from "./WorkspaceSelector";
 export { TemporaryChatBadge } from "./TemporaryChatBadge";
 export { FileUpload } from "./FileUpload";
 export { MessageFeedback } from "./MessageFeedback";

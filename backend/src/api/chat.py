@@ -44,6 +44,7 @@ from ..core.build_info import get_app_version, get_commit
 from ..core.config import settings
 from ..core.dependencies import get_current_user, get_db, oauth2_scheme
 from ..core.exceptions import (
+    ConflictError,
     ForbiddenError,
     NotFoundError,
     SessionBusyError,
@@ -95,6 +96,7 @@ from ..services import (
     session_runtime,
     session_service,
     upload_service,
+    workspace_service,
 )
 from ..storage import s3
 
@@ -122,6 +124,9 @@ class SessionCreate(BaseModel):
     auto_route_enabled: bool = False
     auto_select_tools: bool = True
     folder_id: str | None = None
+    # Issue #692 — optional remote workspace binding selected before the
+    # session exists (pending/lazy sessions).
+    workspace_connection_id: str | None = None
 
 
 class SessionUpdate(BaseModel):
@@ -214,6 +219,9 @@ class SessionResponse(BaseModel):
     auto_route_enabled: bool = False
     auto_select_tools: bool = True
     folder_id: str | None = None
+    # Issue #692 — active remote workspace, if the session is bound to one.
+    workspace_connection_id: str | None = None
+    workspace_name: str | None = None
     tags: list[TagResponse] = []
     running: bool = False
     """True when an agent run currently holds a live lease for this session
@@ -527,6 +535,18 @@ async def _lazy_create_session(
     # Issue #526 — validate the target folder before creating the session.
     folder_id = await _resolve_folder_id(db, session_data.folder_id, current_user)
 
+    # Issue #692 — resolve the pending workspace selection before creation so
+    # an inaccessible/disabled/keyless connection fails the first send clearly.
+    workspace_connection = None
+    if session_data.workspace_connection_id:
+        workspace_connection = await workspace_service.get_accessible_connection(
+            db,
+            current_user,
+            session_data.workspace_connection_id,
+            require_enabled=True,
+            require_credential=True,
+        )
+
     # Resolve active tool IDs (mirrors create_session endpoint logic)
     active_tool_ids = session_data.active_tool_ids
     if not active_tool_ids:
@@ -574,6 +594,9 @@ async def _lazy_create_session(
         auto_route_enabled=session_data.auto_route_enabled,
         auto_select_tools=session_data.auto_select_tools,
         folder_id=folder_id,
+        workspace_connection_id=(
+            workspace_connection.id if workspace_connection is not None else None
+        ),
     )
 
     # Activate tools for the new session
@@ -587,6 +610,17 @@ async def _lazy_create_session(
             )
         except Exception:
             pass
+
+    # Issue #692 — bind the workspace and activate its managed tool row.
+    if workspace_connection is not None:
+        session = await workspace_service.bind_session_workspace(
+            db, current_user, session.id, workspace_connection
+        )
+        workspace_tool_id = await workspace_service.workspace_tool_id(
+            db, workspace_connection.id
+        )
+        if workspace_tool_id and workspace_tool_id not in active_tool_ids:
+            active_tool_ids.append(workspace_tool_id)
 
     # Issue #687 — apply any account bindings buffered by the drawer on the
     # pending session (best effort; invalid entries are skipped).  The applied
@@ -638,6 +672,8 @@ def _session_to_dict(
         "auto_select_tools": session.auto_select_tools,
         "cross_session_retrieval_enabled": session.cross_session_retrieval_enabled,
         "folder_id": session.folder_id,
+        "workspace_connection_id": session.workspace_connection_id,
+        "workspace_name": session.workspace_name,
         "created_at": session.created_at.isoformat(),
         "updated_at": session.updated_at.isoformat(),
     }
@@ -1011,6 +1047,17 @@ async def create_session(
             "Folders are not supported for temporary sessions"
         )
 
+    # Issue #692 — resolve the selected workspace before creating the session.
+    workspace_connection = None
+    if body.workspace_connection_id:
+        workspace_connection = await workspace_service.get_accessible_connection(
+            db,
+            current_user,
+            body.workspace_connection_id,
+            require_enabled=True,
+            require_credential=True,
+        )
+
     # Resolve active tool IDs: explicit list > always-on + skill tools > empty
     active_tool_ids = body.active_tool_ids
     if not active_tool_ids:
@@ -1045,6 +1092,13 @@ async def create_session(
     if body.is_temporary:
         # Create in Redis
         session_id = str(uuid.uuid4())
+        if workspace_connection is not None:
+            tool = await workspace_service.ensure_connection_tool(
+                db, workspace_connection
+            )
+            if tool.id not in active_tool_ids:
+                active_tool_ids.append(tool.id)
+            await db.commit()
         data: dict[str, Any] = {
             "id": session_id,
             "tenant_id": current_user.tenant_id,
@@ -1061,6 +1115,12 @@ async def create_session(
             "reasoning_effort": body.reasoning_effort,
             "temperature": body.temperature,
             "active_tool_ids": active_tool_ids,
+            "workspace_connection_id": (
+                workspace_connection.id if workspace_connection is not None else None
+            ),
+            "workspace_name": (
+                workspace_connection.name if workspace_connection is not None else None
+            ),
             # Issue #687 — account bindings for personal tools (email,
             # calendar, tasks) buffered by the drawer before creation.
             "tool_accounts": await _valid_pending_tool_accounts(
@@ -1089,6 +1149,12 @@ async def create_session(
             "temperature": body.temperature,
             "tags": [],
             "folder_id": None,
+            "workspace_connection_id": (
+                workspace_connection.id if workspace_connection is not None else None
+            ),
+            "workspace_name": (
+                workspace_connection.name if workspace_connection is not None else None
+            ),
             "created_at": datetime.now(timezone.utc),
             "updated_at": datetime.now(timezone.utc),
         }
@@ -1110,6 +1176,9 @@ async def create_session(
             reasoning_effort=body.reasoning_effort,
             temperature=body.temperature,
             folder_id=folder_id,
+            workspace_connection_id=(
+                workspace_connection.id if workspace_connection is not None else None
+            ),
         )
 
         # Auto-activate always-on tools for permanent session
@@ -1127,6 +1196,15 @@ async def create_session(
                     tool_id,
                     session.id,
                 )
+
+        # Issue #692 — bind the workspace and activate its managed tool row.
+        if workspace_connection is not None:
+            session = await workspace_service.bind_session_workspace(
+                db, current_user, session.id, workspace_connection
+            )
+            # Keep the loaded relationship so the response can expose the name
+            # without an async lazy load.
+            session.workspace_connection = workspace_connection
 
         # Issue #687 — account bindings sent with the session creation
         # request (best effort; invalid entries are skipped).
@@ -1278,6 +1356,8 @@ async def get_session(
             "cross_session_retrieval_enabled": None,
             "tags": [],
             "folder_id": None,
+            "workspace_connection_id": None,
+            "workspace_name": None,
             "running": False,
             "run_id": None,
             "created_at": now,
@@ -1303,6 +1383,8 @@ async def get_session(
         "cross_session_retrieval_enabled": data.get("cross_session_retrieval_enabled"),
         "tags": data.get("tags", []),
         "folder_id": data.get("folder_id"),
+        "workspace_connection_id": data.get("workspace_connection_id"),
+        "workspace_name": data.get("workspace_name"),
         "running": lease is not None,
         "run_id": lease.run_id if lease is not None else None,
         "created_at": _parse_datetime(data.get("created_at")),
@@ -1428,6 +1510,8 @@ async def update_session(
             "cross_session_retrieval_enabled": data.get("cross_session_retrieval_enabled"),
             "tags": [],
             "folder_id": data.get("folder_id"),
+            "workspace_connection_id": data.get("workspace_connection_id"),
+            "workspace_name": data.get("workspace_name"),
             "created_at": _parse_datetime(data.get("created_at")),
             "updated_at": datetime.now(timezone.utc),
         }
@@ -5180,6 +5264,8 @@ async def upload_file(
             "reasoning_effort": None,
             "temperature": None,
             "active_tool_ids": [],
+            "workspace_connection_id": None,
+            "workspace_name": None,
             "created_at": now,
             "updated_at": now,
         }
@@ -5808,14 +5894,16 @@ async def list_available_tools(
     Tools are filtered by group access control:
     is_public=True OR tool assigned to a group the user belongs to.
     """
-    from ..services.tool_service import list_tools
+    from ..services.tool_service import is_workspace_tool, list_tools
 
     tools, _ = await list_tools(
         db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
     )
-    enabled = [t for t in tools if t.enabled]
+    enabled = [
+        t for t in tools if t.enabled and not is_workspace_tool(t)
+    ]
     return [ToolResponse(**_tool_response(t)) for t in enabled]
 
 
@@ -5897,10 +5985,22 @@ async def list_session_tools(
             )
         )
         tools = result.scalars().all()
-        return [ToolResponse(**_tool_response(t)) for t in tools]
+        from ..services.tool_service import is_workspace_tool
+
+        return [
+            ToolResponse(**_tool_response(t))
+            for t in tools
+            if not is_workspace_tool(t)
+        ]
     else:
         tools = await session_service.get_session_tools(db, session_id)
-        return [ToolResponse(**_tool_response(t)) for t in tools]
+        from ..services.tool_service import is_workspace_tool
+
+        return [
+            ToolResponse(**_tool_response(t))
+            for t in tools
+            if not is_workspace_tool(t)
+        ]
 
 
 @router.post(
@@ -5922,6 +6022,12 @@ async def add_session_tool(
     tool = result.scalar_one_or_none()
     if tool is None:
         raise NotFoundError("Tool not found")
+    from ..services.tool_service import is_workspace_tool
+
+    if is_workspace_tool(tool):
+        raise ValidationError(
+            "Workspace tools are bound through the workspace connection"
+        )
     if not tool.enabled:
         raise ValidationError("Tool is disabled")
     if tool.tenant_id != current_user.tenant_id:
@@ -5961,6 +6067,14 @@ async def remove_session_tool(
     is_temp = data.get("is_temporary", False)
 
     if is_temp:
+        tool = await db.get(Tool, tool_id)
+        if tool is not None:
+            from ..services.tool_service import is_workspace_tool
+
+            if is_workspace_tool(tool):
+                raise ValidationError(
+                    "Workspace tools are bound through the workspace connection"
+                )
         tool_ids: list[str] = list(data.get("active_tool_ids") or [])
         if tool_id in tool_ids:
             tool_ids.remove(tool_id)
@@ -5976,6 +6090,170 @@ async def remove_session_tool(
             session_id=session_id,
             tool_id=tool_id,
         )
+
+
+# =============================================================================
+# Per-session workspace binding (Issue #692)
+# =============================================================================
+
+
+class SessionWorkspaceUpdate(BaseModel):
+    workspace_connection_id: str | None
+
+
+class SessionWorkspaceResponse(BaseModel):
+    workspace_connection_id: str | None
+    workspace_name: str | None
+
+
+async def _audit_session_workspace(
+    db: AsyncSession,
+    current_user: UserORM,
+    session_id: str,
+    action: str,
+    connection_id: str | None,
+    connection_name: str | None,
+    request: Request | None = None,
+) -> None:
+    try:
+        await audit_service.write_audit_log(
+            db=db,
+            actor=current_user,
+            action=action,
+            target_type="session",
+            target_id=session_id,
+            tenant_id=current_user.tenant_id,
+            payload={
+                "workspace_connection_id": connection_id,
+                "workspace_name": connection_name,
+            },
+            ip_address=(
+                request.client.host
+                if request is not None and request.client is not None
+                else None
+            ),
+        )
+    except Exception:
+        logger.warning("Failed to write session workspace audit log")
+
+
+@router.put(
+    "/session/{session_id}/workspace",
+    response_model=SessionWorkspaceResponse,
+)
+async def set_session_workspace(
+    session_id: str,
+    body: SessionWorkspaceUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """Bind or clear the single remote workspace of a session.
+
+    ``{"workspace_connection_id": null}`` clears the binding.  A live run
+    blocks the change (409); the user must stop the run first.  Temporary
+    sessions keep the binding in their Redis blob.
+    """
+    data = await _load_session(db, session_id)
+    await _require_session_owner(data, current_user)
+    is_temp = data.get("is_temporary", False)
+
+    # ---- Clear the binding ------------------------------------------------
+    if body.workspace_connection_id is None:
+        if is_temp:
+            lease = await get_run(session_id)
+            if lease is not None:
+                raise ConflictError(
+                    "Cannot change the workspace while this conversation is running",
+                    extra={"code": "session_running", "run_id": lease.run_id},
+                )
+            old_id = data.get("workspace_connection_id")
+            old_name = data.get("workspace_name")
+            old_tool_id = (
+                await workspace_service.workspace_tool_id(db, old_id)
+                if old_id
+                else None
+            )
+            data["workspace_connection_id"] = None
+            data["workspace_name"] = None
+            if old_tool_id:
+                data["active_tool_ids"] = [
+                    tid
+                    for tid in (data.get("active_tool_ids") or [])
+                    if tid != old_tool_id
+                ]
+            await store_temp_session(session_id, data)
+        else:
+            old_id = data.get("workspace_connection_id")
+            old_name = data.get("workspace_name")
+            await workspace_service.unbind_session_workspace(
+                db, current_user, session_id
+            )
+        await _audit_session_workspace(
+            db,
+            current_user,
+            session_id,
+            "workspace.session_unbound",
+            old_id,
+            old_name,
+            request,
+        )
+        return SessionWorkspaceResponse(
+            workspace_connection_id=None, workspace_name=None
+        )
+
+    # ---- Set/replace the binding -----------------------------------------
+    connection = await workspace_service.get_accessible_connection(
+        db,
+        current_user,
+        body.workspace_connection_id,
+        require_enabled=True,
+        require_credential=True,
+    )
+
+    if is_temp:
+        lease = await get_run(session_id)
+        if lease is not None:
+            raise ConflictError(
+                "Cannot change the workspace while this conversation is running",
+                extra={"code": "session_running", "run_id": lease.run_id},
+            )
+        old_id = data.get("workspace_connection_id")
+        if old_id and old_id != connection.id:
+            old_tool_id = await workspace_service.workspace_tool_id(db, old_id)
+            if old_tool_id:
+                data["active_tool_ids"] = [
+                    tid
+                    for tid in (data.get("active_tool_ids") or [])
+                    if tid != old_tool_id
+                ]
+        tool = await workspace_service.ensure_connection_tool(db, connection)
+        active_tool_ids = list(data.get("active_tool_ids") or [])
+        if tool.id not in active_tool_ids:
+            active_tool_ids.append(tool.id)
+        data["active_tool_ids"] = active_tool_ids
+        data["workspace_connection_id"] = connection.id
+        data["workspace_name"] = connection.name
+        await store_temp_session(session_id, data)
+        await db.commit()
+    else:
+        await workspace_service.bind_session_workspace(
+            db, current_user, session_id, connection
+        )
+
+    await _audit_session_workspace(
+        db,
+        current_user,
+        session_id,
+        "workspace.session_bound",
+        connection.id,
+        connection.name,
+        request,
+    )
+    return SessionWorkspaceResponse(
+        workspace_connection_id=connection.id,
+        workspace_name=connection.name,
+    )
 
 
 # =============================================================================

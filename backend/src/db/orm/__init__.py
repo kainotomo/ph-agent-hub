@@ -15,6 +15,7 @@ from .groups import UserGroup, UserGroupMember, ModelGroup
 from .mcp_servers import McpServer
 from .a2a_servers import A2aServer
 from .tools import Tool
+from .workspace_connections import WorkspaceConnection, WorkspaceConnectionCredential
 from .templates import Template
 from .prompts import Prompt
 from .skills import Skill, SkillAllowedTool
@@ -54,6 +55,8 @@ __all__ = [
     "McpServer",
     "A2aServer",
     "Tool",
+    "WorkspaceConnection",
+    "WorkspaceConnectionCredential",
     "Template",
     "Prompt",
     "Skill",

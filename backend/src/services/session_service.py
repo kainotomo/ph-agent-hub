@@ -58,6 +58,7 @@ async def create_session(
     auto_route_enabled: bool = False,
     auto_select_tools: bool = True,
     folder_id: str | None = None,
+    workspace_connection_id: str | None = None,
 ) -> Session:
     """Create a new permanent session.
 
@@ -99,6 +100,7 @@ async def create_session(
         auto_route_enabled=auto_route_enabled,
         auto_select_tools=auto_select_tools,
         folder_id=folder_id,
+        workspace_connection_id=workspace_connection_id,
     )
     if id is not None:
         session.id = id
@@ -1032,6 +1034,12 @@ async def add_session_tool(
     tool = result.scalar_one_or_none()
     if tool is None:
         raise NotFoundError("Tool not found")
+    from .tool_service import is_workspace_tool
+
+    if is_workspace_tool(tool):
+        raise ValidationError(
+            "Workspace tools are bound through the workspace connection"
+        )
     if not tool.enabled:
         raise ValidationError("Tool is disabled")
     if tool.tenant_id != tenant_id:
@@ -1063,6 +1071,14 @@ async def remove_session_tool(
 
     Raises NotFoundError if the association does not exist.
     """
+    tool = await db.get(Tool, tool_id)
+    if tool is not None:
+        from .tool_service import is_workspace_tool
+
+        if is_workspace_tool(tool):
+            raise ValidationError(
+                "Workspace tools are bound through the workspace connection"
+            )
     stmt = delete(SessionActiveTool).where(
         SessionActiveTool.session_id == session_id,
         SessionActiveTool.tool_id == tool_id,
@@ -1190,7 +1206,24 @@ async def finalize_session(
             if enabled:
                 selected_model_id = enabled[0].id
 
-    # 1. Create permanent session with the existing temp session ID
+    # 1. Create permanent session with the existing temp session ID.
+    #    Issue #692 — carry the workspace binding only while the connection
+    #    still exists; a deleted connection must not block finalization.
+    workspace_connection = None
+    workspace_connection_id = temp_data.get("workspace_connection_id")
+    if workspace_connection_id:
+        from ..db.orm.workspace_connections import WorkspaceConnection
+
+        workspace_result = await db.execute(
+            select(WorkspaceConnection).where(
+                WorkspaceConnection.id == workspace_connection_id,
+                WorkspaceConnection.tenant_id == temp_data["tenant_id"],
+            )
+        )
+        workspace_connection = workspace_result.scalar_one_or_none()
+        if workspace_connection is None:
+            workspace_connection_id = None
+
     session = Session(
         id=session_id,
         tenant_id=temp_data["tenant_id"],
@@ -1207,6 +1240,7 @@ async def finalize_session(
         cross_session_retrieval_enabled=temp_data.get(
             "cross_session_retrieval_enabled"
         ),
+        workspace_connection_id=workspace_connection_id,
     )
     db.add(session)
     await db.flush()
@@ -1239,6 +1273,12 @@ async def finalize_session(
     #    Redis blob) onto the permanent rows, dropping ids whose credential
     #    no longer exists so the FK never fails.
     active_tool_ids: list[str] = temp_data.get("active_tool_ids") or []
+    if (
+        workspace_connection is not None
+        and workspace_connection.tool_id
+        and workspace_connection.tool_id not in active_tool_ids
+    ):
+        active_tool_ids.append(workspace_connection.tool_id)
     tool_accounts: dict[str, str] = temp_data.get("tool_accounts") or {}
     valid_credential_ids: set[str] = set()
     if tool_accounts:
@@ -1268,6 +1308,9 @@ async def finalize_session(
 
     await db.commit()
     await db.refresh(session)
+    if workspace_connection is not None:
+        # Keep the loaded relationship for the response name; no async lazy IO.
+        session.workspace_connection = workspace_connection
     return session
 
 

@@ -230,16 +230,9 @@ This keeps the frontend simple while preserving a strong security model.
 
 ---
 
-## 9. Refine Usage
+## 9. UI Component Layer
 
-Refine should be used only inside the admin area for screens that are primarily:
-
-- resource lists
-- CRUD forms
-- filters and tables
-- audit and management views
-
-Refine should not define the architecture of the chat area.
+The UI is built directly on **Ant Design 6** (`antd`) with `@ant-design/icons` 6. Refine (and `@refinedev/antd`) was removed in 3.22.0 as unused, so admin screens compose Ant Design components (tables, forms, drawers, modals) and the shared feature modules instead of a CRUD framework. The chat area and the admin area share the same Ant Design theme from the root `ConfigProvider`.
 
 ---
 
@@ -505,4 +498,4 @@ Managers cannot create/delete tenants, access other tenants, or modify platform-
   /components
 ```
 
-The admin area uses [Refine](https://refine.dev/) for CRUD-heavy screens (resource lists, forms, tables, filters) and custom components as needed for analytics and operational views. Ant Design 5 with `@refinedev/antd` provides the UI component layer.
+The admin area is built directly on Ant Design 6 — resource lists, forms, tables and filters are composed from `antd` components plus custom components for analytics and operational views. There is no CRUD framework layer; see §9.

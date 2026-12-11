@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Dev frontend silently kept pre-upgrade dependencies (Issue #690)** —
+  the development container keeps `node_modules` in an anonymous Docker volume,
+  so after the 3.22.0 antd 5 → 6 upgrade a plain `docker compose up` kept
+  serving antd 5 against antd-6 source. antd 5 ignores the new `Space`
+  `orientation` prop, so vertical layouts (session-tool rows, notification
+  switches, the connect-account modal buttons) rendered horizontally.
+  `frontend/entrypoint.dev.sh` now re-runs `npm ci` whenever `package.json`
+  and `package-lock.json` differ from the tree in the volume, and
+  `docs/deployment.md` documents the volume behaviour, the recovery command and
+  the version check.
+
+---
+
 ## [3.23.0] — 2026-12-10
 
 ### Added

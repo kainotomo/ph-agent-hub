@@ -104,7 +104,7 @@ See the actual file at `infrastructure/docker-compose.yml`. Key characteristics:
 Both backend and frontend source directories are bind-mounted into their containers:
 
 - **Backend**: `../backend:/app` overlay + `uvicorn --reload` watches for `.py` changes and auto-restarts the server.
-- **Frontend**: `../frontend:/app` overlay with an anonymous volume at `/app/node_modules` to preserve container-installed dependencies. Vite HMR handles live updates in the browser.
+- **Frontend**: `../frontend:/app` overlay plus an anonymous volume at `/app/node_modules` so the container keeps its own dependency tree instead of the host's. Vite HMR handles live updates in the browser. Because that volume outlives image rebuilds, the dev entrypoint (`frontend/entrypoint.dev.sh`) hashes `package.json` + `package-lock.json` on every start and runs `npm ci` automatically when the bind-mounted files no longer match the stamp stored in the volume.
 
 Code edits take effect immediately — no rebuild or restart needed.
 
@@ -117,7 +117,15 @@ docker compose up --build
 docker compose up
 ```
 
-> **When `--build` is needed:** After changes to `backend/requirements.txt` or `frontend/package.json`. Code-only changes don't require a rebuild.
+> **When `--build` is needed:** After changes to `backend/requirements.txt`, `frontend/package.json` or `frontend/package-lock.json`. Code-only changes don't require a rebuild.
+>
+> `--build` rebuilds the image, but Compose reuses the existing anonymous `/app/node_modules` volume, so the frontend entrypoint reinstalls dependencies when the lockfile changed. To force a clean reinstall, recreate just that volume:
+>
+> ```bash
+> docker compose up -d --build --force-recreate --renew-anon-volumes frontend
+> ```
+>
+> Do **not** use `docker compose down -v` for this — it also deletes the MariaDB, Redis and MinIO volumes.
 
 ## 4.2 Production (`docker-compose.prod.yml`)
 
@@ -300,6 +308,7 @@ When running PH Agent Hub in Docker:
 - **Chat "starts working then stops with no message"** — almost always the OpenAI-compatible endpoint. Make sure the model's **Base URL** points at Ollama's `/v1/chat/completions` route (e.g. `http://host:11434/v1`). PH Agent Hub uses the Chat Completions API for Ollama; the Responses API (`/v1/responses`) is **not** implemented by Ollama.
 - **Verify from the host**: `curl http://<host>:11434/v1/chat/completions -H "Content-Type: application/json" -d '{"model":"<model>","messages":[{"role":"user","content":"hi"}]}'` should return a `200` with an assistant message.
 - **No pricing configured** — Ollama models have no price by default, so usage is not deducted from the tenant balance. This is expected; the warning in the logs can be ignored.
+- **Dev UI behaves like the previous release after upgrading** — the frontend container keeps `node_modules` in an anonymous volume that outlives image rebuilds, so a dependency bump can silently keep the old tree. Check what the container actually runs: `docker compose exec frontend node -p "require('antd/package.json').version"` (expected `6.7.3` for 3.23.0). If it reports an older major, refresh the tree with `docker compose up -d --build --force-recreate --renew-anon-volumes frontend`, restart nginx (`docker compose restart nginx` — nginx resolves `upstream frontend` at startup) and hard-reload the browser.
 
 ---
 
@@ -311,6 +320,8 @@ cd infrastructure
 docker compose up --build   # first run or after dependency changes
 docker compose up           # subsequent runs (code changes only)
 ```
+
+After updating a checkout, `docker compose up --build` rebuilds the images; the frontend container re-installs its dependencies automatically when `frontend/package.json` or `frontend/package-lock.json` changed (see the note in §4.1).
 
 Access:
 - App: `http://localhost`

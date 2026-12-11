@@ -69,6 +69,16 @@ Endpoints after startup:
 
 Default login on first run: admin@phagent.local / admin (change immediately).
 
+### Updating an existing checkout
+
+```bash
+git pull
+cd infrastructure
+docker compose up --build -d
+```
+
+The frontend container re-installs its dependencies automatically when `frontend/package.json` or `frontend/package-lock.json` changed, so a dependency bump cannot silently keep serving the previous versions.
+
 ## Run Tests
 
 With Docker Compose running (MariaDB + Redis on localhost), run the backend test suite:

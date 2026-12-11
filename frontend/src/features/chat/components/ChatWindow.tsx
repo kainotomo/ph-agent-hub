@@ -2441,6 +2441,17 @@ export const ChatWindow = React.memo(function ChatWindow({
             value={pendingFlag ? pendSkillId : selectedSkillId}
             onChange={(id) => handleSettingsUpdate({ selected_skill_id: id ?? null })}
           />
+          <WorkspaceSelector
+            sessionId={sessionId}
+            isPending={pendingFlag}
+            workspaceConnectionId={workspaceConnectionId}
+            workspaceName={workspaceName}
+            pendingWorkspaceId={pendWorkspaceId}
+            onPendingWorkspaceChange={(id, name) => {
+              setPendWorkspaceId(id);
+              setPendWorkspaceName(name);
+            }}
+          />
           <PromptLibrary
             onUse={(resolvedText) => setInputValue(resolvedText)}
           />

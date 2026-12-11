@@ -45,3 +45,7 @@ Thumbs.db
 
 # --- Docker ---
 .docker/
+
+# --- Remote-workspace test fixture (Issue #692) ---
+# Generated test SSH keys must never be committed.
+/infrastructure/ssh-test/keys/

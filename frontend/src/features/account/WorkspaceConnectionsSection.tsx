@@ -146,6 +146,15 @@ function ConnectionFormModal({
       width={560}
       destroyOnHidden
     >
+      {!isEdit && (
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="Your SSH key is added in the next step"
+          description="Create the workspace first. The next dialog lets you generate or import your private key — never paste a private key here."
+        />
+      )}
       <Form form={form} layout="vertical" onFinish={handleFinish}>
         <Form.Item
           name="name"
@@ -190,10 +199,26 @@ function ConnectionFormModal({
         </Form.Item>
         <Form.Item
           name="host_key_fingerprint"
-          label="Pinned host-key fingerprint (optional)"
-          extra="Leave blank and use Test to verify and trust the host key."
+          label="Public host-key fingerprint (optional)"
+          extra="A SHA256:… value only — this is not your private key. Leave blank and use Test to verify and trust the host key."
+          rules={[
+            {
+              validator: (_, value) => {
+                const text = typeof value === "string" ? value.trim() : "";
+                if (!text) return Promise.resolve();
+                if (!text.startsWith("SHA256:")) {
+                  return Promise.reject(
+                    new Error(
+                      "Enter a public SHA256:… fingerprint — your private SSH key goes in the next step.",
+                    ),
+                  );
+                }
+                return Promise.resolve();
+              },
+            },
+          ]}
         >
-          <Input placeholder="SHA256:…" />
+          <Input placeholder="SHA256:…" maxLength={255} />
         </Form.Item>
         {!isEdit && isAdmin && (
           <Form.Item
@@ -371,6 +396,7 @@ function KeyModal({
                 value={privateKey}
                 onChange={(event) => setPrivateKey(event.target.value)}
                 placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                maxLength={32768}
                 autoSize={{ minRows: 5, maxRows: 10 }}
                 style={{ marginTop: 6, fontFamily: "monospace" }}
               />

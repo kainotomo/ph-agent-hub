@@ -1,0 +1,37 @@
+# =============================================================================
+# PH Agent Hub — Workspace Test SSH Target (development only)
+# =============================================================================
+# Opt-in fixture for manual remote-workspace testing. It is deliberately NOT
+# part of the canonical docker-compose.yml and MUST NOT be added to
+# docker-compose.prod.yml.
+#
+# Use the wrapper (recommended):
+#   ./workspace-test.sh up
+#   ./workspace-test.sh status
+#   ./workspace-test.sh down
+#
+# Or directly (after ./ssh-test/generate-key.sh):
+#   docker compose -f docker-compose.yml \
+#     -f docker-compose.workspace-test.yml up -d --build ssh-target
+#
+# The target is reachable only from the phagent-network as ssh-target:22.
+# No port is published to the host or LAN.
+# =============================================================================
+
+services:
+  ssh-target:
+    build: ./ssh-test
+    hostname: ssh-target
+    environment:
+      SSH_USER: dev
+    volumes:
+      # Generated locally by ssh-test/generate-key.sh and gitignored.
+      - ./ssh-test/keys/id_ed25519.pub:/run/ssh-test/authorized_keys.pub:ro
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks:
+      - phagent-network
+    restart: "no"

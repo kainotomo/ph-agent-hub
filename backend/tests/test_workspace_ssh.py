@@ -7,7 +7,6 @@
 
 import asyncio
 import socket
-import stat
 
 import asyncssh
 import pytest
@@ -29,13 +28,21 @@ class _FakeKey:
     def get_fingerprint(self, algorithm: str = "sha256") -> str:
         return self._fingerprint
 
+    def get_algorithm(self) -> str:
+        return "ssh-ed25519"
+
     def export_public_key(self, format: str = "openssh") -> bytes:
         return b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKETESTKEY"
 
 
 class _FakeAttrs:
-    def __init__(self, mode: int = stat.S_IFDIR | 0o755):
-        self.mode = mode
+    def __init__(
+        self,
+        file_type: int = asyncssh.FILEXFER_TYPE_DIRECTORY,
+        permissions: int = 0o755,
+    ):
+        self.type = file_type
+        self.permissions = permissions
 
 
 class _FakeSFTP:
@@ -133,7 +140,7 @@ class TestFingerprintHelpers:
 
     def test_known_hosts_entry_default_port(self):
         line = ssh.known_hosts_entry("example.com", 22, "ssh-ed25519 AAAA")
-        assert line == "[example.com]:22 ssh-ed25519 AAAA\n"
+        assert line == "example.com ssh-ed25519 AAAA\n"
 
     def test_known_hosts_entry_custom_port(self):
         line = ssh.known_hosts_entry("example.com", 2222, "ssh-ed25519 AAAA")
@@ -146,6 +153,22 @@ class TestFingerprintHelpers:
     def test_known_hosts_entry_rejects_empty(self):
         with pytest.raises(ValueError):
             ssh.known_hosts_entry("example.com", 22, "   ")
+
+
+class TestHostKeyAlgorithms:
+    def test_ed25519_is_shared_as_is(self):
+        assert ssh.host_key_algorithms(_FakeKey()) == ("ssh-ed25519",)
+
+    def test_rsa_expands_to_modern_signature_algorithms(self):
+        class _RsaKey:
+            def get_algorithm(self):
+                return "ssh-rsa"
+
+        assert ssh.host_key_algorithms(_RsaKey()) == (
+            "rsa-sha2-512",
+            "rsa-sha2-256",
+            "ssh-rsa",
+        )
 
 
 class TestHelperVersion:
@@ -354,7 +377,11 @@ class TestProbe:
         assert result.checks["auth"] is True
 
     async def test_root_not_a_directory(self, monkeypatch):
-        connection = _FakeConnection(attrs=_FakeAttrs(stat.S_IFREG | 0o644))
+        connection = _FakeConnection(
+            attrs=_FakeAttrs(
+                file_type=asyncssh.FILEXFER_TYPE_REGULAR, permissions=0o644
+            )
+        )
         monkeypatch.setattr(
             ssh.asyncssh,
             "get_server_host_key",

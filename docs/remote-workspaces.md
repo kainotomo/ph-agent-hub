@@ -185,3 +185,32 @@ Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
   should run the hub with appropriate network policy.
 - Multiple roots per connection, password authentication and SSH agent
   forwarding are out of scope.
+
+## 9. Local SSH test target (development only)
+
+The repository ships an opt-in, dev-only fixture for manual workspace testing.
+It is not part of the canonical development stack and must never be added to
+`docker-compose.prod.yml`.
+
+```bash
+cd infrastructure
+./workspace-test.sh up      # generates ssh-test/keys if needed, builds, starts ssh-target
+./workspace-test.sh status
+./workspace-test.sh key     # prints the private/public key paths
+./workspace-test.sh down    # removes only ssh-target; the rest of the stack is untouched
+```
+
+Create a Hub connection with:
+
+- Host: `ssh-target`
+- Port: `22`
+- SSH user: `dev`
+- Root: `/workspace`
+- Key: paste the contents of `infrastructure/ssh-test/keys/id_ed25519` into
+  **Account Settings → Remote workspaces → Add key**
+
+The public key is mounted into the target's `authorized_keys` automatically.
+The target is reachable only from the `phagent-network`; no host port is
+published. Generated keys are gitignored. The connection test will report
+`helper_missing` in this release, which is expected: handshake, host key,
+authentication and the root directory still succeed.

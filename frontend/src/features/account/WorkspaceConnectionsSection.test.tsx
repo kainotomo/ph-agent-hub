@@ -127,6 +127,35 @@ describe("WorkspaceConnectionsSection", () => {
     ).toBeInTheDocument();
   });
 
+  it("rejects a private key in the fingerprint field", async () => {
+    const user = userEvent.setup();
+    renderSection();
+    await user.click(
+      (await screen.findAllByRole("button", { name: /Add workspace/i }))[0],
+    );
+
+    await user.type(
+      screen.getByPlaceholderText("e.g. Staging server"),
+      "New box",
+    );
+    await user.type(
+      screen.getByPlaceholderText("dev.example.com or 10.0.0.5"),
+      "new.example.com",
+    );
+    await user.type(screen.getByPlaceholderText("dev"), "dev");
+    await user.type(screen.getByPlaceholderText("/srv/project"), "/srv/new");
+    await user.type(
+      screen.getByPlaceholderText("SHA256:…"),
+      "-----BEGIN OPENSSH PRIVATE KEY-----",
+    );
+    await user.click(screen.getByRole("button", { name: "Create workspace" }));
+
+    expect(
+      await screen.findByText(/Enter a public SHA256/),
+    ).toBeInTheDocument();
+    expect(mocks.createWorkspace).not.toHaveBeenCalled();
+  });
+
   it("creates a workspace and shows the generated public key once", async () => {
     const user = userEvent.setup();
     mocks.createWorkspace.mockResolvedValue(connection({ id: "conn-new" }));

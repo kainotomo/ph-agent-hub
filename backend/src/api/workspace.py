@@ -17,7 +17,7 @@ from dataclasses import asdict
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import settings
@@ -39,14 +39,40 @@ router = APIRouter(prefix="/workspace", tags=["workspace"])
 # =============================================================================
 
 
+def _validate_optional_fingerprint(value: str | None) -> str | None:
+    """Reject a private key accidentally placed in the fingerprint field.
+
+    The field is optional and accepts only a public ``SHA256:`` fingerprint.
+    Keeping a generous max_length lets this validator return a useful message
+    for a pasted key instead of Pydantic's generic length error.
+    """
+
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    if not value.startswith("SHA256:"):
+        raise ValueError(
+            "host_key_fingerprint must be a public SHA256:… fingerprint, "
+            "not a private SSH key"
+        )
+    return value
+
+
 class WorkspaceConnectionCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     host: str = Field(min_length=1, max_length=255)
     port: int = Field(default=22, ge=1, le=65535)
     ssh_user: str = Field(min_length=1, max_length=64)
     root_path: str = Field(min_length=1, max_length=1024)
-    host_key_fingerprint: str | None = Field(default=None, max_length=255)
+    host_key_fingerprint: str | None = Field(default=None, max_length=4096)
     shared: bool = False
+
+    @field_validator("host_key_fingerprint")
+    @classmethod
+    def _check_host_key_fingerprint(cls, value: str | None) -> str | None:
+        return _validate_optional_fingerprint(value)
 
 
 class WorkspaceConnectionUpdate(BaseModel):
@@ -55,7 +81,12 @@ class WorkspaceConnectionUpdate(BaseModel):
     port: int | None = Field(default=None, ge=1, le=65535)
     ssh_user: str | None = Field(default=None, min_length=1, max_length=64)
     root_path: str | None = Field(default=None, min_length=1, max_length=1024)
-    host_key_fingerprint: str | None = Field(default=None, max_length=255)
+    host_key_fingerprint: str | None = Field(default=None, max_length=4096)
+
+    @field_validator("host_key_fingerprint")
+    @classmethod
+    def _check_host_key_fingerprint(cls, value: str | None) -> str | None:
+        return _validate_optional_fingerprint(value)
 
 
 class WorkspaceCredentialRequest(BaseModel):

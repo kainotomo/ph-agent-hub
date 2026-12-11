@@ -29,6 +29,19 @@ logger = logging.getLogger(__name__)
 
 _FINGERPRINT_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]+={0,2}$")
 
+#: Host-key algorithms in the order we prefer them.  The probe fetches one
+#: key from this list and then forces the same family for the authenticated
+#: connection, so the key placed in known_hosts is the key the server presents.
+_HOST_KEY_ALGORITHMS = (
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+    "ssh-rsa",
+)
+
 #: Human-readable check names returned to the UI.
 CHECK_NAMES = ("handshake", "host_key", "auth", "root", "helper")
 
@@ -87,11 +100,26 @@ def normalize_fingerprint(value: str | None) -> str | None:
     return candidate
 
 
+def host_key_algorithms(key: asyncssh.SSHKey) -> tuple[str, ...]:
+    """Return the signature algorithms that use the same fetched host key.
+
+    ``ssh-rsa`` keys can sign with rsa-sha2-* algorithms; the key type in
+    known_hosts remains ``ssh-rsa`` for all of them.
+    """
+
+    algorithm = key.get_algorithm()
+    if algorithm == "ssh-rsa" or algorithm.startswith("rsa-"):
+        return ("rsa-sha2-512", "rsa-sha2-256", "ssh-rsa")
+    return (algorithm,)
+
+
 def known_hosts_entry(host: str, port: int, public_key: str) -> str:
     """Build a single OpenSSH known_hosts line for a pinned server key.
 
-    The bracketed ``[host]:port`` form is accepted by asyncssh for the default
-    port as well, and is required for IPv6 literals and non-default ports.
+    OpenSSH omits the port for the default port 22; the bracketed
+    ``[host]:port`` form is required for non-default ports and IPv6 literals.
+    asyncssh's connection verifier enforces the same convention even though
+    its ``match()`` helper accepts both forms.
     """
 
     public_key = public_key.strip()
@@ -100,7 +128,12 @@ def known_hosts_entry(host: str, port: int, public_key: str) -> str:
     host = host.strip()
     if not host:
         raise ValueError("Empty host")
-    return f"[{host}]:{int(port)} {public_key}\n"
+    port = int(port)
+    if port == 22 and ":" not in host:
+        host_part = host
+    else:
+        host_part = f"[{host}]:{port}"
+    return f"{host_part} {public_key}\n"
 
 
 def parse_helper_version(stdout: str | bytes | None) -> str | None:
@@ -241,8 +274,15 @@ async def probe_connection(
     try:
         host_key = await asyncio.wait_for(
             # config=None: do not let a hub-local ~/.ssh/config change the
-            # stored host/port/proxy for a user-configured workspace.
-            asyncssh.get_server_host_key(host, port, config=None),
+            # stored host/port/proxy for a user-configured workspace.  The
+            # explicit algorithm preference makes the fetched key identical to
+            # the key the authenticated connection will use below.
+            asyncssh.get_server_host_key(
+                host,
+                port,
+                server_host_key_algs=_HOST_KEY_ALGORITHMS,
+                config=None,
+            ),
             timeout=connect_timeout,
         )
     except Exception as exc:  # noqa: BLE001 - mapped to a safe named error
@@ -330,6 +370,7 @@ async def probe_connection(
                     known_hosts=known_hosts,
                     agent_path=None,
                     preferred_auth="publickey",
+                    server_host_key_algs=host_key_algorithms(host_key),
                     config=None,
                 ),
                 timeout=connect_timeout,
@@ -362,8 +403,15 @@ async def probe_connection(
                 pinned_fingerprint=pinned,
             )
 
-        mode = getattr(attrs, "mode", None)
-        if mode is None or not stat_module.S_ISDIR(mode):
+        # asyncssh exposes the SFTP file type separately from the POSIX
+        # permission bits (``SFTPAttrs.type``); do not use the raw mode bits.
+        file_type = getattr(attrs, "type", None)
+        permissions = getattr(attrs, "permissions", None) or 0
+        if file_type is not None:
+            is_directory = file_type == asyncssh.FILEXFER_TYPE_DIRECTORY
+        else:  # pragma: no cover - defensive fallback for older asyncssh
+            is_directory = stat_module.S_ISDIR(permissions)
+        if not is_directory:
             return _failed(
                 "root_not_directory",
                 "The configured root path is not a directory.",

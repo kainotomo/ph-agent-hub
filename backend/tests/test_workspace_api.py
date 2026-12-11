@@ -234,6 +234,25 @@ class TestConnectionApi:
         )
         assert relative_root.status_code == 422
 
+        # A private key pasted into the optional fingerprint field must get a
+        # clear field-level message, not a generic length error.
+        private_key_like = (
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n" + "A" * 300 + "\n"
+        )
+        wrong_field = await async_client.post(
+            "/api/workspace/connections",
+            json={
+                "name": "x",
+                "host": "example.com",
+                "ssh_user": "dev",
+                "root_path": "/srv",
+                "host_key_fingerprint": private_key_like,
+            },
+            headers=headers,
+        )
+        assert wrong_field.status_code == 422
+        assert "public SHA256" in wrong_field.text
+
 
 # ---------------------------------------------------------------------------
 # Tenant / ownership isolation

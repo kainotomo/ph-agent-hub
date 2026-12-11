@@ -1,0 +1,127 @@
+# Remote workspace validation gate (Issue #693)
+
+This is the **gate** for epic #688. The walking skeleton must prove the five
+must criteria on a disposable Linux machine before the rest of the epic commits
+to the design. The gate result (pass/fail per must, kernel/Landlock ABI,
+limitations) is attached to issue #693.
+
+No production feature flag is enabled by this gate: the hub's
+`WORKSPACE_REMOTE_EXECUTION_ENABLED` remains `false` unless a test sets it.
+
+## What the gate proves
+
+| Must | Proof | Automated by |
+|---|---|---|
+| 1 exec + file + search + git | Call each implemented tool | `remote/e2e` `TestStdioMusts` / `TestSSHMusts`; `backend/tests/test_workspace_e2e.py` |
+| 2 remote-side confinement | `../`, absolute, symlink, TOCTOU swap refused; `exec` outside the root denied by Landlock | `internal/safefs` escape suite; `internal/sandbox` subprocess test; e2e escape cases |
+| 3 stream, exit, cancel, long-running | Progress, exit code, `sleep 300` cancelled with no PTY and PID gone, >180 s run through `run_start`/`run_output` | `internal/execx`, `internal/runs`, `TestLongRunning`, e2e |
+| 4 persistent cwd + env | Reconnect and compare `pwd` + exported var; `state_reset` clears | `internal/execx`/`internal/state`; `TestSSHMusts` reconnect |
+| 5 SSH-only, no listener/daemon/root | Install/uninstall as non-root `dev`; no new listening socket; no service | `remote/scripts/gate.sh` |
+| end-to-end | MCP handshake through the hub's `MCPStdioTool` and one tool call from a bound session | `backend/tests/test_workspace_e2e.py` |
+
+## Run the gate
+
+Prerequisites: Go 1.27+, Docker (or an existing disposable SSH target), `ssh`,
+`ssh-keygen`, `ssh-keyscan`, and `remote/dist/` writable.
+
+```bash
+cd remote
+./scripts/gate.sh                 # fresh Ubuntu 24.04 container on 127.0.0.1:2222
+./scripts/gate.sh --fast          # skip the >180 s handle proof
+```
+
+The script writes `remote/dist/gate-transcript-<timestamp>.txt` (gitignored).
+It prints the environment, installs the helper as the non-root `dev` user,
+runs the Go suite, the stdio and SSH e2e tests, uninstall/reinstall, and the
+listener/daemon checks.
+
+For a standalone VM:
+
+```bash
+PHUB_E2E_SSH_TARGET=dev@vm.example.com \
+PHUB_E2E_SSH_PORT=22 \
+PHUB_E2E_SSH_KEY=$HOME/.ssh/gate-key \
+PHUB_E2E_KNOWN_HOSTS=$PWD/known_hosts \
+PHUB_E2E_ROOT=/home/dev/workspace \
+./scripts/gate.sh
+```
+
+The target must be disposable: the script writes the helper, its state and
+test files there. The private key never appears in the transcript.
+
+## Backend end-to-end proof
+
+The hub proof runs against the dev stack's `ssh-target` (or any target with
+the helper installed and the key authorized):
+
+```bash
+cd infrastructure
+./workspace-test.sh up
+cd ../remote
+CGO_ENABLED=0 go build -o dist/phub-remote-linux-amd64 ./cmd/phub-remote
+docker cp dist/phub-remote-linux-amd64 phagent-hub-ssh-target-1:/tmp/phub-remote
+docker exec -u dev phagent-hub-ssh-target-1 sh -c \
+  'chmod 0755 /tmp/phub-remote && /tmp/phub-remote install --prefix ~/.local/bin'
+cd ..
+docker cp infrastructure/ssh-test/keys/id_ed25519 phagent-hub-backend-1:/tmp/e2e_key
+docker compose -f infrastructure/docker-compose.yml build backend
+docker compose -f infrastructure/docker-compose.yml up -d backend
+docker exec \
+  -e PHUB_E2E_WORKSPACE_HOST=ssh-target \
+  -e PHUB_E2E_PRIVATE_KEY_FILE=/tmp/e2e_key \
+  -e PHUB_E2E_WORKSPACE_ROOT=/workspace \
+  -w /app phagent-hub-backend-1 \
+  python -m pytest tests/test_workspace_e2e.py -m e2e -v
+```
+
+Expected: one workspace `MCPStdioTool`, `workspace_exec` in its functions,
+`pwd`/`write_file`/`read_file`/`git_status` calls succeed, and the temp key
+directory is removed after cleanup.
+
+## Transcript template
+
+Paste the following into the issue comment (redact the SSH key):
+
+```
+Gate target: <Ubuntu 24.04 VM | Ubuntu 24.04 container on <kernel>> 
+Kernel: <uname -r>
+Landlock ABI: <n>
+Helper: phub-remote <version> (phub-remote/1)
+Hub commit: <sha>
+
+Must 1 — exec/file/search/git: PASS/FAIL  evidence: <commands/results>
+Must 2 — remote confinement:   PASS/FAIL  evidence: <escape suite + cat outside>
+Must 3 — stream/cancel/long:   PASS/FAIL  evidence: <tty/exit/run_cancel/PID/sleep 181>
+Must 4 — cwd/env persistence:  PASS/FAIL  evidence: <reconnect pwd/var/reset>
+Must 5 — SSH-only/no root:     PASS/FAIL  evidence: <install/uninstall id/ss/ps>
+End-to-end — hub MCPStdioTool: PASS/FAIL  evidence: <pytest test name/result>
+
+Limitations: <cgroup v2 not delegated; search/git minimal; approvals/audit #694;
+diff review #695; Windows deferred; network deny default; shared SSH account ...>
+Production flag: WORKSPACE_REMOTE_EXECUTION_ENABLED=false (unchanged)
+```
+
+Write the result to `remote/dist/gate-result.md` (gitignored) and post it:
+
+```bash
+gh issue comment 693 --body-file remote/dist/gate-result.md
+```
+
+`gate.sh` writes the transcript (`remote/dist/gate-transcript-*.txt`); the
+gate result file is the short pass/fail summary composed from it.
+
+## Notes and failure modes
+
+- A target without Landlock (or with an ABI the helper cannot use) makes every
+  tool return `landlock_unavailable`/`landlock_abi_too_low`; that is a gate
+  failure, not a silent pass.
+- The network deny is applied only on ABI ≥4; record `network_denied` from the
+  helper capability (or the transcript) if the kernel is older.
+- The `exec` outside-root denial is a Landlock proof (not a parse of shell
+  syntax): a file the OS would allow must be unreadable inside `exec`.
+- The TOCTOU test lives in `internal/safefs` and races a symlink swap; it must
+  never return outside content.
+- `run_start` handles are per helper process; a reconnect drops running
+  handles, while the cwd/env state file survives. Record that in limitations.
+- The backend e2e creates test rows inside the test transaction and writes
+  `e2e_backend.txt` under `/workspace`; it removes the file before closing.

@@ -203,6 +203,33 @@ def map_ssh_exception(exc: BaseException) -> tuple[str, str]:
     return "ssh_error", "The SSH connection failed."
 
 
+async def fetch_server_host_key(
+    host: str,
+    port: int,
+    *,
+    timeout: float | None = None,
+) -> asyncssh.SSHKey | None:
+    """Fetch the server host key with the pinned algorithm preference.
+
+    Used by the connection test and by the execution-plane builder so both
+    verify the same key family.  No credentials are sent by this call.
+    """
+
+    return await asyncio.wait_for(
+        asyncssh.get_server_host_key(
+            host,
+            port,
+            server_host_key_algs=_HOST_KEY_ALGORITHMS,
+            config=None,
+        ),
+        timeout=float(
+            timeout
+            if timeout is not None
+            else settings.WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS
+        ),
+    )
+
+
 def _failed(
     code: str,
     message: str,
@@ -272,18 +299,12 @@ async def probe_connection(
 
     # ---- 1. Host key -----------------------------------------------------
     try:
-        host_key = await asyncio.wait_for(
-            # config=None: do not let a hub-local ~/.ssh/config change the
-            # stored host/port/proxy for a user-configured workspace.  The
-            # explicit algorithm preference makes the fetched key identical to
-            # the key the authenticated connection will use below.
-            asyncssh.get_server_host_key(
-                host,
-                port,
-                server_host_key_algs=_HOST_KEY_ALGORITHMS,
-                config=None,
-            ),
-            timeout=connect_timeout,
+        # config=None: do not let a hub-local ~/.ssh/config change the
+        # stored host/port/proxy for a user-configured workspace.  The
+        # explicit algorithm preference makes the fetched key identical to
+        # the key the authenticated connection will use below.
+        host_key = await fetch_server_host_key(
+            host, port, timeout=connect_timeout
         )
     except Exception as exc:  # noqa: BLE001 - mapped to a safe named error
         code, message = map_ssh_exception(exc)
@@ -428,6 +449,7 @@ async def probe_connection(
         try:
             probe = await asyncio.wait_for(
                 connection.run(
+                    f'PATH="$HOME/.local/bin:$PATH" '
                     f"command -v {shlex.quote(helper_binary)}",
                     check=False,
                 ),
@@ -442,6 +464,7 @@ async def probe_connection(
                 try:
                     version_probe = await asyncio.wait_for(
                         connection.run(
+                            f'PATH="$HOME/.local/bin:$PATH" '
                             f"{shlex.quote(helper_binary)} --version",
                             check=False,
                         ),

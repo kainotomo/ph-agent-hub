@@ -269,6 +269,20 @@ class Settings(BaseSettings):
     WORKSPACE_TEST_RATE_LIMIT: str = "10/minute"
     """Rate limit for workspace connection tests."""
 
+    # --- Remote Workspaces — execution plane (Issue #693) ---
+    WORKSPACE_REMOTE_EXECUTION_ENABLED: bool = False
+    """When True, a session bound to a workspace connection builds the
+    ``phub-remote`` MCP tool over SSH stdio.  Disabled by default: the walking
+    skeleton is a validation gate, not a production migration.  Enabling it
+    without the helper and ``openssh-client`` on the hub simply leaves the
+    session without workspace tools (the connection test reports
+    ``helper_missing``)."""
+
+    WORKSPACE_HELPER_PROTOCOL: str = "phub-remote/1"
+    """Hub/helper protocol capability passed to ``phub-remote mcp``.  The
+    helper refuses an unknown value with ``unsupported_hub_protocol`` instead
+    of silently degrading."""
+
     # --- Context-pressure telemetry (Issue #653) ---
     AGENT_CONTEXT_PRESSURE_MULTIPLIER: float = 20.0
     """Multiple of the model's context window at which one turn's *cumulative*

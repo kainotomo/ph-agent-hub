@@ -1,0 +1,161 @@
+//go:build linux
+
+// Package sandbox applies the remote-side Landlock ruleset.
+//
+// The helper never falls back to "string checks only": if Landlock cannot be
+// applied, Info.Available is false and the tool layer refuses every call with
+// a named error.
+package sandbox
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/landlock-lsm/go-landlock/landlock"
+	"golang.org/x/sys/unix"
+)
+
+// Info is the applied sandbox state.
+type Info struct {
+	ABI           int
+	Available     bool
+	NetworkDenied bool
+	NetworkNote   string
+	ErrCode       string
+	Detail        string
+}
+
+// Options configures the ruleset.
+type Options struct {
+	Root        string
+	StateDir    string
+	StateTmp    string
+	Home        string
+	DenyNetwork bool
+}
+
+// DetectABI queries the kernel without creating a ruleset.
+func DetectABI() (int, error) {
+	r1, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, 0, 0, 1)
+	if errno != 0 {
+		return 0, fmt.Errorf("landlock_create_ruleset: %w", errno)
+	}
+	return int(r1), nil
+}
+
+func configForABI(abi int) landlock.Config {
+	switch {
+	case abi >= 11:
+		return landlock.V11
+	case abi == 10:
+		return landlock.V10
+	case abi == 9:
+		return landlock.V9
+	case abi == 8:
+		return landlock.V8
+	case abi == 7:
+		return landlock.V7
+	case abi == 6:
+		return landlock.V6
+	case abi == 5:
+		return landlock.V5
+	case abi == 4:
+		return landlock.V4
+	case abi == 3:
+		return landlock.V3
+	case abi == 2:
+		return landlock.V2
+	default:
+		return landlock.V1
+	}
+}
+
+// Apply installs the filesystem rules and, when requested, denies TCP (and,
+// on ABI >= 10, UDP) network access.
+func Apply(opts Options) Info {
+	abi, err := DetectABI()
+	info := Info{ABI: abi}
+	if err != nil {
+		info.ErrCode = "landlock_unavailable"
+		info.Detail = err.Error()
+		return info
+	}
+	if abi < 1 {
+		info.ErrCode = "landlock_abi_too_low"
+		info.Detail = "kernel Landlock ABI is 0"
+		return info
+	}
+
+	rules := []landlock.Rule{
+		landlock.RWDirs(opts.Root, opts.StateDir, opts.StateTmp),
+		landlock.RODirs("/usr", "/bin", "/sbin", "/lib", "/lib64", "/usr/local").IgnoreIfMissing(),
+		landlock.RODirs("/proc").IgnoreIfMissing(),
+		landlock.RODirs("/dev").IgnoreIfMissing(),
+		landlock.RWFiles("/dev/null", "/dev/zero", "/dev/urandom", "/dev/random").IgnoreIfMissing(),
+		landlock.ROFiles(
+			"/etc/ld.so.cache",
+			"/etc/ld.so.conf",
+			"/etc/localtime",
+			"/etc/nsswitch.conf",
+			"/etc/passwd",
+			"/etc/group",
+			"/etc/hosts",
+			"/etc/resolv.conf",
+			"/etc/environment",
+			"/etc/profile",
+			"/etc/bash.bashrc",
+			"/etc/gitconfig",
+			"/etc/ca-certificates.conf",
+		).IgnoreIfMissing(),
+		landlock.RODirs(
+			"/etc/ssl",
+			"/etc/ca-certificates",
+			"/etc/ld.so.conf.d",
+			"/etc/profile.d",
+		).IgnoreIfMissing(),
+	}
+	if opts.Home != "" {
+		homeRules := []landlock.Rule{
+			landlock.RODirs(filepath.Join(opts.Home, ".local", "bin")).IgnoreIfMissing(),
+			landlock.RODirs(filepath.Join(opts.Home, ".config", "git")).IgnoreIfMissing(),
+			landlock.ROFiles(filepath.Join(opts.Home, ".gitconfig")).IgnoreIfMissing(),
+		}
+		rules = append(rules, homeRules...)
+	}
+
+	if err := configForABI(abi).RestrictPaths(rules...); err != nil {
+		info.ErrCode = "landlock_unavailable"
+		info.Detail = err.Error()
+		return info
+	}
+	info.Available = true
+
+	if !opts.DenyNetwork {
+		info.NetworkNote = "disabled by flag"
+		return info
+	}
+	if abi < 4 {
+		info.NetworkNote = "landlock ABI < 4; filesystem only"
+		return info
+	}
+	if abi >= 10 {
+		err = landlock.V10.RestrictNet()
+	} else {
+		err = landlock.V4.RestrictNet()
+	}
+	if err != nil {
+		info.NetworkNote = "network deny failed: " + err.Error()
+		return info
+	}
+	info.NetworkDenied = true
+	return info
+}
+
+// HomeDir is a small helper for callers that want to build Options.Home.
+func HomeDir() string {
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
+	}
+	return ""
+}

@@ -89,7 +89,7 @@ class _FakeConnection:
         return _FakeSFTP(self._attrs, self._stat_exc)
 
     async def run(self, command: str, check: bool = False):
-        if command.startswith("command -v "):
+        if "command -v " in command:
             return _FakeProcess(self._helper_exit, self._helper_stdout)
         return _FakeProcess(0, self._version_stdout)
 

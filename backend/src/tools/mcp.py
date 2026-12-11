@@ -29,6 +29,7 @@ async def build_mcp_tool_callables(
     session_id: str = "",
     cleanup_clients: list | None = None,
     allowed_tool_names: list[str] | None = None,
+    user_id: str = "",
 ) -> list:
     """Build MAF callables for an MCP tool.
 
@@ -52,13 +53,26 @@ async def build_mcp_tool_callables(
 
     config = tool.config or {}
     if config.get("connection_id") and not config.get("mcp_server_id"):
-        # Issue #692 — a workspace connection is bound to the session, but the
-        # SSH execution plane ships in a later child issue.  Return no
-        # callables instead of warning about a missing MCP server.
-        logger.debug(
-            "Workspace connection tool %s has no execution plane yet", tool.id
+        # Issue #693 — a workspace connection is bound to the session.  The
+        # execution plane is opt-in and default-off; when enabled, build one
+        # ssh-stdio MCP tool for the helper, otherwise return no callables
+        # instead of warning about a missing MCP server.
+        from ..core.config import settings
+
+        if not settings.WORKSPACE_REMOTE_EXECUTION_ENABLED:
+            logger.debug(
+                "Workspace execution plane is disabled; tool %s stays idle", tool.id
+            )
+            return []
+        from .workspace import build_workspace_mcp_tool
+
+        return await build_workspace_mcp_tool(
+            db,
+            tool,
+            tenant_id,
+            user_id=user_id,
+            cleanup_clients=cleanup_clients,
         )
-        return []
 
     mcp_server_id = config.get("mcp_server_id")
     if not mcp_server_id:

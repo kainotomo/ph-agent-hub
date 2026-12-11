@@ -90,9 +90,15 @@ Rebinding replaces the previous connection's activation; clearing the binding
 removes it. Temporary (Redis) chats support the same binding in their session
 blob and carry it through finalization to a permanent session.
 
-Because the execution plane is not wired yet, the runner deliberately returns
-no callables for a workspace tool row (a debug log, not an error). This keeps
-the binding ready for the helper child without exposing a half-built tool.
+The execution plane is **opt-in and default-off**.  When
+`WORKSPACE_REMOTE_EXECUTION_ENABLED=true`, the runner builds one
+`MCPStdioTool` per bound connection and launches
+`ssh <host> -- phub-remote mcp`; when it is false (the default) the managed
+row yields no callables.  Auto-select force-retains the already-connected
+workspace callable so the bound workspace never disappears from the final
+tool pool.  Enabling the flag without the helper installed on the remote
+machine simply leaves the session without workspace tools; the connection
+test is the user-facing diagnostic.
 
 ## 4. Host-key pinning
 
@@ -122,7 +128,7 @@ result. It never returns a stack trace.
 | `host_key` — matches the pin (or was just trusted) | yes |
 | `auth` — caller's key authenticates | yes |
 | `root` — root path exists and is a directory | yes |
-| `helper` — `phub-remote` is on the machine | **no (advisory in #692)** |
+| `helper` — `phub-remote` is on the machine | **no (advisory)** |
 
 Named codes: `connection_disabled`, `credential_missing`,
 `invalid_private_key`, `key_passphrase_required`, `invalid_passphrase`,
@@ -132,8 +138,10 @@ Named codes: `connection_disabled`, `credential_missing`,
 `root_unavailable`, `helper_missing` (warning), `ssh_error`,
 `invalid_host_key_fingerprint`.
 
-The helper is reported as a warning until the helper child ships, because it
-does not exist yet and must not make every connection test fail.
+The helper is reported as a warning so a connection can be prepared before
+the helper is installed; the execution plane reports `helper_missing`/
+`ssh_client_missing` and keeps the session running without workspace tools.
+The probe searches `$HOME/.local/bin` as well as the login PATH.
 
 ## 6. Disable and delete
 
@@ -177,9 +185,15 @@ Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
 - Transport client: `asyncssh` (EPL-2.0) is used unmodified, with its `bcrypt`
   extra so standard `ssh-keygen` OpenSSH keys can be imported. It is declared in
   `backend/requirements.txt` and pinned in `backend/requirements.lock`.
-- No command execution, file tools, git, diff review or approvals yet.
-- The helper presence check is advisory.
+- Execution plane is behind `WORKSPACE_REMOTE_EXECUTION_ENABLED` (default
+  false) and requires `phub-remote` on the target plus `openssh-client` in the
+  hub image.
+- `search` and `git status`/`git diff` are minimal read-only walking-skeleton
+  tools; the full surface, approvals/audit wiring (#694) and diff review
+  (#695) are follow-ups.
 - Windows/OpenSSH is not implemented.
+- cgroup v2 delegation is not implemented; the helper applies best-effort
+  RLIMITs and the remote OS remains the backstop.
 - No egress allowlist: an authenticated user can ask the hub to connect to any
   host/port. The test endpoint is rate-limited and tenant-scoped; operators
   should run the hub with appropriate network policy.
@@ -211,6 +225,46 @@ Create a Hub connection with:
 
 The public key is mounted into the target's `authorized_keys` automatically.
 The target is reachable only from the `phagent-network`; no host port is
-published. Generated keys are gitignored. The connection test will report
-`helper_missing` in this release, which is expected: handshake, host key,
-authentication and the root directory still succeed.
+published. Generated keys are gitignored.
+
+Install the helper into the target for the end-to-end path:
+
+```bash
+cd remote
+CGO_ENABLED=0 go build -o dist/phub-remote-linux-amd64 ./cmd/phub-remote
+docker cp dist/phub-remote-linux-amd64 phagent-hub-ssh-target-1:/tmp/phub-remote
+docker exec -u dev phagent-hub-ssh-target-1 sh -c   'chmod 0755 /tmp/phub-remote && /tmp/phub-remote install --prefix ~/.local/bin'
+```
+
+The connection test then reports the helper version.  The complete gate
+(install/uninstall, no listener, escape suite, cancellation, persistence) is
+documented in `remote-workspaces-gate.md`.
+
+## 10. `phub-remote` helper (Issue #693)
+
+A single static Linux binary (linux/amd64 and linux/arm64) launched over SSH
+stdio.  It is **not** bundled in the hub image; install it on the remote
+machine from a checksummed release artifact (`remote/scripts/install.sh`) or
+from a locally built binary (`phub-remote install`).  It never listens, never
+runs a daemon and never needs root.
+
+- **Protocol:** MCP over stdio; `serverInfo` carries name/version and the
+  `phub-remote/1` capability; an unknown `--hub-protocol` is refused with
+  JSON-RPC `-32010 unsupported_hub_protocol`.
+- **Tools:** `exec`, `read_file`, `write_file`, `search`, `git_status`,
+  `git_diff`, `run_start`, `run_output`, `run_cancel`, `state_reset`.  The
+  hub exposes them with the `workspace_` prefix.
+- **Confinement:** Landlock ruleset applied before any tool (root RW, system
+  dirs read/exec, minimal `/etc`, `/proc`, `/dev`) plus rooted `openat2` opens
+  (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`).  If Landlock cannot be applied,
+  every tool returns `landlock_unavailable`; there is no silent fallback.
+- **Exec/state:** one process group per call, rlimits via the wrapper shell,
+  combined output, progress notifications, `run_*` handles for work beyond the
+  180 s MCP timeout, cwd + exported env in a `0600` state file under
+  `~/.local/state/ph-agent-hub/` (per connection *and* hub user), `state_reset`
+  clears it.
+- **Packaging:** `CGO_ENABLED=0`, `-trimpath`; CI builds both arches and
+  publishes `SHA256SUMS` + GitHub build-provenance attestation; `install` /
+  `uninstall` are user-local and state removal is opt-in.
+
+See `remote/README.md` for the full contract and limitations.

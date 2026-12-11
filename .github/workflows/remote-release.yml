@@ -1,0 +1,66 @@
+# =============================================================================
+# PH Agent Hub — phub-remote release artifacts (Issue #693)
+# =============================================================================
+# Builds the static linux/amd64 + linux/arm64 helper on a version tag, publishes
+# SHA256SUMS and a GitHub build-provenance attestation, and attaches the files
+# to the release.  The hub image does NOT bundle the helper.
+# =============================================================================
+
+name: Remote Helper Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    name: Build and publish phub-remote
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: remote/go.mod
+          cache-dependency-path: remote/go.sum
+
+      - name: Build both architectures
+        working-directory: remote
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME}"
+          for arch in amd64 arm64; do
+            GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -X github.com/kainotomo/ph-agent-hub/remote/internal/version.Version=${VERSION}" \
+              -o "dist/phub-remote-linux-${arch}" ./cmd/phub-remote
+          done
+          (cd dist && sha256sum phub-remote-linux-amd64 phub-remote-linux-arm64 > SHA256SUMS)
+          cat dist/SHA256SUMS
+          file dist/phub-remote-linux-*
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: remote/dist/phub-remote-linux-*
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            remote/dist/phub-remote-linux-amd64
+            remote/dist/phub-remote-linux-arm64
+            remote/dist/SHA256SUMS
+          generate_release_notes: false

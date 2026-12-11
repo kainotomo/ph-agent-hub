@@ -325,3 +325,73 @@ jobs:
         run: |
           cd backend
           pytest tests/ -m "e2e" -v
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Remote helper (phub-remote, Issue #693)
+  # ──────────────────────────────────────────────────────────────────────────
+  remote-tests:
+    name: Remote Helper Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: remote/go.mod
+          cache-dependency-path: remote/go.sum
+
+      - name: Check formatting
+        working-directory: remote
+        run: test -z "$(gofmt -l ./cmd ./internal ./e2e)"
+
+      - name: Vet
+        working-directory: remote
+        run: go vet -tags=e2e ./...
+
+      - name: Unit and escape tests
+        working-directory: remote
+        run: go test -race ./...
+
+  remote-build:
+    name: Remote Helper Build (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: remote/go.mod
+          cache-dependency-path: remote/go.sum
+
+      - name: Build static binary
+        working-directory: remote
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dist
+          go build -trimpath \
+            -ldflags "-s -w -X github.com/kainotomo/ph-agent-hub/remote/internal/version.Version=${GITHUB_REF_NAME}" \
+            -o "dist/phub-remote-linux-${{ matrix.arch }}" ./cmd/phub-remote
+          (cd dist && sha256sum "phub-remote-linux-${{ matrix.arch }}" > "phub-remote-linux-${{ matrix.arch }}.sha256")
+          file "dist/phub-remote-linux-${{ matrix.arch }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phub-remote-linux-${{ matrix.arch }}
+          path: |
+            remote/dist/phub-remote-linux-${{ matrix.arch }}
+            remote/dist/phub-remote-linux-${{ matrix.arch }}.sha256
+          retention-days: 14

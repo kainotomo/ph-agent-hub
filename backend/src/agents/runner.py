@@ -2963,14 +2963,29 @@ async def _resolve_tool_callables(
 
     for item in callables[:]:  # iterate over a copy so we can remove items
         if isinstance(item, _MCP_TYPES):
+            # Issue #693 — a workspace callable retained from the manual pool
+            # is already connected and registered for cleanup.
+            if item in cleanup_clients:
+                continue
             try:
                 await item.connect()
                 cleanup_clients.append(item)
+                _extra_cleanup = getattr(item, "_phub_cleanup", None)
+                if _extra_cleanup is not None:
+                    cleanup_clients.append(_extra_cleanup)
                 # Issue #651 — MCP exposes no ``.func`` until it is connected,
                 # so its FunctionTools are wrapped here, before the agent run.
                 _wrap_mcp_tool_output(item, context_length=context_length)
                 logger.info("Connected MCP tool '%s'", getattr(item, "name", "unknown"))
             except Exception:
+                _extra_cleanup = getattr(item, "_phub_cleanup", None)
+                if _extra_cleanup is not None:
+                    try:
+                        await _extra_cleanup.close()
+                    except Exception:
+                        logger.debug(
+                            "Failed to clean workspace temp files", exc_info=True
+                        )
                 logger.warning(
                     "Failed to connect MCP tool '%s'; removing from agent tools",
                     getattr(item, "name", "unknown"),
@@ -3425,6 +3440,22 @@ async def _auto_select_tools(
         )
         callables.extend(tc)
 
+    # Issue #693 — a bound workspace tool is not in the auto-select candidate
+    # pool (the managed Tool row is not public/group-visible), so retain the
+    # already-connected callable instead of dropping it from the final pool.
+    workspace_connection_id = session_data.get("workspace_connection_id")
+    if workspace_connection_id:
+        for candidate in current_callables:
+            if getattr(candidate, "_phub_workspace_connection_id", None) != workspace_connection_id:
+                continue
+            if candidate not in callables:
+                callables.append(candidate)
+                logger.info(
+                    "Retained bound workspace tool for connection %s",
+                    workspace_connection_id,
+                )
+            break
+
     # ── Step 6: Add always-available built-in tools ────────────────────
     # file_list and memory tools (same logic as _resolve_tool_callables)
     try:
@@ -3465,14 +3496,29 @@ async def _auto_select_tools(
 
     for item in callables[:]:
         if isinstance(item, _MCP_TYPES):
+            # Issue #693 — a workspace callable retained from the manual pool
+            # is already connected and registered for cleanup.
+            if item in cleanup_clients:
+                continue
             try:
                 await item.connect()
                 cleanup_clients.append(item)
+                _extra_cleanup = getattr(item, "_phub_cleanup", None)
+                if _extra_cleanup is not None:
+                    cleanup_clients.append(_extra_cleanup)
                 # Issue #651 — wrap the MCP-discovered FunctionTools before
                 # the agent run can invoke them.
                 _wrap_mcp_tool_output(item, context_length=context_length)
                 logger.info("Connected MCP tool '%s'", getattr(item, "name", "unknown"))
             except Exception:
+                _extra_cleanup = getattr(item, "_phub_cleanup", None)
+                if _extra_cleanup is not None:
+                    try:
+                        await _extra_cleanup.close()
+                    except Exception:
+                        logger.debug(
+                            "Failed to clean workspace temp files", exc_info=True
+                        )
                 logger.warning(
                     "Failed to connect MCP tool '%s'; removing from agent tools",
                     getattr(item, "name", "unknown"),
@@ -3661,6 +3707,7 @@ async def _build_tool_callables(
             session_id=session_id,
             cleanup_clients=cleanup_clients,
             allowed_tool_names=mcp_allowed_tool_names,
+            user_id=user_id,
         )
     elif tool.type == "a2a":
         from ..tools.a2a import build_a2a_tool_callables

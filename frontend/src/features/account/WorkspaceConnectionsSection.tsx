@@ -529,7 +529,7 @@ function TestModal({
               type="warning"
               showIcon
               message="Remote helper not installed"
-              description="The connection is reachable, but the phub-remote helper is not on the machine yet. It ships with a later release; execution is not available in this version."
+              description="The connection is reachable, but the phub-remote helper is not on the machine yet. Install it under ~/.local/bin (remote/scripts/install.sh or `phub-remote install`) before using remote execution."
             />
           )}
           {connection.host_key_fingerprint || result.observed_fingerprint ? (

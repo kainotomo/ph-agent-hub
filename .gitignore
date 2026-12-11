@@ -49,3 +49,10 @@ Thumbs.db
 # --- Remote-workspace test fixture (Issue #692) ---
 # Generated test SSH keys must never be committed.
 /infrastructure/ssh-test/keys/
+
+# --- Remote helper build artifacts (Issue #693) ---
+/remote/bin/
+/remote/dist/
+/remote/coverage.out
+/remote/.gocache/
+/remote/.gomodcache/

@@ -43,7 +43,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 \
     libxcomposite1 libxdamage1 libxrandr2 libgbm1 libasound2 \
     libatspi2.0-0 libx11-6 libx11-xcb1 libxcb1 libxfixes3 libxext6 \
-    coreutils \
+    coreutils openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy only installed packages from builder (avoids build tools in final image)

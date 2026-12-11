@@ -2,7 +2,8 @@
 # Development/test only — disposable SSH target for remote-workspace tests.
 # Never build or ship this in production.
 # =============================================================================
-FROM debian:bookworm-slim
+ARG BASE_IMAGE=debian:bookworm-slim
+FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -11,8 +12,10 @@ RUN apt-get update \
         bash \
         diffutils \
         git \
+        iproute2 \
         netcat-openbsd \
         openssh-server \
+        procps \
         python3 \
     && rm -rf /var/lib/apt/lists/*
 

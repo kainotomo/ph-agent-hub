@@ -1,0 +1,187 @@
+# phub-remote — remote workspace helper (Issue #693)
+
+`phub-remote` is the first-party execution plane for a PH Agent Hub remote
+workspace. It is one static Linux binary, launched **only** as
+`ssh <host> -- phub-remote mcp`; it has no listener, no daemon, no service
+unit and needs no root.
+
+This walking skeleton is the validation gate for epic #688. It proves the five
+must criteria before the rest of the epic commits to the design. It stays
+behind `WORKSPACE_REMOTE_EXECUTION_ENABLED=false` in the hub.
+
+## Bootstrap decision
+
+The helper is **not bundled in the backend image**. It is published as a
+checksummed Linux release artifact and installed on the remote machine by the
+SSH user:
+
+- `remote/scripts/install.sh` downloads `phub-remote-linux-<arch>` and
+  `SHA256SUMS`, verifies the checksum, then runs `phub-remote install`.
+- `phub-remote install` copies the running binary to `~/.local/bin` (or
+  `--prefix`) atomically and writes a `0600` receipt under
+  `~/.local/state/ph-agent-hub/install.json`.
+- `phub-remote uninstall` removes only the receipt-matching binary;
+  `--purge-state` also removes the helper state directory (opt-in), and
+  `--force` allows removing a binary whose checksum changed.
+- The hub image only gains `openssh-client`.  CI publishes
+  `SHA256SUMS` plus GitHub build-provenance attestation; a project signing key
+  (e.g. minisign) is a follow-up, not part of this gate.
+
+## Build and test
+
+```bash
+cd remote
+make build          # CGO_ENABLED=0 static binary at bin/phub-remote
+make test           # go test ./...
+make race           # go test -race ./...
+make vet
+make e2e            # SSH/stdio gate tests (require env; skip otherwise)
+make dist           # linux/amd64 + linux/arm64 + SHA256SUMS
+```
+
+Go 1.27+ is required (`os.Root` and the MCP Go SDK).  No Go runtime is needed
+on the remote machine.
+
+## CLI
+
+```
+phub-remote mcp --root <abs> --connection-id <id> [flags]
+phub-remote install [--prefix ~/.local/bin] [--add-to-path]
+phub-remote uninstall [--purge-state] [--force]
+phub-remote --version
+```
+
+`mcp` flags:
+
+| Flag | Meaning |
+|---|---|
+| `--root` | Absolute connection root; required |
+| `--connection-id` | Opaque connection id; required |
+| `--state-key` | Per-connection/user state key (the hub passes a hash); default `default` |
+| `--state-dir` | State directory; default `~/.local/state/ph-agent-hub` (or `XDG_STATE_HOME`) |
+| `--hub-protocol` | Hub capability; default `phub-remote/1` |
+| `--allow-network` | Skip the Landlock network deny (default denies on ABI ≥4) |
+| `--max-cpu-seconds`, `--max-file-size-mb`, `--max-open-files`, `--max-processes`, `--max-address-space-mb` | Best-effort child rlimits |
+| `--debug` | Debug logging to stderr |
+
+`--version` prints `phub-remote <semver>` on the first line, then the protocol
+and detected Landlock ABI. The hub's connection probe reads the first line.
+
+## MCP protocol
+
+- stdio, newline-delimited JSON-RPC through the official Go SDK.
+- `initialize` returns `serverInfo={name:"phub-remote",version}` and
+  capabilities `tools` plus the `phub-remote/1` extension/experimental entry
+  (`protocol`, `landlock_abi`, `network_denied`, `state_persistent`, `tools`).
+- The first request may be `initialize` (MCP ≤2025-11-25 clients, including
+  the hub's Python client) or `server/discover` (2026-07-28 clients). Any other
+  first method is refused with `invalid_request`.
+- An unknown `--hub-protocol` is refused before the MCP session starts with
+  JSON-RPC `-32010 unsupported_hub_protocol` (exit code 3).
+- Progress uses `notifications/progress` when the client supplies a token;
+  cancellation is the request context (the Go SDK converts
+  `notifications/cancelled`), and `run_cancel` covers work that outlives the
+  request.
+
+## Tools
+
+Paths in file/search/git tools are **relative to the root**. Absolute paths and
+`..` are refused before any filesystem call; symlinks are refused by
+`RESOLVE_NO_SYMLINKS` at open time.
+
+| Tool | Purpose |
+|---|---|
+| `exec` | Shell command; combined stdout/stderr, exit code, persistent cwd/env |
+| `read_file` | UTF-8 text with line offset/limit |
+| `write_file` | Atomic write (temp file + rename), optional parent creation |
+| `search` | RE2 line search under a relative directory, bounded results |
+| `git_status` | `git status --porcelain=v1` in the root (read-only) |
+| `git_diff` | `git diff` (or `--cached`) in the root (read-only) |
+| `run_start` | Background command; returns `handle`, `pid`, `pgid` |
+| `run_output` | Offset-based output read with optional wait |
+| `run_cancel` | Kill the run's process group and return the terminal status |
+| `state_reset` | Clear cwd/env back to the root |
+
+`exec` defaults to a 60 s timeout (max 600 s). For work beyond the hub's 180 s
+MCP request timeout use `run_start`/`run_output`. A run started in the
+background uses `context.Background()` with its own timeout, so returning
+`run_start` does not cancel it. Closing stdin (SSH channel close), SIGTERM or
+SIGHUP kills every run's process group.
+
+Tool errors are `CallToolResult{isError:true}` with a one-line JSON
+`{"code":...,"message":...}`; command exit codes are normal results with
+`exit_code`. Named codes include:
+
+`path_traversal`, `absolute_path_not_allowed`, `symlink_not_allowed`,
+`path_not_found`, `path_not_allowed`, `path_permission_denied`,
+`not_a_regular_file`, `not_a_text_file`, `content_too_large`,
+`cwd_unavailable`, `root_unavailable`, `landlock_unavailable`,
+`landlock_abi_too_low`, `unsupported_hub_protocol`, `invalid_initialize`,
+`exec_failed`, `process_start_failed`, `timeout`, `cancelled`, `run_not_found`,
+`too_many_runs`, `state_error`, `git_unavailable`, `install_permission_denied`,
+`install_receipt_mismatch`.
+
+## Confinement
+
+Before any tool runs, the helper applies a Landlock ruleset:
+
+- **RW:** the connection root, the state directory and its tmp directory.
+- **RO/exec:** existing `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`,
+  `/usr/local`; `$HOME/.local/bin`, `$HOME/.gitconfig`, `$HOME/.config/git`.
+- **RO:** minimal `/etc` files/dirs (`ld.so*`, passwd/group, hosts,
+  resolv.conf, nsswitch.conf, ssl, ca-certificates, gitconfig, profile*,
+  environment), `/proc`, `/dev`.
+- **RW files:** `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`.
+- **Network:** TCP bind/connect denied on ABI ≥4 (UDP as well on ABI ≥10);
+  `--allow-network` opts out. Below ABI 4 the helper reports
+  `network: not_restricted` in the capability.
+
+The highest Landlock ABI supported by the kernel is used for path rules, with a
+floor of ABI 1 (Linux 5.13). If Landlock cannot be applied, the helper keeps
+serving MCP but **every tool returns `landlock_unavailable`**; there is no
+string-check fallback. The helper also sets `PR_SET_NO_NEW_PRIVS` via the
+Landlock library.
+
+File tools additionally open every path with
+`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` from an `O_PATH` root fd;
+directory creation and atomic renames use dirfd-relative `mkdirat`/`renameat`.
+This refuses `../`, absolute paths, symlink components and symlink/TOCTOU
+swaps at open time rather than relying on string checks.
+
+## Exec and state
+
+Each command runs under `/bin/sh -c` with a wrapper that applies best-effort
+`ulimit -t/-f/-n/-u/-v`, changes to the stored/validated cwd, runs
+`eval "$PHUB_COMMAND"` and on exit writes `pwd` + `env -0` to a private fd.
+The helper parses that dump and saves only user-exported variables:
+
+- `~/.local/state/ph-agent-hub/state-<key>.json`, mode `0600`, directory
+  `0700`; atomic write + `flock`.
+- Reserved names (`PHUB_*`, `SSH_*`, `HOME`, `PATH` handling, `PWD`, …) and
+  secret-looking names (`*secret*`, `*token*`, `*passw*`, `*api_key*`, …) are
+  not persisted. State is capped at 128 vars / 32 KiB per value / 64 KiB.
+- A corrupt, oversized or root-escaping state is reset to the root.
+- `run_start`/`run_output` output is kept in a 4 MiB ring with absolute
+  offsets; evicted bytes are flagged with `dropped`.
+- `state_reset` clears cwd/env.
+
+The wrapper's EXIT trap is bypassed by a command that uses `exec`; in that case
+no state is captured (documented, not an error).
+
+## Limitations (walking skeleton)
+
+- `search` and `git` are minimal read-only tools; the full surface, approvals
+  and audit wiring (#694), and diff review (#695) are follow-ups.
+- cgroup v2 delegation is not implemented; rlimits are best-effort and the
+  remote OS is the backstop.
+- No PTY/interactive applications; no Windows build; no multiple roots.
+- Shared SSH accounts still share the remote filesystem; cwd/env state is
+  isolated per hub user via `--state-key`.
+- No local audit log; the hub's audit write (#694) is authoritative.
+
+## Validation gate
+
+See `docs/remote-workspaces-gate.md` for the rerunnable five-must checklist and
+`remote/scripts/gate.sh`, which builds the helper, runs the Go suite, starts a
+disposable Ubuntu 24.04 target, and records the transcript. The gate result
+(five musts, kernel/Landlock ABI, limitations) is posted on issue #693.

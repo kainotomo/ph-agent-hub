@@ -25,6 +25,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the existing run registry. **No remote execution is wired in this release** —
   the execution helper, approvals, audit and diff review are later children of
   #688. Docs: `docs/remote-workspaces.md`.
+- **phub-remote walking skeleton + validation gate (Issue #693)** — a
+  first-party static Linux helper (`remote/`) that runs as
+  `ssh <host> -- phub-remote mcp`: MCP over stdio, Landlock + rooted
+  `openat2` confinement, `exec`/`read_file`/`write_file`/`search`/
+  `git_status`/`git_diff`, progress and process-group cancellation,
+  `run_start`/`run_output`/`run_cancel` handles, and a `0600` persistent
+  cwd/env state file. Hub integration is behind the new default-off
+  `WORKSPACE_REMOTE_EXECUTION_ENABLED` flag and builds one `MCPStdioTool` per
+  bound session; auto-select force-retains it. The backend image gains
+  `openssh-client`; the helper itself is a checksummed release artifact, not
+  bundled. CI builds linux/amd64 + arm64, runs the escape suite and publishes
+  the gate transcript. No production flag is enabled. Docs:
+  `remote/README.md`, `docs/remote-workspaces-gate.md`.
 
 ### Fixed
 

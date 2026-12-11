@@ -2451,6 +2451,7 @@ export const ChatWindow = React.memo(function ChatWindow({
               setPendWorkspaceId(id);
               setPendWorkspaceName(name);
             }}
+            compact
           />
           <PromptLibrary
             onUse={(resolvedText) => setInputValue(resolvedText)}

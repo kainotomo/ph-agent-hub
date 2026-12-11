@@ -33,6 +33,8 @@ interface WorkspaceSelectorProps {
   ) => void;
   /** Called after a persisted-session binding succeeds. */
   onBound?: (id: string | null, name: string | null) => void;
+  /** Compact toolbar variant: no label, no tag, icon-only manage button. */
+  compact?: boolean;
 }
 
 export function WorkspaceSelector({
@@ -43,6 +45,7 @@ export function WorkspaceSelector({
   pendingWorkspaceId = null,
   onPendingWorkspaceChange,
   onBound,
+  compact = false,
 }: WorkspaceSelectorProps) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -80,6 +83,11 @@ export function WorkspaceSelector({
     }
     return items;
   }, [connections, selectedId, selectedName]);
+
+  if (compact && !isLoading && connections.length === 0) {
+    // Match SkillSelector: stay out of the toolbar when there is nothing to pick.
+    return null;
+  }
 
   if (!isLoading && connections.length === 0) {
     return (
@@ -136,6 +144,33 @@ export function WorkspaceSelector({
       message.error(text);
     }
   };
+
+  if (compact) {
+    return (
+      <Space.Compact>
+        <Select
+          size="small"
+          style={{ minWidth: 160 }}
+          aria-label="Workspace"
+          value={selectedId ?? undefined}
+          options={options}
+          loading={isLoading}
+          disabled={isLoading}
+          allowClear
+          placeholder="Workspace"
+          onChange={handleChange}
+          notFoundContent={isLoading ? "Loading…" : "No workspaces available"}
+        />
+        <Button
+          size="small"
+          icon={<SettingOutlined />}
+          onClick={() => navigate("/settings#workspaces")}
+          title="Add, test or re-key remote workspaces"
+          aria-label="Manage workspaces"
+        />
+      </Space.Compact>
+    );
+  }
 
   return (
     <div>

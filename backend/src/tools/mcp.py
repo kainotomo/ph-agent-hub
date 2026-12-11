@@ -54,7 +54,7 @@ async def build_mcp_tool_callables(
     config = tool.config or {}
     if config.get("connection_id") and not config.get("mcp_server_id"):
         # Issue #693 — a workspace connection is bound to the session.  The
-        # execution plane is opt-in and default-off; when enabled, build one
+        # execution plane is enabled by default; when enabled, build one
         # ssh-stdio MCP tool for the helper, otherwise return no callables
         # instead of warning about a missing MCP server.
         from ..core.config import settings

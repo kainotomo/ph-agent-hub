@@ -31,12 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `openat2` confinement, `exec`/`read_file`/`write_file`/`search`/
   `git_status`/`git_diff`, progress and process-group cancellation,
   `run_start`/`run_output`/`run_cancel` handles, and a `0600` persistent
-  cwd/env state file. Hub integration is behind the new default-off
-  `WORKSPACE_REMOTE_EXECUTION_ENABLED` flag and builds one `MCPStdioTool` per
-  bound session; auto-select force-retains it. The backend image gains
+  cwd/env state file. Hub integration is enabled by default through
+  `WORKSPACE_REMOTE_EXECUTION_ENABLED` (set it to `false` to disable) and
+  builds one `MCPStdioTool` per bound session; auto-select force-retains it. The backend image gains
   `openssh-client`; the helper itself is a checksummed release artifact, not
   bundled. CI builds linux/amd64 + arm64, runs the escape suite and publishes
-  the gate transcript. No production flag is enabled. Docs:
+  the gate transcript. The execution plane is enabled by default; operators can
+  disable it with `WORKSPACE_REMOTE_EXECUTION_ENABLED=false`. Docs:
   `remote/README.md`, `docs/remote-workspaces-gate.md`.
 
 ### Fixed

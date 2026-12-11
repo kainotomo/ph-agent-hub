@@ -8,9 +8,10 @@
 # executes a remote command itself, never returns key material, and never
 # trusts a model-supplied path.
 #
-# The feature is disabled by default (WORKSPACE_REMOTE_EXECUTION_ENABLED).  If
-# anything is missing (helper, key, pin, ssh client) the session simply has no
-# workspace tools; the connection test remains the user-facing diagnostic.
+# The feature is enabled by default; set WORKSPACE_REMOTE_EXECUTION_ENABLED=false
+# to disable it.  If anything is missing (helper, key, pin, ssh client) the
+# session simply has no workspace tools; the connection test remains the
+# user-facing diagnostic.
 # =============================================================================
 
 from __future__ import annotations

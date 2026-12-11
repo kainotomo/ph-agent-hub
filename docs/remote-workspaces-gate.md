@@ -5,8 +5,9 @@ must criteria on a disposable Linux machine before the rest of the epic commits
 to the design. The gate result (pass/fail per must, kernel/Landlock ABI,
 limitations) is attached to issue #693.
 
-No production feature flag is enabled by this gate: the hub's
-`WORKSPACE_REMOTE_EXECUTION_ENABLED` remains `false` unless a test sets it.
+The hub enables `WORKSPACE_REMOTE_EXECUTION_ENABLED` by default. The gate does
+not change the configured value; set it to `false` to disable the execution
+plane. The gate tests themselves only set it in-process.
 
 ## What the gate proves
 
@@ -98,7 +99,7 @@ End-to-end — hub MCPStdioTool: PASS/FAIL  evidence: <pytest test name/result>
 
 Limitations: <cgroup v2 not delegated; search/git minimal; approvals/audit #694;
 diff review #695; Windows deferred; network deny default; shared SSH account ...>
-Production flag: WORKSPACE_REMOTE_EXECUTION_ENABLED=false (unchanged)
+Production flag: WORKSPACE_REMOTE_EXECUTION_ENABLED=<configured value>
 ```
 
 Write the result to `remote/dist/gate-result.md` (gitignored) and post it:

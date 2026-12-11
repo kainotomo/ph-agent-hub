@@ -270,13 +270,13 @@ class Settings(BaseSettings):
     """Rate limit for workspace connection tests."""
 
     # --- Remote Workspaces — execution plane (Issue #693) ---
-    WORKSPACE_REMOTE_EXECUTION_ENABLED: bool = False
+    WORKSPACE_REMOTE_EXECUTION_ENABLED: bool = True
     """When True, a session bound to a workspace connection builds the
-    ``phub-remote`` MCP tool over SSH stdio.  Disabled by default: the walking
-    skeleton is a validation gate, not a production migration.  Enabling it
-    without the helper and ``openssh-client`` on the hub simply leaves the
-    session without workspace tools (the connection test reports
-    ``helper_missing``)."""
+    ``phub-remote`` MCP tool over SSH stdio.  Enabled by default; set it to
+    ``false`` to disable the execution plane without a code change.  A missing
+    helper, key, pin or hub ``openssh-client`` only leaves that session without
+    workspace tools (the connection test reports ``helper_missing``); it never
+    breaks the chat turn."""
 
     WORKSPACE_HELPER_PROTOCOL: str = "phub-remote/1"
     """Hub/helper protocol capability passed to ``phub-remote mcp``.  The

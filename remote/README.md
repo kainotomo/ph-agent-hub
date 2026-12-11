@@ -6,8 +6,9 @@ workspace. It is one static Linux binary, launched **only** as
 unit and needs no root.
 
 This walking skeleton is the validation gate for epic #688. It proves the five
-must criteria before the rest of the epic commits to the design. It stays
-behind `WORKSPACE_REMOTE_EXECUTION_ENABLED=false` in the hub.
+must criteria before the rest of the epic commits to the design. The hub
+enables the execution plane by default; set
+`WORKSPACE_REMOTE_EXECUTION_ENABLED=false` to disable it.
 
 ## Bootstrap decision
 

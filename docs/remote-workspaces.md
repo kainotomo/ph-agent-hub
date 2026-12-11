@@ -90,10 +90,10 @@ Rebinding replaces the previous connection's activation; clearing the binding
 removes it. Temporary (Redis) chats support the same binding in their session
 blob and carry it through finalization to a permanent session.
 
-The execution plane is **opt-in and default-off**.  When
-`WORKSPACE_REMOTE_EXECUTION_ENABLED=true`, the runner builds one
+The execution plane is **enabled by default**; set
+`WORKSPACE_REMOTE_EXECUTION_ENABLED=false` to disable it.  When enabled, the runner builds one
 `MCPStdioTool` per bound connection and launches
-`ssh <host> -- phub-remote mcp`; when it is false (the default) the managed
+`ssh <host> -- phub-remote mcp`; when it is false the managed
 row yields no callables.  Auto-select force-retains the already-connected
 workspace callable so the bound workspace never disappears from the final
 tool pool.  Enabling the flag without the helper installed on the remote
@@ -185,9 +185,9 @@ Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
 - Transport client: `asyncssh` (EPL-2.0) is used unmodified, with its `bcrypt`
   extra so standard `ssh-keygen` OpenSSH keys can be imported. It is declared in
   `backend/requirements.txt` and pinned in `backend/requirements.lock`.
-- Execution plane is behind `WORKSPACE_REMOTE_EXECUTION_ENABLED` (default
-  false) and requires `phub-remote` on the target plus `openssh-client` in the
-  hub image.
+- Execution plane is controlled by `WORKSPACE_REMOTE_EXECUTION_ENABLED`
+  (default true; set false to disable) and requires `phub-remote` on the target
+  plus `openssh-client` in the hub image.
 - `search` and `git status`/`git diff` are minimal read-only walking-skeleton
   tools; the full surface, approvals/audit wiring (#694) and diff review
   (#695) are follow-ups.

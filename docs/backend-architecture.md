@@ -592,10 +592,10 @@ PUT    /chat/session/:id/workspace
 encrypted keys, the one managed `type="mcp"` Tool row per connection, and the
 session binding. `services/workspace_ssh.py` pins the host key explicitly,
 authenticates with the caller's key, checks the root directory and probes for
-`phub-remote`. The execution plane (Issue #693) is opt-in and default-off:
-when `WORKSPACE_REMOTE_EXECUTION_ENABLED=true`, `tools/workspace.py` builds one
-ssh-stdio `MCPStdioTool` per bound connection, and `tools/mcp.py` returns no
-callables when the flag is false. Auto-select force-retains the already-built
+`phub-remote`. The execution plane (Issue #693) is enabled by default
+(`WORKSPACE_REMOTE_EXECUTION_ENABLED=true`; set false to disable):
+`tools/workspace.py` builds one ssh-stdio `MCPStdioTool` per bound connection,
+and `tools/mcp.py` returns no callables when the flag is false. Auto-select force-retains the already-built
 workspace callable so the binding survives the shortlist. The hub image ships
 `openssh-client`; the helper itself is installed on the remote machine and is
 never bundled in the image.

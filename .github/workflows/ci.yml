@@ -128,9 +128,9 @@ jobs:
           ENCRYPTION_KEY: ${{ steps.gen-key.outputs.fernet }}
         run: |
           cd backend
+          # Serial on purpose: xdist workers share one MariaDB and the
+          # concurrent writes produce 1205/1213 lock failures (#698).
           pytest tests/ \
-            -n auto \
-            --dist loadscope \
             --durations=15 \
             -m "not e2e and not slow" \
             --ignore=tests/test_migrations.py \
@@ -231,7 +231,8 @@ jobs:
           ENCRYPTION_KEY: ${{ steps.gen-key.outputs.fernet }}
         run: |
           cd backend
-          pytest tests/ -n auto --dist loadscope --durations=15 -m "security or tenant_isolation or regression" -v
+          # Serial on purpose: see the Tier 1 note above (#698).
+          pytest tests/ --durations=15 -m "security or tenant_isolation or regression" -v
 
   # ──────────────────────────────────────────────────────────────────────────
   # Frontend: install deps → type-check → build

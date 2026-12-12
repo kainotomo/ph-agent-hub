@@ -75,7 +75,7 @@ vi.mock("../hooks/useStream", () => ({
       return Promise.resolve();
     },
     stopStream: vi.fn(),
-    startRegenerateStream: vi.fn(),
+    startRegenerateStream: mockStartRegenerateStream,
     startEditStream: vi.fn(),
     startReconnect: mockStartReconnect,
     resetStream: mockResetStream,
@@ -100,6 +100,7 @@ vi.mock("../services/chat", () => ({
 const mockApi = vi.hoisted(() => vi.fn());
 const mockGetStreamStatus = vi.hoisted(() => vi.fn());
 const mockStartReconnect = vi.hoisted(() => vi.fn());
+const mockStartRegenerateStream = vi.hoisted(() => vi.fn());
 const mockResetStream = vi.hoisted(() => vi.fn());
 const mockListMessages = vi.hoisted(() => vi.fn());
 const mockGetRunState = vi.hoisted(() => vi.fn());
@@ -1629,6 +1630,88 @@ describe("ChatWindow — finished run settles the visible turn (Issue #616)", ()
 
     expect(await screen.findByTestId("approval-card")).toHaveTextContent(
       "rm -f approval-demo.txt",
+    );
+  });
+
+  it("uses the message regenerate path and shows the card from the Generation stopped Retry", async () => {
+    mockListMessages.mockResolvedValue({
+      items: [
+        {
+          id: "user-1",
+          sender: "user",
+          content: [{ type: "text", text: "delete the file" }],
+          created_at: "2026-12-12T00:00:00Z",
+        },
+        {
+          id: "assistant-1",
+          sender: "assistant",
+          content: [{ type: "text", text: "I need approval" }],
+          created_at: "2026-12-12T00:00:01Z",
+        },
+      ],
+      has_more: false,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(tree(client, 0.1));
+    await settle();
+
+    const handlers = await startStreaming(client, rerender);
+    await act(async () => {
+      handlers.onRunTerminal({
+        session_id: "test-session-1",
+        outcome: "cancelled",
+        persisted: true,
+        message_id: "assistant-1",
+      });
+    });
+    mockStreamState.streaming = false;
+    rerender(tree(client, 0.1));
+    await settle();
+
+    mockGetPendingApprovals.mockResolvedValue({
+      items: [
+        {
+          request_id: "req-banner-retry",
+          run_id: "run-banner-retry",
+          session_id: "test-session-1",
+          tool_name: "workspace_exec",
+          remote_tool: "exec",
+          command: "rm -f banner-retry.txt",
+          cwd: null,
+          workspace: { id: "conn-1", name: "Dev box" },
+          policy: [{ rule: "rm", match: "rm" }],
+          env_keys: [],
+          created_at: null,
+          expires_at: null,
+        },
+      ],
+      total: 1,
+    });
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /^retry$/i }));
+    await settle();
+
+    // The banner must use the same working path as the message Redo.
+    expect(mockStartRegenerateStream).toHaveBeenCalledTimes(1);
+    expect(mockStartRegenerateStream.mock.calls[0][0]).toBe("test-session-1");
+    expect(mockStartRegenerateStream.mock.calls[0][1]).toBe("assistant-1");
+
+    const retryHandlers = mockStartRegenerateStream.mock.calls[0][2];
+    await act(async () => {
+      retryHandlers.onRunTerminal({
+        session_id: "test-session-1",
+        outcome: "paused",
+        persisted: true,
+        message_id: "msg-paused",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(await screen.findByTestId("approval-card")).toHaveTextContent(
+      "rm -f banner-retry.txt",
     );
   });
 

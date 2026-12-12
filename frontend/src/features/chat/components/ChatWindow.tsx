@@ -1937,7 +1937,7 @@ export const ChatWindow = React.memo(function ChatWindow({
    * Re-submits to the same session with the same content; the optimistic
    * bubble is recreated by the stream's token handler.
    */
-  const handleRetry = useCallback(() => {
+  const handleResendLastTurn = useCallback(() => {
     const last = lastTurnRef.current;
     if (streaming || !sessionId) return;
     // A failure loaded from the server record has no in-memory turn; retry
@@ -2150,6 +2150,7 @@ export const ChatWindow = React.memo(function ChatWindow({
       onFollowUpQuestions?: (questions: string[]) => void;
       onTagsUpdated?: () => void;
       onStreamStart?: () => void;
+      onChatApprovalRequired?: (data: PendingApproval) => void;
       onAutopilotTurnStart?: (data: { turn: number; max_turns: number }) => void;
       onAutopilotTurnComplete?: (data: { turn: number; max_turns: number }) => void;
       onAutopilotComplete?: (data: { summary: string; turn: number }) => void;
@@ -2282,6 +2283,11 @@ export const ChatWindow = React.memo(function ChatWindow({
           maxTurns: data.max_turns,
         }));
       },
+      onChatApprovalRequired: (data: PendingApproval) => {
+        approvalRevisionRef.current += 1;
+        suppressedApprovalRef.current = null;
+        setPendingApproval(data);
+      },
       onMessageComplete: (data: { message_id: string; tokens_in?: number; tokens_out?: number }) => {
         dispatchRunState({ type: "message_complete", messageId: data.message_id });
         if (regeneratingMsgId === messageId) setRegeneratingMsgId(null);
@@ -2311,6 +2317,10 @@ export const ChatWindow = React.memo(function ChatWindow({
           messageId: data.message_id,
           persisted: data.persisted,
         });
+        if (data.outcome === "paused") {
+          void refreshPendingApproval(false);
+          setTimeout(() => void refreshPendingApproval(false), 400);
+        }
       },
       onError: (err: string) => {
         // Issue #634 — a regenerate failure may still have printed text.
@@ -2321,6 +2331,8 @@ export const ChatWindow = React.memo(function ChatWindow({
         message.error(err || "Regenerate failed");
       },
       onClose: () => {
+        void refreshPendingApproval(false);
+        setTimeout(() => void refreshPendingApproval(false), 400);
         dispatchRunState({ type: "stream_closed" });
         if (regeneratingMsgId === messageId) setRegeneratingMsgId(null);
         setPendingUserMessage(null);
@@ -2341,7 +2353,27 @@ export const ChatWindow = React.memo(function ChatWindow({
       },
     };
     startRegenerateStream(sessionId, messageId, regenerateHandlers);
-  }, [streaming, sessionId, startRegenerateStream, queryClient, regeneratingMsgId, refetchLatestPage, beginRun, dispatchRunState, addStreamingSession]);
+  }, [streaming, sessionId, startRegenerateStream, queryClient, regeneratingMsgId, refetchLatestPage, beginRun, dispatchRunState, addStreamingSession, refreshPendingApproval]);
+
+  /**
+   * The "Generation stopped" banner used to resend the user message, while
+   * the message-level Redo regenerates the assistant turn.  The resend path
+   * did not reconcile the approval card on a paused retry; make the banner
+   * use the same working path, and only fall back to a resend when the last
+   * transcript entry is a user message (no assistant row to regenerate).
+   */
+  const handleRetry = useCallback(() => {
+    if (streaming || !sessionId) return;
+    const transcript = (messages ?? []).filter((m: any) => !m.is_deleted);
+    const last = transcript[transcript.length - 1];
+    if (last?.sender === "assistant") {
+      handleRegenerate(last.id);
+      return;
+    }
+    handleResendLastTurn();
+  }, [
+    streaming, sessionId, messages, handleRegenerate, handleResendLastTurn,
+  ]);
 
   // File upload handlers
   const handleFileUpload = useCallback(
@@ -3131,7 +3163,7 @@ export const ChatWindow = React.memo(function ChatWindow({
               onClose={() => runState.reset()}
               action={
                 runTerminalCopy.retryable ? (
-                  <Button size="small" onClick={handleRetry}>
+                  <Button size="small" onClick={handleRetry} disabled={streaming}>
                     Retry
                   </Button>
                 ) : undefined

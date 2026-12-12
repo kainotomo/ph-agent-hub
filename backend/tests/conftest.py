@@ -809,7 +809,16 @@ def pytest_sessionfinish(session, exitstatus):
 
     This hook runs unconditionally for every pytest session, including runs
     that exclude ``e2e`` markers.
+
+    Under ``pytest-xdist`` every worker calls this hook as soon as it runs out
+    of tests, so a worker's bulk delete would run while the remaining workers
+    are still writing and deadlock on the shared database (the 1205/1213
+    failures in CI Tier 1).  Only the controller — which has no
+    ``workerinput`` — performs the cleanup, after all workers have finished.
     """
+    if hasattr(session.config, "workerinput"):
+        return
+
     import asyncio
 
     asyncio.run(_cleanup_test_data())

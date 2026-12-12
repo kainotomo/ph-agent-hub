@@ -7,8 +7,8 @@ import (
 
 func TestCheckBasicRules(t *testing.T) {
 	tests := []struct {
-		name     string
-		command  string
+		name         string
+		command      string
 		wantFindings map[string]bool
 	}{
 		// Positive cases for each rule
@@ -82,7 +82,7 @@ func TestNegativeCases(t *testing.T) {
 		"echo hello",
 		"sleep 1",
 		"command -v phub-remote",
-		"npm test",    // should NOT match package-install
+		"npm test", // should NOT match package-install
 	}
 
 	for _, cmd := range negativeCases {
@@ -239,9 +239,9 @@ func TestGitVariations(t *testing.T) {
 
 func TestNetworkCommands(t *testing.T) {
 	networkCases := []struct {
-		cmd    string
-		match  bool
-		rule   string
+		cmd   string
+		match bool
+		rule  string
 	}{
 		{"curl https://x", true, "network"},
 		{"wget http://x", true, "network"},

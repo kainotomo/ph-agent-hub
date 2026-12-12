@@ -969,7 +969,7 @@ path (e.g. volume `./workspace:/data/workspace` and
 
 ### 11.3.1 Remote workspace command approvals and audit (Issue #694)
 
-Remote commands are governed by the helper protocol `phub-remote/2`. Upgrade
+Remote commands are governed by the helper protocol `phub-remote/3`. Upgrade
 the helper on every target to `0.2.0` or newer; an older `/1` helper is
 refused and the session simply has no workspace tools (fail closed).
 
@@ -987,7 +987,7 @@ Tunables: `WORKSPACE_APPROVAL_TTL_SECONDS` (default 900),
 `WORKSPACE_APPROVAL_TOKEN_TTL_SECONDS` (300),
 `WORKSPACE_APPROVAL_SWEEP_SECONDS` (60),
 `WORKSPACE_AUDIT_COMMAND_MAX_CHARS` (4096) and
-`WORKSPACE_HELPER_PROTOCOL` (`phub-remote/2`).
+`WORKSPACE_HELPER_PROTOCOL` (`phub-remote/3`).
 
 ### 11.4 MAF Target Keys
 

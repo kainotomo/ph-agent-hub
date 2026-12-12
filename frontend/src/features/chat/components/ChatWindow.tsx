@@ -2054,7 +2054,9 @@ export const ChatWindow = React.memo(function ChatWindow({
         await startReconnect(sessionId, buildStreamHandlers("reconnect"));
       } else {
         dispatchRunState({ type: "cancel_requested" });
-        message.success("Command denied");
+        message.success(
+          pendingApproval.plan_id ? "Change rejected" : "Command denied",
+        );
       }
     } catch (err) {
       message.error(

@@ -58,6 +58,12 @@ class WorkspaceConnection(Base):
     approval_public_key: Mapped[str | None] = mapped_column(
         String(64), nullable=True
     )
+    # Issue #695 — when the helper must pause a file mutation for review:
+    # off, destructive (default), or always.  Admin-shared connections may not
+    # turn review off.
+    review_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="destructive", server_default="destructive"
+    )
     tool_id: Mapped[str | None] = mapped_column(
         CHAR(36), ForeignKey("tools.id", ondelete="SET NULL"), nullable=True
     )

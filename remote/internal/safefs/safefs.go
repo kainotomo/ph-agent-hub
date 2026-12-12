@@ -11,6 +11,7 @@ package safefs
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -29,6 +30,9 @@ const (
 	MaxReadBytes = 4 * 1024 * 1024
 	// MaxWriteBytes is the maximum content a single write_file call accepts.
 	MaxWriteBytes = 16 * 1024 * 1024
+	// MaxHashBytes bounds full-file hashing. A larger file still reads, but
+	// cannot supply the pre-image hash an edit requires.
+	MaxHashBytes = 64 * 1024 * 1024
 )
 
 // Error is a named, model-safe filesystem error.
@@ -259,6 +263,15 @@ func (r *Root) ReadFile(rel string, max int64) ([]byte, bool, error) {
 	if max <= 0 || max > MaxReadBytes {
 		max = MaxReadBytes
 	}
+	return r.ReadFileLimit(rel, max)
+}
+
+// ReadFileLimit reads at most max bytes, up to MaxWriteBytes. It is used by
+// the editor primitives, which must see a whole file before rewriting it.
+func (r *Root) ReadFileLimit(rel string, max int64) ([]byte, bool, error) {
+	if max <= 0 || max > MaxWriteBytes {
+		max = MaxWriteBytes
+	}
 	clean, err := cleanRel(rel, false)
 	if err != nil {
 		return nil, false, err
@@ -285,8 +298,91 @@ func (r *Root) ReadFile(rel string, max int64) ([]byte, bool, error) {
 	return data, false, nil
 }
 
+// ReadFileWithHash reads a window and hashes the whole file in one open. The
+// hash is empty when the file exceeds MaxHashBytes; hashUnavailable says why.
+func (r *Root) ReadFileWithHash(rel string, max int64) (data []byte, truncated bool, sha string, size int64, hashUnavailable bool, err error) {
+	if max <= 0 || max > MaxReadBytes {
+		max = MaxReadBytes
+	}
+	clean, err := cleanRel(rel, false)
+	if err != nil {
+		return nil, false, "", 0, false, err
+	}
+	f, err := r.OpenFile(clean, unix.O_RDONLY, 0)
+	if err != nil {
+		return nil, false, "", 0, false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false, "", 0, false, mapErr(err, clean)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, "", info.Size(), false, pathErr("not_a_regular_file", "not a regular file: %s", clean)
+	}
+	size = info.Size()
+	data, err = io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, false, "", size, false, mapErr(err, clean)
+	}
+	if int64(len(data)) > max {
+		data = data[:max]
+		truncated = true
+	}
+	if size > MaxHashBytes {
+		return data, truncated, "", size, true, nil
+	}
+	h := sha256.New()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, false, "", size, false, mapErr(err, clean)
+	}
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, false, "", size, false, mapErr(err, clean)
+	}
+	return data, truncated, hex.EncodeToString(h.Sum(nil)), size, false, nil
+}
+
+// HashFile returns the SHA-256 of the whole file. Files above MaxHashBytes are
+// refused rather than silently hashed partially.
+func (r *Root) HashFile(rel string) (string, int64, error) {
+	clean, err := cleanRel(rel, false)
+	if err != nil {
+		return "", 0, err
+	}
+	f, err := r.OpenFile(clean, unix.O_RDONLY, 0)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", 0, mapErr(err, clean)
+	}
+	if !info.Mode().IsRegular() {
+		return "", info.Size(), pathErr("not_a_regular_file", "not a regular file: %s", clean)
+	}
+	if info.Size() > MaxHashBytes {
+		return "", info.Size(), pathErr("hash_unavailable", "file is too large to hash: %s", clean)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", info.Size(), mapErr(err, clean)
+	}
+	return hex.EncodeToString(h.Sum(nil)), info.Size(), nil
+}
+
 // WriteFileAtomic writes data to rel through a 0600 temp file and rename.
 func (r *Root) WriteFileAtomic(rel string, data []byte, perm os.FileMode) error {
+	return r.writeFileAtomic(rel, data, perm, false)
+}
+
+// WriteFileAtomicNoReplace creates rel only when it does not already exist.
+// A concurrent creator makes the rename fail instead of being overwritten.
+func (r *Root) WriteFileAtomicNoReplace(rel string, data []byte, perm os.FileMode) error {
+	return r.writeFileAtomic(rel, data, perm, true)
+}
+
+func (r *Root) writeFileAtomic(rel string, data []byte, perm os.FileMode, noReplace bool) error {
 	if len(data) > MaxWriteBytes {
 		return pathErr("content_too_large", "content exceeds %d bytes", MaxWriteBytes)
 	}
@@ -302,6 +398,13 @@ func (r *Root) WriteFileAtomic(rel string, data []byte, perm os.FileMode) error 
 	defer unix.Close(dfd)
 	if err := r.rejectTarget(dfd, base, clean); err != nil {
 		return err
+	}
+	if noReplace {
+		if _, err := r.Lstat(clean); err == nil {
+			return pathErr("file_exists", "file already exists: %s", clean)
+		} else if !IsCode(err, "path_not_found") {
+			return err
+		}
 	}
 	suffix := make([]byte, 8)
 	if _, err := rand.Read(suffix); err != nil {
@@ -338,10 +441,50 @@ func (r *Root) WriteFileAtomic(rel string, data []byte, perm os.FileMode) error 
 	if err := f.Close(); err != nil {
 		return mapErr(err, clean)
 	}
-	if err := unix.Renameat(dfd, tmp, dfd, base); err != nil {
+	if noReplace {
+		if err := unix.Renameat2(dfd, tmp, dfd, base, unix.RENAME_NOREPLACE); err != nil {
+			if errors.Is(err, unix.EEXIST) {
+				return pathErr("file_exists", "file already exists: %s", clean)
+			}
+			return mapErr(err, clean)
+		}
+	} else if err := unix.Renameat(dfd, tmp, dfd, base); err != nil {
 		return mapErr(err, clean)
 	}
 	cleanup = false
+	_ = unix.Fsync(dfd)
+	return nil
+}
+
+// RemoveFile unlinks one regular file without following a symlink. The unlink
+// itself is atomic; a directory or symlink target is refused.
+func (r *Root) RemoveFile(rel string) error {
+	clean, err := cleanRel(rel, false)
+	if err != nil {
+		return err
+	}
+	info, err := r.Lstat(clean)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return pathErr("symlink_not_allowed", "symlinks are not allowed: %s", clean)
+	}
+	if info.IsDir() {
+		return pathErr("not_a_regular_file", "not a regular file: %s", clean)
+	}
+	if !info.Mode().IsRegular() {
+		return pathErr("not_a_regular_file", "not a regular file: %s", clean)
+	}
+	dir, base := splitParent(clean)
+	dfd, err := r.OpenDirRaw(dir)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dfd)
+	if err := unix.Unlinkat(dfd, base, 0); err != nil {
+		return mapErr(err, clean)
+	}
 	_ = unix.Fsync(dfd)
 	return nil
 }

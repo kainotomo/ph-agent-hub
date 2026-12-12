@@ -22,7 +22,7 @@ from src.services import workspace_ssh as ssh
 pytestmark = [pytest.mark.unit]
 
 VERSION = "phub-remote 9.9.9"
-PROTOCOL = "phub-remote/2"
+PROTOCOL = "phub-remote/3"
 LOCAL_BYTES = b"fake-helper-binary"
 
 
@@ -514,7 +514,7 @@ class TestEnsure:
     ):
         probes = [
             (127, ""),
-            (0, "phub-remote 0.0.1\nprotocol phub-remote/2\n"),
+            (0, "phub-remote 0.0.1\nprotocol phub-remote/3\n"),
         ]
         remote = _FakeRemote(probes=probes, receipt=None)
         _patch_connect(monkeypatch, remote)

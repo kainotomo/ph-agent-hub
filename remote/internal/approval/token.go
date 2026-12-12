@@ -111,6 +111,35 @@ type tokenPayload struct {
 	Exp          int64  `json:"exp"`
 }
 
+// HashApplyPlan returns the canonical SHA-256 of one apply_plan request. The
+// plan hash covers the exact proposed content; this hash binds the token to
+// that plan and the pre-image the user reviewed.
+//
+// Keep this byte-for-byte compatible with
+// workspace_tokens.canonical_apply_plan_hash.
+func HashApplyPlan(planID, planSHA256, expectedSHA256 string) string {
+	payload := struct {
+		Tool           string `json:"tool"`
+		PlanID         string `json:"plan_id"`
+		PlanSHA256     string `json:"plan_sha256"`
+		ExpectedSHA256 string `json:"expected_sha256"`
+	}{
+		Tool:           "apply_plan",
+		PlanID:         planID,
+		PlanSHA256:     planSHA256,
+		ExpectedSHA256: expectedSHA256,
+	}
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(payload); err != nil {
+		return ""
+	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 // Verifier checks a token against one helper process (one run/connection).
 type Verifier struct {
 	PubKey       ed25519.PublicKey
@@ -147,8 +176,10 @@ func NewVerifier(publicKeyB64, connectionID, runID, usedPath string) (*Verifier,
 }
 
 // Verify checks the token's signature, bindings, expiry and single-use status.
-// It marks the token used only after every check passes.
-func (v *Verifier) Verify(token string, command Command) (string, error) {
+// The caller supplies the tool name and the canonical request hash, because
+// exec/run_start and apply_plan use different hash shapes. It marks the token
+// used only after every check passes.
+func (v *Verifier) Verify(token, tool, hash string) (string, error) {
 	if v == nil || len(v.PubKey) == 0 || v.RunID == "" {
 		return "", ErrUnavailable
 	}
@@ -181,11 +212,7 @@ func (v *Verifier) Verify(token string, command Command) (string, error) {
 	if payload.ConnectionID != v.ConnectionID || payload.RunID != v.RunID {
 		return "", ErrMismatch
 	}
-	if payload.Tool != command.Tool {
-		return "", ErrMismatch
-	}
-	expected := HashCommand(command)
-	if expected == "" || payload.CommandHash != expected {
+	if payload.Tool != tool || hash == "" || payload.CommandHash != hash {
 		return "", ErrMismatch
 	}
 	now := time.Now().UTC()

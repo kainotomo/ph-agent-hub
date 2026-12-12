@@ -1,4 +1,4 @@
-VERSION ?= 0.2.0
+VERSION ?= 0.3.0
 LDFLAGS := -s -w -X github.com/kainotomo/ph-agent-hub/remote/internal/version.Version=$(VERSION)
 
 .PHONY: build test race vet fmt e2e dist clean

@@ -7209,13 +7209,21 @@ def _workspace_approval_events(
 
     tool_call_id = pending.get("tool_call_id") or pending.get("request_id") or ""
     tool_name = pending.get("tool_name") or "workspace_exec"
-    arguments: dict[str, Any] = {
-        "command": pending.get("command"),
-        "cwd": pending.get("cwd"),
-    }
-    env_keys = pending.get("env_keys") or []
-    if env_keys:
-        arguments["env"] = {str(key): "***" for key in env_keys}
+    if pending.get("plan_id"):
+        arguments: dict[str, Any] = {
+            "path": pending.get("path"),
+            "operation": pending.get("operation"),
+            "additions": pending.get("additions"),
+            "deletions": pending.get("deletions"),
+        }
+    else:
+        arguments = {
+            "command": pending.get("command"),
+            "cwd": pending.get("cwd"),
+        }
+        env_keys = pending.get("env_keys") or []
+        if env_keys:
+            arguments["env"] = {str(key): "***" for key in env_keys}
     approval_payload = {
         **pending,
         "type": "function_approval_request",

@@ -963,6 +963,15 @@ export interface PendingApproval {
   env_keys: string[];
   created_at: string | null;
   expires_at: string | null;
+  // Issue #695 — reviewed file change.  The diff is a bounded preview; the
+  // exact content stays on the helper.
+  plan_id?: string | null;
+  path?: string | null;
+  operation?: "create" | "update" | "delete" | string | null;
+  diff?: string | null;
+  diff_truncated?: boolean;
+  additions?: number | null;
+  deletions?: number | null;
 }
 
 export function getPendingApprovals(

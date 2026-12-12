@@ -76,7 +76,7 @@ class _FakeConnection:
         stat_exc: Exception | None = None,
         helper_exit: int = 0,
         helper_stdout: str = "/usr/bin/phub-remote\n",
-        version_stdout: str = "phub-remote 1.0.0\nprotocol phub-remote/2\n",
+        version_stdout: str = "phub-remote 1.0.0\nprotocol phub-remote/3\n",
     ):
         self._attrs = attrs
         self._stat_exc = stat_exc

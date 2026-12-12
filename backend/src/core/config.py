@@ -278,12 +278,13 @@ class Settings(BaseSettings):
     workspace tools (the connection test reports ``helper_missing``); it never
     breaks the chat turn."""
 
-    WORKSPACE_HELPER_PROTOCOL: str = "phub-remote/2"
+    WORKSPACE_HELPER_PROTOCOL: str = "phub-remote/3"
     """Hub/helper protocol capability passed to ``phub-remote mcp``.  The
     helper refuses an unknown value with ``unsupported_hub_protocol`` instead
-    of silently degrading.  ``phub-remote/2`` is the first protocol that
-    enforces the destructive-command approval token; an older helper refuses
-    the connection (fail closed) rather than executing unapproved commands."""
+    of silently degrading.  ``phub-remote/3`` adds CAS file edits, reviewed
+    plans and ``apply_plan`` on top of the ``/2`` approval token and local
+    audit; an older helper refuses the connection (fail closed) rather than
+    executing unapproved or unreviewed mutations."""
 
     # --- Remote Workspaces — helper install/update (Issue #697) ---
     WORKSPACE_HELPER_AUTO_INSTALL: bool = True

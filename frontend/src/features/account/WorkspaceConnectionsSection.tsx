@@ -17,6 +17,7 @@ import {
   List,
   Modal,
   Popconfirm,
+  Select,
   Space,
   Spin,
   Switch,
@@ -87,6 +88,7 @@ function ConnectionFormModal({
   const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
   const isEdit = Boolean(connection);
+  const shared = Boolean(Form.useWatch("shared", form) ?? connection?.shared);
 
   useEffect(() => {
     if (!open) return;
@@ -99,11 +101,22 @@ function ConnectionFormModal({
         ssh_user: connection.ssh_user,
         root_path: connection.root_path,
         host_key_fingerprint: connection.host_key_fingerprint ?? "",
+        review_mode: connection.review_mode ?? "destructive",
       });
     } else {
-      form.setFieldsValue({ port: 22, shared: false });
+      form.setFieldsValue({
+        port: 22,
+        shared: false,
+        review_mode: "destructive",
+      });
     }
   }, [open, connection, form]);
+
+  useEffect(() => {
+    if (shared && form.getFieldValue("review_mode") === "off") {
+      form.setFieldValue("review_mode", "destructive");
+    }
+  }, [shared, form]);
 
   const handleFinish = async (values: Record<string, unknown>) => {
     setSaving(true);
@@ -114,6 +127,9 @@ function ConnectionFormModal({
         port: Number(values.port ?? 22),
         ssh_user: String(values.ssh_user ?? "").trim(),
         root_path: String(values.root_path ?? "").trim(),
+        review_mode: String(
+          values.review_mode ?? "destructive",
+        ) as "off" | "destructive" | "always",
         host_key_fingerprint:
           typeof values.host_key_fingerprint === "string" &&
           values.host_key_fingerprint.trim()
@@ -196,6 +212,29 @@ function ConnectionFormModal({
           extra="The agent will be confined to this directory in a later release."
         >
           <Input placeholder="/srv/project" maxLength={1024} />
+        </Form.Item>
+        <Form.Item
+          name="review_mode"
+          label="Change review"
+          extra="Overwrites and deletes pause for a diff review when the agent edits files. Shared workspaces cannot turn review off."
+        >
+          <Select
+            options={[
+              {
+                value: "destructive",
+                label: "Destructive changes only (recommended)",
+              },
+              { value: "always", label: "Every file change" },
+              ...(shared
+                ? []
+                : [
+                    {
+                      value: "off",
+                      label: "Off — rely on git diff and the audit log",
+                    },
+                  ]),
+            ]}
+          />
         </Form.Item>
         <Form.Item
           name="host_key_fingerprint"
@@ -778,6 +817,17 @@ export function WorkspaceConnectionsSection() {
                   <Space wrap>
                     <Text strong>{item.name}</Text>
                     {item.shared && <Tag color="blue">Shared</Tag>}
+                    <Tag
+                      color={
+                        item.review_mode === "always"
+                          ? "purple"
+                          : item.review_mode === "off"
+                            ? "default"
+                            : "gold"
+                      }
+                    >
+                      Review: {item.review_mode}
+                    </Tag>
                     <Tag color={item.enabled ? "green" : "default"}>
                       {item.enabled ? "Enabled" : "Disabled"}
                     </Tag>

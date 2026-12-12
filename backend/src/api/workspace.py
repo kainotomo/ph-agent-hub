@@ -15,6 +15,7 @@
 
 from dataclasses import asdict
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field, field_validator
@@ -67,6 +68,9 @@ class WorkspaceConnectionCreate(BaseModel):
     ssh_user: str = Field(min_length=1, max_length=64)
     root_path: str = Field(min_length=1, max_length=1024)
     host_key_fingerprint: str | None = Field(default=None, max_length=4096)
+    # Issue #695 — file-change review gate.  Admin-shared connections may not
+    # select "off".
+    review_mode: Literal["off", "destructive", "always"] = "destructive"
     shared: bool = False
 
     @field_validator("host_key_fingerprint")
@@ -82,6 +86,7 @@ class WorkspaceConnectionUpdate(BaseModel):
     ssh_user: str | None = Field(default=None, min_length=1, max_length=64)
     root_path: str | None = Field(default=None, min_length=1, max_length=1024)
     host_key_fingerprint: str | None = Field(default=None, max_length=4096)
+    review_mode: Literal["off", "destructive", "always"] | None = None
 
     @field_validator("host_key_fingerprint")
     @classmethod
@@ -110,6 +115,7 @@ class WorkspaceConnectionResponse(BaseModel):
     root_path: str
     host_key_fingerprint: str | None
     enabled: bool
+    review_mode: str
     shared: bool
     can_manage: bool
     has_credential: bool
@@ -167,6 +173,7 @@ def _connection_response(
         root_path=connection.root_path,
         host_key_fingerprint=connection.host_key_fingerprint,
         enabled=connection.enabled,
+        review_mode=connection.review_mode or "destructive",
         shared=workspace_service.is_shared(connection),
         can_manage=workspace_service.can_manage(connection, user),
         has_credential=credential is not None,
@@ -263,6 +270,7 @@ async def create_connection(
         ssh_user=body.ssh_user,
         root_path=body.root_path,
         host_key_fingerprint=body.host_key_fingerprint,
+        review_mode=body.review_mode,
         shared=body.shared,
     )
     await _audit(
@@ -277,6 +285,7 @@ async def create_connection(
             "port": connection.port,
             "ssh_user": connection.ssh_user,
             "root_path": connection.root_path,
+            "review_mode": connection.review_mode,
             "shared": workspace_service.is_shared(connection),
         },
     )

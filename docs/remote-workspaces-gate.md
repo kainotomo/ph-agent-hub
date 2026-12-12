@@ -19,6 +19,7 @@ plane. The gate tests themselves only set it in-process.
 | 4 persistent cwd + env | Reconnect and compare `pwd` + exported var; `state_reset` clears | `internal/execx`/`internal/state`; `TestSSHMusts` reconnect |
 | 5 SSH-only, no listener/daemon/root | Install/uninstall as non-root `dev`; no new listening socket; no service | `remote/scripts/gate.sh` |
 | approval + audit (#694) | `exec rm` is refused without a token, executes once with a correctly bound token, replay is rejected; local audit line is `0600` | `remote/e2e` `TestApprovalStdio`; `internal/tools`, `internal/approval`, `internal/audit` |
+| reviewed file changes (#695) | overwrite pauses with a diff and leaves the file unchanged; `apply_plan` writes exactly once; replay/stale plans are refused; `write_file` CAS refuses an unread/changed file | `remote/e2e` `TestReviewStdio`; `internal/tools` `TestReviewPauseAndApply`/`TestReviewStalePlan`; backend `test_workspace_gate.py` |
 | end-to-end | MCP handshake through the hub's `MCPStdioTool` and one tool call from a bound session | `backend/tests/test_workspace_e2e.py` |
 
 ## Run the gate
@@ -88,8 +89,9 @@ Paste the following into the issue comment (redact the SSH key):
 Gate target: <Ubuntu 24.04 VM | Ubuntu 24.04 container on <kernel>> 
 Kernel: <uname -r>
 Landlock ABI: <n>
-Helper: phub-remote <version> (phub-remote/2)
+Helper: phub-remote <version> (phub-remote/3)
 Approval: PASS/FAIL  evidence: <without-token refusal, token execution, replay rejection>
+Review: PASS/FAIL  evidence: <pause diff, apply exactly once, replay, stale_patch>
 Hub commit: <sha>
 
 Must 1 — exec/file/search/git: PASS/FAIL  evidence: <commands/results>
@@ -99,7 +101,7 @@ Must 4 — cwd/env persistence:  PASS/FAIL  evidence: <reconnect pwd/var/reset>
 Must 5 — SSH-only/no root:     PASS/FAIL  evidence: <install/uninstall id/ss/ps>
 End-to-end — hub MCPStdioTool: PASS/FAIL  evidence: <pytest test name/result>
 
-Limitations: <cgroup v2 not delegated; search/git minimal; diff review #695;
+Limitations: <cgroup v2 not delegated; search/git minimal; no revert-run journal yet;
 Windows deferred; network deny default; shared SSH account ...>
 Production flag: WORKSPACE_REMOTE_EXECUTION_ENABLED=<configured value>
 ```

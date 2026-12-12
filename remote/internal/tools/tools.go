@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,6 +23,7 @@ import (
 	"github.com/kainotomo/ph-agent-hub/remote/internal/approval"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/audit"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/execx"
+	"github.com/kainotomo/ph-agent-hub/remote/internal/plan"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/runs"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/safefs"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/state"
@@ -37,9 +37,11 @@ type Deps struct {
 	Store        *state.Store
 	Runner       *execx.Runner
 	Runs         *runs.Registry
+	Plans        *plan.Store
 	SandboxErr   string
 	ConnectionID string
 	RunID        string
+	ReviewMode   string
 	Approval     *approval.Verifier
 	Audit        *audit.Writer
 	Logger       *slog.Logger
@@ -55,8 +57,11 @@ func (d *Deps) guard() error {
 // Register adds every tool to the MCP server.
 func Register(s *mcp.Server, d *Deps) {
 	addTool(s, "exec", "Run a shell command in the bound workspace. Output is combined stdout/stderr; the exit code is returned. The working directory and exported environment persist between calls.", d.exec)
-	addTool(s, "read_file", "Read a UTF-8 text file relative to the workspace root, with optional line paging.", d.readFile)
-	addTool(s, "write_file", "Atomically write a text file relative to the workspace root.", d.writeFile)
+	addTool(s, "read_file", "Read a UTF-8 text file relative to the workspace root, with optional line paging. The header returns the full file sha256; pass it as expected_sha256 to write_file, edit_file or delete_file.", d.readFile)
+	addTool(s, "write_file", "Atomically write a text file relative to the workspace root. Overwriting an existing file requires expected_sha256 from read_file; a changed file is refused with stale_patch. Review mode may pause the write for approval.", d.writeFile)
+	addTool(s, "edit_file", "Replace one unique literal string in a UTF-8 file. Requires expected_sha256 from read_file; a changed file is refused with stale_patch.", d.editFile)
+	addTool(s, "delete_file", "Atomically delete one regular file. Requires expected_sha256 from read_file; a changed file is refused with stale_patch.", d.deleteFile)
+	addTool(s, "apply_plan", "Apply a reviewed file-change plan. Internal: the hub calls this after the user accepts; it is not exposed to the model.", d.applyPlan)
 	addTool(s, "search", "Search regular text files under the workspace root with a Go regular expression.", d.search)
 	addTool(s, "git_status", "Run git status --porcelain inside the workspace root (read-only).", d.gitStatus)
 	addTool(s, "git_diff", "Run git diff inside the workspace root (read-only).", d.gitDiff)
@@ -234,105 +239,6 @@ func startProgress(ctx context.Context, req *mcp.CallToolRequest, out *execx.Out
 }
 
 // ---------------------------------------------------------------- files
-
-type ReadInput struct {
-	Path     string `json:"path" jsonschema:"file path relative to the workspace root"`
-	Offset   int    `json:"offset,omitempty" jsonschema:"1-based first line (default 1)"`
-	Limit    int    `json:"limit,omitempty" jsonschema:"number of lines (default 2000, max 10000)"`
-	MaxBytes int64  `json:"max_bytes,omitempty" jsonschema:"maximum bytes to read (default 4194304)"`
-}
-
-func (d *Deps) readFile(ctx context.Context, req *mcp.CallToolRequest, in ReadInput) *mcp.CallToolResult {
-	if err := d.guard(); err != nil {
-		return failure(err)
-	}
-	if in.Offset <= 0 {
-		in.Offset = 1
-	}
-	if in.Limit <= 0 {
-		in.Limit = 2000
-	}
-	if in.Limit > 10000 {
-		in.Limit = 10000
-	}
-	data, truncated, err := d.Root.ReadFile(in.Path, in.MaxBytes)
-	if err != nil {
-		return failure(err)
-	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		return failure(&safefs.Error{Code: "not_a_text_file", Message: "file appears to be binary: " + in.Path})
-	}
-	lines := strings.Split(string(data), "\n")
-	start := in.Offset - 1
-	if start >= len(lines) {
-		start = len(lines)
-	}
-	end := start + in.Limit
-	if end > len(lines) {
-		end = len(lines)
-	}
-	next := 0
-	if end < len(lines) {
-		next = end + 1
-	}
-	body := strings.Join(lines[start:end], "\n")
-	header := fmt.Sprintf("[path=%s lines=%d-%d of %d next_offset=%d truncated=%t]", in.Path, start+1, end, len(lines), next, truncated || next > 0)
-	text := header
-	if body != "" {
-		text += "\n" + body
-	}
-	return success(text, map[string]any{
-		"path":        in.Path,
-		"lines":       len(lines),
-		"offset":      start + 1,
-		"next_offset": next,
-		"truncated":   truncated || next > 0,
-	})
-}
-
-type WriteInput struct {
-	Path       string `json:"path" jsonschema:"file path relative to the workspace root"`
-	Content    string `json:"content" jsonschema:"UTF-8 file content"`
-	CreateDirs *bool  `json:"create_dirs,omitempty" jsonschema:"create missing parent directories (default true)"`
-	Mode       string `json:"mode,omitempty" jsonschema:"octal file mode (default 0644)"`
-}
-
-func (d *Deps) writeFile(ctx context.Context, req *mcp.CallToolRequest, in WriteInput) *mcp.CallToolResult {
-	if err := d.guard(); err != nil {
-		return failure(err)
-	}
-	mode := os.FileMode(0o644)
-	if in.Mode != "" {
-		v, err := strconv.ParseUint(strings.TrimPrefix(in.Mode, "0o"), 8, 32)
-		if err != nil {
-			return failure(&safefs.Error{Code: "invalid_mode", Message: "mode must be octal"})
-		}
-		mode = os.FileMode(v).Perm()
-	}
-	createDirs := true
-	if in.CreateDirs != nil {
-		createDirs = *in.CreateDirs
-	}
-	if createDirs {
-		dir := path.Dir(in.Path)
-		if dir != "." {
-			if err := d.Root.MkdirAll(dir, 0o755); err != nil {
-				return failure(err)
-			}
-		}
-	}
-	contentBytes := []byte(in.Content)
-	if err := d.Root.WriteFileAtomic(in.Path, contentBytes, mode); err != nil {
-		d.writeAudit(audit.Record{Tool: "write_file", Path: in.Path, Bytes: len(contentBytes), SHA256: sha256Hex(contentBytes), Result: "failed"})
-		return failure(err)
-	}
-	d.writeAudit(audit.Record{Tool: "write_file", Path: in.Path, Bytes: len(contentBytes), SHA256: sha256Hex(contentBytes), Result: "executed"})
-	return success(fmt.Sprintf("[wrote %d bytes to %s mode=%04o]", len(in.Content), in.Path, mode), map[string]any{
-		"path":          in.Path,
-		"bytes_written": len(in.Content),
-		"mode":          fmt.Sprintf("%04o", mode),
-	})
-}
 
 // ---------------------------------------------------------------- search
 

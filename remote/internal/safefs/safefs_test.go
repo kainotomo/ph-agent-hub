@@ -180,3 +180,69 @@ func TestWalkFindsFiles(t *testing.T) {
 		t.Fatalf("walk found %v", found)
 	}
 }
+
+func TestReadFileWithHash(t *testing.T) {
+	r, _ := mustRoot(t)
+	if err := r.WriteFileAtomic("a.txt", []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data, truncated, sha, size, unavailable, err := r.ReadFileWithHash("a.txt", 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "hello\n" || truncated || unavailable {
+		t.Fatalf("data=%q truncated=%v unavailable=%v", data, truncated, unavailable)
+	}
+	if size != 6 {
+		t.Fatalf("size = %d", size)
+	}
+	if sha != "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03" {
+		t.Fatalf("sha = %s", sha)
+	}
+	window, truncated, _, _, _, err := r.ReadFileWithHash("a.txt", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated || string(window) != "he" {
+		t.Fatalf("window = %q truncated=%v", window, truncated)
+	}
+}
+
+func TestWriteFileAtomicNoReplace(t *testing.T) {
+	r, _ := mustRoot(t)
+	if err := r.WriteFileAtomicNoReplace("a.txt", []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WriteFileAtomicNoReplace("a.txt", []byte("second"), 0o600); !IsCode(err, "file_exists") {
+		t.Fatalf("second create error = %v", err)
+	}
+	data, _, err := r.ReadFile("a.txt", 1024)
+	if err != nil || string(data) != "first" {
+		t.Fatalf("content = %q err=%v", data, err)
+	}
+}
+
+func TestRemoveFile(t *testing.T) {
+	r, dir := mustRoot(t)
+	if err := r.WriteFileAtomic("a.txt", []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveFile("a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.ReadFile("a.txt", 1024); !IsCode(err, "path_not_found") {
+		t.Fatalf("read after remove = %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveFile("sub"); !IsCode(err, "not_a_regular_file") {
+		t.Fatalf("remove dir = %v", err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "a.txt"), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveFile("link"); !IsCode(err, "symlink_not_allowed") {
+		t.Fatalf("remove symlink = %v", err)
+	}
+}

@@ -26,8 +26,13 @@ type Record struct {
 	Approval     string `json:"approval,omitempty"`
 	TokenID      string `json:"token_id,omitempty"`
 	Path         string `json:"path,omitempty"`
+	Operation    string `json:"operation,omitempty"`
 	Bytes        int    `json:"bytes,omitempty"`
 	SHA256       string `json:"sha256,omitempty"`
+	BeforeSHA256 string `json:"before_sha256,omitempty"`
+	AfterSHA256  string `json:"after_sha256,omitempty"`
+	Additions    int    `json:"additions,omitempty"`
+	Deletions    int    `json:"deletions,omitempty"`
 }
 
 type Writer struct {

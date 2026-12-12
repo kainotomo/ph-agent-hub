@@ -19,6 +19,7 @@ import (
 	"github.com/kainotomo/ph-agent-hub/remote/internal/audit"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/execx"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/install"
+	"github.com/kainotomo/ph-agent-hub/remote/internal/plan"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/protocol"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/runs"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/safefs"
@@ -56,7 +57,7 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  phub-remote mcp --root <abs> --connection-id <id> [--run-id <id>] [--approval-pubkey <b64>] [flags]
+  phub-remote mcp --root <abs> --connection-id <id> [--run-id <id>] [--approval-pubkey <b64>] [--review-mode off|destructive|always] [flags]
   phub-remote install [--prefix ~/.local/bin] [--add-to-path]
   phub-remote uninstall [--purge-state] [--force]
   phub-remote --version
@@ -87,6 +88,7 @@ func runMCP(args []string) int {
 	hubProtocol := fs.String("hub-protocol", version.Protocol, "hub protocol capability")
 	runID := fs.String("run-id", "", "authoritative chat run id (binds approval tokens)")
 	approvalPubkey := fs.String("approval-pubkey", "", "base64 Ed25519 public key for approval tokens")
+	reviewMode := fs.String("review-mode", "destructive", "file review mode: off, destructive, or always")
 	allowNetwork := fs.Bool("allow-network", false, "do not deny network access")
 	debug := fs.Bool("debug", false, "debug logging")
 	defaults := execx.DefaultLimits()
@@ -116,6 +118,10 @@ func runMCP(args []string) int {
 	}
 	if *runID != "" && !idRe.MatchString(*runID) {
 		fmt.Fprintln(os.Stderr, "mcp: invalid --run-id")
+		return 2
+	}
+	if !tools.ValidReviewMode(*reviewMode) {
+		fmt.Fprintln(os.Stderr, "mcp: --review-mode must be off, destructive, or always")
 		return 2
 	}
 
@@ -156,6 +162,16 @@ func runMCP(args []string) int {
 	if err != nil {
 		logger.Error("invalid state store", "error", err)
 		return 2
+	}
+
+	plans := plan.New(
+		filepath.Join(dir, "plans-"+*stateKey),
+		plan.DefaultTTL,
+		plan.DefaultMaxEntries,
+		plan.DefaultMaxBytes,
+	)
+	if err := plans.Prune(); err != nil {
+		logger.Warn("cannot prune reviewed plans", "error", err)
 	}
 
 	auditWriter := audit.NewWriter(
@@ -219,9 +235,11 @@ func runMCP(args []string) int {
 		Store:        store,
 		Runner:       runner,
 		Runs:         registry,
+		Plans:        plans,
 		SandboxErr:   sandboxErr,
 		ConnectionID: *connectionID,
 		RunID:        *runID,
+		ReviewMode:   *reviewMode,
 		Approval:     verifier,
 		Audit:        auditWriter,
 		Logger:       logger,

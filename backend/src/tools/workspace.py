@@ -118,6 +118,7 @@ def build_remote_command(
     *,
     run_id: str | None = None,
     approval_pubkey: str | None = None,
+    review_mode: str = "destructive",
 ) -> str:
     """Build the trusted remote command string (never model input)."""
 
@@ -128,7 +129,8 @@ def build_remote_command(
         f"--root {shlex.quote(root_path)} "
         f"--connection-id {shlex.quote(connection_id)} "
         f"--state-key {shlex.quote(key)} "
-        f"--hub-protocol {shlex.quote(protocol)}"
+        f"--hub-protocol {shlex.quote(protocol)} "
+        f"--review-mode {shlex.quote(str(review_mode))}"
     )
     if run_id:
         command += f" --run-id {shlex.quote(str(run_id))}"
@@ -327,6 +329,9 @@ async def build_workspace_mcp_tool(
             raise WorkspaceToolError(
                 "helper_missing", "WORKSPACE_HELPER_BINARY is empty."
             )
+        review_mode = getattr(connection, "review_mode", None)
+        if review_mode not in ("off", "destructive", "always"):
+            review_mode = "destructive"
 
         host_key = await _verified_host_key(connection)
         known_hosts = workspace_ssh.known_hosts_entry(
@@ -377,6 +382,7 @@ async def build_workspace_mcp_tool(
                     else None
                 ),
                 approval_pubkey=approval_public,
+                review_mode=review_mode,
             )
             args = build_ssh_args(
                 key_path=key_path,

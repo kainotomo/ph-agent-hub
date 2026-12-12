@@ -66,7 +66,7 @@ async def test_bound_session_calls_workspace_tool(
     env = _env()
     monkeypatch.setattr(settings, "WORKSPACE_REMOTE_EXECUTION_ENABLED", True)
     monkeypatch.setattr(settings, "WORKSPACE_HELPER_BINARY", "phub-remote")
-    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/2")
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/3")
     monkeypatch.setattr(settings, "WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS", 10)
 
     key_text = open(env["key_file"], encoding="utf-8").read()
@@ -132,6 +132,8 @@ async def test_bound_session_calls_workspace_tool(
         tool = workspace_tools[0]
         function_names = {getattr(fn, "name", "") for fn in tool.functions}
         assert "workspace_exec" in function_names, function_names
+        assert "workspace_edit_file" in function_names, function_names
+        assert "workspace_apply_plan" not in function_names, function_names
 
         result = await tool.call_tool("exec", command="pwd && echo phub-e2e-ok")
         text = _text(result)
@@ -173,7 +175,7 @@ async def test_helper_is_installed_from_the_hub_artifact(
     env = _env()
     monkeypatch.setattr(settings, "WORKSPACE_HELPER_AUTO_INSTALL", True)
     monkeypatch.setattr(settings, "WORKSPACE_HELPER_BINARY", "phub-remote")
-    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/2")
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/3")
     monkeypatch.setattr(settings, "WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS", 10)
     monkeypatch.setattr(settings, "WORKSPACE_HELPER_INSTALL_TIMEOUT_SECONDS", 120)
     artifact = workspace_helper.load_artifact()

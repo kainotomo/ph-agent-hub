@@ -55,6 +55,22 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+#: The encrypted TEXT column must stay below MySQL's 65,535-byte limit after
+#: Fernet/base64 expansion; 40,000 plaintext bytes leaves enough headroom.
+_MAX_DIFF_BYTES = 40_000
+
+
+def _cap_diff(text: str | None) -> tuple[str | None, bool]:
+    if not text:
+        return None, False
+    raw = str(text).encode("utf-8")
+    if len(raw) <= _MAX_DIFF_BYTES:
+        return str(text), False
+    # Cut on a rune boundary; a partial UTF-8 sequence must never be stored.
+    cut = raw[:_MAX_DIFF_BYTES].decode("utf-8", errors="ignore")
+    return cut, True
+
+
 def connection_snapshot(approval: ChatRunApproval) -> dict[str, Any]:
     return {
         "id": approval.connection_id,
@@ -94,6 +110,15 @@ def display_payload(approval: ChatRunApproval) -> dict[str, Any]:
         "expires_at": (
             _aware(approval.expires_at).isoformat() if approval.expires_at else None
         ),
+        # Issue #695 — reviewed file change.  The diff is a bounded preview;
+        # the exact content stays in the helper's plan file.
+        "plan_id": approval.plan_id,
+        "path": approval.path,
+        "operation": approval.operation,
+        "diff": approval.diff,
+        "diff_truncated": bool(approval.diff_truncated),
+        "additions": approval.additions,
+        "deletions": approval.deletions,
     }
 
 
@@ -122,6 +147,15 @@ async def create_pending(
     env_keys: list[str] | None,
     context_excerpt: str | None,
     ttl_seconds: int | None = None,
+    plan_id: str | None = None,
+    plan_sha256: str | None = None,
+    expected_sha256: str | None = None,
+    path: str | None = None,
+    operation: str | None = None,
+    diff_text: str | None = None,
+    diff_truncated: bool = False,
+    additions: int | None = None,
+    deletions: int | None = None,
 ) -> ChatRunApproval:
     """Persist one pending approval request and return the row."""
 
@@ -129,6 +163,7 @@ async def create_pending(
     if ttl <= 0:
         ttl = 900
     now = _now()
+    capped_diff, diff_was_capped = _cap_diff(diff_text)
     approval = ChatRunApproval(
         id=str(request_id) if request_id else str(uuid.uuid4()),
         tenant_id=str(tenant_id),
@@ -142,6 +177,15 @@ async def create_pending(
         tool_name=str(tool_name)[:128],
         remote_tool=str(remote_tool)[:32],
         tool_call_id=str(tool_call_id)[:64],
+        plan_id=(str(plan_id)[:32] if plan_id else None),
+        plan_sha256=(str(plan_sha256)[:64] if plan_sha256 else None),
+        expected_sha256=(str(expected_sha256)[:64] if expected_sha256 else None),
+        path=(str(path)[:1024] if path else None),
+        operation=(str(operation)[:16] if operation else None),
+        diff=capped_diff,
+        diff_truncated=bool(diff_truncated or diff_was_capped),
+        additions=additions,
+        deletions=deletions,
         arguments_encrypted=json.dumps(
             arguments, separators=(",", ":"), ensure_ascii=False, default=str
         ),
@@ -262,6 +306,65 @@ async def approve(
     return approval
 
 
+async def _audit_decision(
+    approval: ChatRunApproval,
+    *,
+    actor_user_id: str | None,
+    result: str,
+    error_code: str | None = None,
+    approved_by_user_id: str | None = None,
+    approved_by_email: str | None = None,
+    approved_by_name: str | None = None,
+    token_id: str | None = None,
+) -> None:
+    """Write the one terminal audit row for a command or reviewed change."""
+
+    if approval.plan_id:
+        await workspace_audit.record_write(
+            actor_user_id=actor_user_id,
+            tenant_id=approval.tenant_id,
+            session_id=approval.session_id,
+            run_id=approval.run_id,
+            connection=connection_snapshot(approval),
+            path=approval.path,
+            bytes_written=None,
+            mode=None,
+            sha256=None,
+            result=result,
+            error_code=error_code,
+            tool=approval.tool_name,
+            operation=approval.operation,
+            before_sha256=approval.expected_sha256,
+            after_sha256=None,
+            additions=approval.additions,
+            deletions=approval.deletions,
+            approved_by_user_id=approved_by_user_id,
+            approved_by_email=approved_by_email,
+            approved_by_name=approved_by_name,
+            approval_id=approval.id,
+            token_id=token_id,
+        )
+        return
+    await workspace_audit.record_command(
+        actor_user_id=actor_user_id,
+        tenant_id=approval.tenant_id,
+        session_id=approval.session_id,
+        run_id=approval.run_id,
+        connection=connection_snapshot(approval),
+        tool_name=approval.tool_name,
+        remote_tool=approval.remote_tool,
+        command=approval.command,
+        cwd=approval.cwd,
+        result=result,
+        error_code=error_code,
+        approved_by_user_id=approved_by_user_id,
+        approved_by_email=approved_by_email,
+        approved_by_name=approved_by_name,
+        approval_id=approval.id,
+        token_id=token_id,
+    )
+
+
 async def deny(
     db: AsyncSession,
     *,
@@ -295,22 +398,14 @@ async def deny(
     await db.commit()
     await db.refresh(approval)
 
-    await workspace_audit.record_command(
+    await _audit_decision(
+        approval,
         actor_user_id=user.id,
-        tenant_id=approval.tenant_id,
-        session_id=approval.session_id,
-        run_id=approval.run_id,
-        connection=connection_snapshot(approval),
-        tool_name=approval.tool_name,
-        remote_tool=approval.remote_tool,
-        command=approval.command,
-        cwd=approval.cwd,
-        result="denied",
+        result="rejected" if approval.plan_id else "denied",
         error_code="approval_denied",
         approved_by_user_id=user.id,
         approved_by_email=getattr(user, "email", None),
         approved_by_name=getattr(user, "display_name", None),
-        approval_id=approval.id,
     )
     await run_record.resolve_paused_run(
         run_id=approval.run_id,
@@ -366,19 +461,11 @@ async def cancel_pending(
     await db.commit()
 
     for approval in approvals:
-        await workspace_audit.record_command(
+        await _audit_decision(
+            approval,
             actor_user_id=actor_user_id,
-            tenant_id=approval.tenant_id,
-            session_id=approval.session_id,
-            run_id=approval.run_id,
-            connection=connection_snapshot(approval),
-            tool_name=approval.tool_name,
-            remote_tool=approval.remote_tool,
-            command=approval.command,
-            cwd=approval.cwd,
             result="cancelled",
             error_code=reason,
-            approval_id=approval.id,
         )
         await run_record.resolve_paused_run(
             run_id=approval.run_id,
@@ -424,22 +511,14 @@ async def expire_stale(db: AsyncSession) -> int:
     await db.commit()
 
     for approval in expired:
-        await workspace_audit.record_command(
+        await _audit_decision(
+            approval,
             actor_user_id=approval.user_id,
-            tenant_id=approval.tenant_id,
-            session_id=approval.session_id,
-            run_id=approval.run_id,
-            connection=connection_snapshot(approval),
-            tool_name=approval.tool_name,
-            remote_tool=approval.remote_tool,
-            command=approval.command,
-            cwd=approval.cwd,
             result="expired",
             error_code="approval_expired",
             approved_by_user_id=approval.decided_by_user_id,
             approved_by_email=approval.decided_by_email,
             approved_by_name=approval.decided_by_name,
-            approval_id=approval.id,
             token_id=approval.token_id,
         )
         await run_record.resolve_paused_run(
@@ -510,8 +589,16 @@ def to_resume_grant(
         "connection": connection_snapshot(approval),
         "tool_name": approval.tool_name,
         "remote_tool": approval.remote_tool,
+        "resume_tool": "apply_plan" if approval.plan_id else approval.remote_tool,
         "tool_call_id": approval.tool_call_id,
         "arguments": arguments,
+        "plan_id": approval.plan_id,
+        "plan_sha256": approval.plan_sha256,
+        "expected_sha256": approval.expected_sha256,
+        "path": approval.path,
+        "operation": approval.operation,
+        "additions": approval.additions,
+        "deletions": approval.deletions,
         "command": approval.command,
         "cwd": approval.cwd,
         "command_hash": approval.command_hash,

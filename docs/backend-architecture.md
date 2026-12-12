@@ -618,7 +618,7 @@ DELETE /chat/session/:id/stream                 (also cancels a pending approval
 ```
 
 SSE adds `chat_approval_required`; `run_terminal.outcome` can be `paused`.
-The helper protocol is `phub-remote/2` (older helpers are refused).
+The helper protocol is `phub-remote/3` (older helpers are refused).
 
 ### **3.7 Admin / Manager Users**
 ```

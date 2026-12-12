@@ -105,6 +105,37 @@ class TestConnectionApi:
         assert single.status_code == 200
         assert single.json()["id"] == created["id"]
 
+    async def test_review_mode_is_editable_and_shared_off_is_rejected(
+        self, async_client, auth_headers, test_user, admin_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(
+            async_client, headers, review_mode="always"
+        )
+        assert created["review_mode"] == "always"
+
+        updated = await async_client.patch(
+            f"/api/workspace/connections/{created['id']}",
+            json={"review_mode": "off"},
+            headers=headers,
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["review_mode"] == "off"
+
+        forbidden = await async_client.post(
+            "/api/workspace/connections",
+            json={
+                "name": "Shared",
+                "host": "shared.example.com",
+                "ssh_user": "dev",
+                "root_path": "/srv/shared",
+                "review_mode": "off",
+                "shared": True,
+            },
+            headers=auth_headers(admin_user),
+        )
+        assert forbidden.status_code == 422, forbidden.text
+
     async def test_generate_key_only_returns_public_material(
         self, async_client, auth_headers, test_user
     ):

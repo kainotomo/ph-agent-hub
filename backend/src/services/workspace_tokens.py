@@ -83,6 +83,29 @@ def valid_command_hash(value: str | None) -> bool:
     return bool(value and _COMMAND_HASH_RE.match(value))
 
 
+def canonical_apply_plan_hash(
+    plan_id: str,
+    plan_sha256: str,
+    expected_sha256: str,
+) -> str:
+    """SHA-256 of the one ``apply_plan`` request.
+
+    The plan hash covers the exact proposed content; this hash binds the
+    approval token to that plan and to the pre-image the user reviewed.  Keep
+    it byte-for-byte compatible with the Go helper's
+    ``approval.HashApplyPlan``.
+    """
+
+    payload = {
+        "tool": "apply_plan",
+        "plan_id": str(plan_id),
+        "plan_sha256": str(plan_sha256),
+        "expected_sha256": str(expected_sha256),
+    }
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 async def get_or_create_approval_keypair(
     connection: WorkspaceConnection,
 ) -> tuple[str, str]:

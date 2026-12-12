@@ -2,7 +2,7 @@
 
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from agent_framework import Content, UserInputRequiredException
@@ -392,3 +392,155 @@ async def test_prepare_resume_token_rejection_is_audited_and_continues():
     assert audit.await_args.kwargs["result"] == "token_rejected"
     assert audit.await_args.kwargs["error_code"] == "approval_token_mismatch"
     failed.assert_awaited_once()
+
+
+def _write_resume_grant():
+    return {
+        "request_id": "req-w",
+        "tenant_id": "tenant-1",
+        "session_id": "sess-1",
+        "paused_run_id": "run-1",
+        "resume_run_id": "run-2",
+        "user_id": "user-1",
+        "connection": {"id": "conn-1", "name": "Dev box", "host": "dev", "root_path": "/srv/app"},
+        "tool_name": "workspace_write_file",
+        "remote_tool": "write_file",
+        "resume_tool": "apply_plan",
+        "tool_call_id": "call-w",
+        "arguments": {"plan_id": "0" * 32, "path": "src/a.py"},
+        "plan_id": "0" * 32,
+        "plan_sha256": "a" * 64,
+        "expected_sha256": "b" * 64,
+        "path": "src/a.py",
+        "operation": "update",
+        "additions": 1,
+        "deletions": 1,
+        "command": "write_file src/a.py (+1/-1)",
+        "cwd": None,
+        "command_hash": "c" * 64,
+        "token": "phub1.payload.signature",
+        "token_id": "token-w",
+        "approved_by": {"user_id": "user-1", "email": "u@example.com", "name": "User"},
+        "context_excerpt": "edit the file",
+    }
+
+
+async def test_prepare_resume_applies_a_reviewed_plan():
+    fake_tool = SimpleNamespace(
+        _phub_workspace_connection_id="conn-1",
+        call_tool=AsyncMock(
+            return_value=[
+                Content.from_text(
+                    "[apply_plan plan=00000000000000000000000000000000 path=src/a.py "
+                    "op=update before_sha256=" + "b" * 64 + " after_sha256=" + "c" * 64
+                    + " additions=1 deletions=1]"
+                )
+            ]
+        ),
+    )
+    with patch.object(
+        workspace_gate.workspace_audit,
+        "record_write",
+        AsyncMock(return_value=True),
+    ) as audit, patch.object(
+        workspace_gate.workspace_approvals,
+        "mark_consumed",
+        AsyncMock(return_value=None),
+    ) as consumed, patch.object(
+        workspace_gate.workspace_approvals,
+        "mark_failed",
+        AsyncMock(return_value=None),
+    ):
+        messages, events = await workspace_gate.prepare_resume(
+            _write_resume_grant(),
+            active_tool_callables=[fake_tool],
+            cap_chars=10_000,
+        )
+    assert fake_tool.call_tool.await_args.args[0] == "apply_plan"
+    call_kwargs = fake_tool.call_tool.await_args.kwargs
+    assert call_kwargs["plan_id"] == "0" * 32
+    assert call_kwargs["plan_sha256"] == "a" * 64
+    assert call_kwargs["expected_sha256"] == "b" * 64
+    assert call_kwargs["approval_token"] == "phub1.payload.signature"
+    assert [message.role for message in messages] == ["user", "assistant", "tool"]
+    assert [event["event"] for event in events] == ["tool_start", "tool_result"]
+    audit.assert_awaited_once()
+    kwargs = audit.await_args.kwargs
+    assert kwargs["result"] == "executed"
+    assert kwargs["path"] == "src/a.py"
+    assert kwargs["operation"] == "update"
+    assert kwargs["before_sha256"] == "b" * 64
+    assert kwargs["after_sha256"] == "c" * 64
+    consumed.assert_awaited_once()
+
+
+async def test_create_pending_write_maps_plan_metadata():
+    """The hub stores plan metadata/diff, never the proposed file body."""
+
+    class _DummySession:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *exc):
+            return False
+
+    plan_id = "0" * 32
+    plan_sha = "a" * 64
+    expected = "b" * 64
+    command_hash = workspace_gate.workspace_tokens.canonical_apply_plan_hash(
+        plan_id, plan_sha, expected
+    )
+    context = SimpleNamespace(
+        tenant_id="tenant-1",
+        session_id="sess-1",
+        run_id="run-1",
+        user_id="user-1",
+        user_message="edit the file",
+    )
+    function_tool = SimpleNamespace(name="workspace_write_file")
+    error_data = {
+        "kind": "write",
+        "plan_id": plan_id,
+        "plan_sha256": plan_sha,
+        "expected_sha256": expected,
+        "command_hash": command_hash,
+        "path": "src/a.py",
+        "operation": "update",
+        "diff": "--- a/src/a.py\n+++ b/src/a.py\n",
+        "diff_truncated": False,
+        "additions": 1,
+        "deletions": 1,
+        "review_mode": "destructive",
+    }
+    approval = SimpleNamespace()
+    with patch(
+        "src.db.base.AsyncSessionLocal", lambda: _DummySession()
+    ), patch.object(
+        workspace_gate.workspace_approvals,
+        "create_pending",
+        AsyncMock(return_value=approval),
+    ) as create_pending, patch.object(
+        workspace_gate.workspace_approvals,
+        "display_payload",
+        MagicMock(return_value={"request_id": "req-w"}),
+    ):
+        display = await workspace_gate._create_pending_write(
+            context=context,
+            connection={"id": "conn-1", "name": "Dev box"},
+            function_tool=function_tool,
+            remote_tool="write_file",
+            error_data=error_data,
+            request_id="req-w",
+            tool_call_id="call-w",
+        )
+    assert display == {"request_id": "req-w"}
+    kwargs = create_pending.await_args.kwargs
+    assert kwargs["plan_id"] == plan_id
+    assert kwargs["plan_sha256"] == plan_sha
+    assert kwargs["expected_sha256"] == expected
+    assert kwargs["path"] == "src/a.py"
+    assert kwargs["operation"] == "update"
+    assert kwargs["diff_text"].startswith("--- a/src/a.py")
+    assert kwargs["additions"] == 1
+    assert kwargs["deletions"] == 1
+    assert "content" not in kwargs["arguments"]

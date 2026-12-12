@@ -81,7 +81,7 @@ def _credential():
 def _enabled(monkeypatch):
     monkeypatch.setattr(settings, "WORKSPACE_REMOTE_EXECUTION_ENABLED", True)
     monkeypatch.setattr(settings, "WORKSPACE_HELPER_BINARY", "phub-remote")
-    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/2")
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/3")
     monkeypatch.setattr(settings, "WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS", 10)
     monkeypatch.setattr(settings, "MCP_TOOL_TIMEOUT_SECONDS", 180)
     # Issue #697 — these tests build the tool only; the helper ensure step has
@@ -155,7 +155,8 @@ class TestBuildWorkspaceTool:
         assert "phub-remote mcp" in remote
         assert "--root /srv/app" in remote
         assert "--connection-id conn-1" in remote
-        assert "--hub-protocol phub-remote/2" in remote
+        assert "--hub-protocol phub-remote/3" in remote
+        assert "--review-mode destructive" in remote
         assert "--approval-pubkey public-b64" in remote
         assert "--state-key " in remote
         assert "StrictHostKeyChecking=yes" in args
@@ -255,11 +256,12 @@ class TestPureHelpers:
 
     def test_remote_command_quotes_inputs(self):
         command = ws.build_remote_command(
-            "phub-remote", "/srv/a b", "conn-1", "phub-remote/2", "abc"
+            "phub-remote", "/srv/a b", "conn-1", "phub-remote/3", "abc"
         )
         assert "PATH=\"$HOME/.local/bin:$PATH\" exec" in command
         assert "--root '/srv/a b'" in command
-        assert "--hub-protocol phub-remote/2" in command
+        assert "--hub-protocol phub-remote/3" in command
+        assert "--review-mode destructive" in command
 
     def test_ssh_args_are_strict(self):
         args = ws.build_ssh_args(

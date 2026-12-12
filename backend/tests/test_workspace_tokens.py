@@ -124,3 +124,11 @@ def test_mint_rejects_invalid_hash_and_missing_key():
             args={"command": "ls"},
             command_hash="a" * 64,
         )
+
+
+def test_apply_plan_hash_vector_matches_the_go_helper():
+    assert workspace_tokens.canonical_apply_plan_hash(
+        "0123456789abcdef0123456789abcdef",
+        "a" * 64,
+        "b" * 64,
+    ) == "260c94c4cf505e85b1f9ab1210d1c49eca823159bae7756cf4bdcbdb40cdd4f1"

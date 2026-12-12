@@ -203,3 +203,34 @@ describe("WorkspaceApprovalCard", () => {
 });
 
 
+
+// Issue #695 — a reviewed file change renders a diff instead of a command.
+const FIXTURE_WRITE_APPROVAL: PendingApproval = {
+  ...FIXTURE_APPROVAL,
+  request_id: "req-write",
+  tool_name: "workspace_write_file",
+  remote_tool: "write_file",
+  command: "write_file src/a.py (+1/-1)",
+  cwd: null,
+  policy: [{ rule: "review_mode", match: "destructive" }],
+  env_keys: [],
+  plan_id: "0".repeat(32),
+  path: "src/a.py",
+  operation: "update",
+  diff: "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\n-one\n+two\n",
+  diff_truncated: false,
+  additions: 1,
+  deletions: 1,
+};
+
+describe("WorkspaceApprovalCard — reviewed file change", () => {
+  it("shows the path, diff and file-change actions", () => {
+    renderApprovalCard(FIXTURE_WRITE_APPROVAL);
+    expect(screen.getByText("File change approval required")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-path")).toHaveTextContent("src/a.py");
+    expect(screen.getByTestId("workspace-diff")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-approve")).toHaveTextContent("Apply change");
+    expect(screen.getByTestId("approval-deny")).toHaveTextContent("Reject change");
+    expect(screen.queryByTestId("approval-command")).not.toBeInTheDocument();
+  });
+});

@@ -13,7 +13,7 @@ PRIVATE_KEY="$KEY_DIR/id_ed25519"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REMOTE_DIR="$REPO_ROOT/remote"
 DIST_BIN="$REMOTE_DIR/dist/phub-remote-linux-amd64"
-HELPER_VERSION="${PHUB_REMOTE_VERSION:-0.2.0}"
+HELPER_VERSION="${PHUB_REMOTE_VERSION:-0.3.0}"
 
 usage() {
     cat <<'EOF'

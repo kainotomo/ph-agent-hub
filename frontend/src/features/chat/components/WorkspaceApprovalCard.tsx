@@ -7,6 +7,7 @@
 
 import { Card, Tag, Alert, Button } from "antd";
 import type { PendingApproval } from "../services/chat";
+import { WorkspaceDiff } from "./WorkspaceDiff";
 
 export interface WorkspaceApprovalCardProps {
   approval: PendingApproval;
@@ -42,7 +43,18 @@ export function WorkspaceApprovalCard({
   const envKeys = approval.env_keys;
   const policy = approval.policy;
   const expiresAt = approval.expires_at;
-
+  const isFileChange =
+    toolName === "write_file" ||
+    toolName === "edit_file" ||
+    toolName === "delete_file";
+  const operation = approval.operation ?? "change";
+  const title = isFileChange
+    ? operation === "delete"
+      ? "File deletion approval required"
+      : operation === "create"
+        ? "File creation approval required"
+        : "File change approval required"
+    : "Command approval required";
 
   const getExpiryDisplay = () => {
     if (!expiresAt) return null;
@@ -55,7 +67,7 @@ export function WorkspaceApprovalCard({
   };
 
   return (
-    <Card size="small" title="Command approval required" style={{ marginBottom: 8 }}>
+    <Card size="small" title={title} style={{ marginBottom: 8 }}>
       <div style={{ fontSize: 12, color: "#666", marginBottom: 8 }}>
         {workspaceName}
         {workspaceHost && <span style={{ marginLeft: 8 }}>({workspaceHost})</span>}
@@ -65,30 +77,51 @@ export function WorkspaceApprovalCard({
         {getTagLabel(toolName)}
       </Tag>
 
-      <pre
-        style={{
-          fontSize: 12,
-          margin: 0,
-          maxHeight: 240,
-          overflow: "auto",
-          whiteSpace: "pre-wrap",
-          wordBreak: "break-word",
-          background: "#f5f5f5",
-          padding: 8,
-          borderRadius: 4,
-        }}
-        data-testid="approval-command"
-      >
-        {command}
-      </pre>
+      {isFileChange ? (
+        <>
+          <div style={{ fontSize: 12, marginBottom: 6 }}>
+            <code data-testid="approval-path">{approval.path ?? "(file)"}</code>
+            <span style={{ marginLeft: 8, color: "#666" }}>
+              {operation === "create"
+                ? "create"
+                : operation === "delete"
+                  ? "delete"
+                  : "update"}
+            </span>
+          </div>
+          <WorkspaceDiff
+            diff={approval.diff ?? ""}
+            truncated={Boolean(approval.diff_truncated)}
+            additions={approval.additions}
+            deletions={approval.deletions}
+          />
+        </>
+      ) : (
+        <pre
+          style={{
+            fontSize: 12,
+            margin: 0,
+            maxHeight: 240,
+            overflow: "auto",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            background: "#f5f5f5",
+            padding: 8,
+            borderRadius: 4,
+          }}
+          data-testid="approval-command"
+        >
+          {command}
+        </pre>
+      )}
 
-      {cwd && (
+      {!isFileChange && cwd && (
         <div style={{ fontSize: 12, color: "#666", margin: "8px 0" }}>
           Working directory: {cwd}
         </div>
       )}
 
-      {envKeys.length > 0 && (
+      {!isFileChange && envKeys.length > 0 && (
         <Alert
           type="warning"
           showIcon
@@ -97,7 +130,7 @@ export function WorkspaceApprovalCard({
         />
       )}
 
-      {policy.length > 0 && (
+      {!isFileChange && policy.length > 0 && (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginBottom: 8 }}>
           {policy.map((finding, idx) => (
             <Tag
@@ -124,18 +157,30 @@ export function WorkspaceApprovalCard({
           data-testid="approval-approve"
           onClick={onApprove}
           disabled={busy}
-          aria-label="Approve command"
+          aria-label={isFileChange ? "Apply change" : "Approve command"}
         >
-          {busy ? "Approving..." : "Approve"}
+          {busy
+            ? isFileChange
+              ? "Applying..."
+              : "Approving..."
+            : isFileChange
+              ? "Apply change"
+              : "Approve"}
         </Button>
         <Button
           danger
           data-testid="approval-deny"
           onClick={onDeny}
           disabled={busy}
-          aria-label="Deny command"
+          aria-label={isFileChange ? "Reject change" : "Deny command"}
         >
-          {busy ? "Denying..." : "Deny"}
+          {busy
+            ? isFileChange
+              ? "Rejecting..."
+              : "Denying..."
+            : isFileChange
+              ? "Reject change"
+              : "Deny"}
         </Button>
         <Button
           data-testid="approval-cancel"

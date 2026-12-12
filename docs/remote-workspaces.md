@@ -23,6 +23,7 @@ A workspace connection is one machine + one SSH user + one root directory:
 | `ssh_user` | Login user on the remote machine |
 | `root_path` | Absolute POSIX directory the agent will be confined to |
 | `host_key_fingerprint` | Pinned `SHA256:…` server host key (nullable until tested) |
+| `review_mode` | File-change review: `off`, `destructive` (default) or `always`; shared connections may not use `off` |
 | `enabled` | Disabled connections cannot be used or newly bound |
 | `last_used_at`, `last_error` | Last successful test and last sanitized test failure |
 
@@ -137,7 +138,7 @@ Named codes: `connection_disabled`, `credential_missing`,
 `connection_refused`, `timeout`, `auth_failed`, `handshake_failed`,
 `root_not_found`, `root_not_directory`, `root_permission_denied`,
 `root_unavailable`, `helper_missing` (warning), `helper_protocol_mismatch`
-(warning; upgrade the helper to the `/2` protocol), `ssh_error`,
+(warning; upgrade the helper to the `/3` protocol), `ssh_error`,
 `invalid_host_key_fingerprint`.
 
 The helper is reported as a warning so a connection can be prepared before
@@ -190,9 +191,10 @@ Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
 - Execution plane is controlled by `WORKSPACE_REMOTE_EXECUTION_ENABLED`
   (default true; set false to disable) and requires `phub-remote` on the target
   plus `openssh-client` in the hub image.
-- `search` and `git status`/`git diff` are minimal read-only tools; the full
-  surface and diff review are #695.  Approvals and audit are implemented in
-  #694 (below); edit/diff review is still out of scope.
+- `search`, `git status`/`git diff`, and the reviewed file tools are
+  implemented.  Approvals/audit are #694; CAS edits, reviewed diffs and the
+  optional pre-write gate are #695 (below).  A change journal / "revert run"
+  (shadow pre-images) remains a follow-up.
 - Windows/OpenSSH is not implemented.
 - cgroup v2 delegation is not implemented; the helper applies best-effort
   RLIMITs and the remote OS remains the backstop.
@@ -263,13 +265,15 @@ on the remote machine; the manual fallback is `remote/scripts/install.sh` or
 root.
 
 - **Protocol:** MCP over stdio; `serverInfo` carries name/version and the
-  `phub-remote/2` capability; an unknown `--hub-protocol` is refused with
-  JSON-RPC `-32010 unsupported_hub_protocol`.  Protocol `/2` adds the
-  destructive-command approval token and local audit; an older `/1` helper is
-  refused (fail closed) and must be upgraded before workspace tools reappear.
-- **Tools:** `exec`, `read_file`, `write_file`, `search`, `git_status`,
-  `git_diff`, `run_start`, `run_output`, `run_cancel`, `state_reset`.  The
-  hub exposes them with the `workspace_` prefix.
+  `phub-remote/3` capability; an unknown `--hub-protocol` is refused with
+  JSON-RPC `-32010 unsupported_hub_protocol`.  Protocol `/3` adds CAS file
+  edits, reviewed plans and `apply_plan`; `/2` added the destructive-command
+  approval token and local audit, and `/1` is refused (fail closed) until the
+  helper is upgraded.
+- **Tools:** `exec`, `read_file`, `write_file`, `edit_file`, `delete_file`,
+  `apply_plan` (internal), `search`, `git_status`, `git_diff`, `run_start`,
+  `run_output`, `run_cancel`, `state_reset`.  The hub exposes the model-facing
+  tools with the `workspace_` prefix and hides `apply_plan` from the model.
 - **Confinement:** Landlock ruleset applied before any tool (root RW, system
   dirs read/exec, minimal `/etc`, `/proc`, `/dev`) plus rooted `openat2` opens
   (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`).  If Landlock cannot be applied,
@@ -336,17 +340,20 @@ a dev backend, run `make dist` in `remote/`; the compose stack mounts
 
 ---
 
-## 11. Approvals and audit (Issue #694)
+## 11. Approvals and audit (Issues #694, #695)
 
-Every destructive remote command is governed twice:
+Every destructive remote command and every reviewed file mutation is governed
+twice:
 
 1. **Remote-side enforcement.** `phub-remote` scans `exec`/`run_start`
    commands against the versioned `destructive_shell/v1` policy *before*
    spawning anything.  A matched command without a valid hub-issued approval
-   token is refused with `approval_required`; nothing runs.
+   token is refused with `approval_required`; nothing runs.  File mutations
+   use compare-and-swap pre-image hashes and, when review is enabled, a pending
+   plan instead of a write.
 2. **Hub-side approval.** The chat run pauses with a durable
-   `chat_run_approvals` row, the UI shows the exact command, cwd and
-   workspace, and only an explicit user decision lets the command execute.
+   `chat_run_approvals` row, the UI shows the exact command or file diff, and
+   only an explicit user decision lets the operation execute.
 
 ### 11.1 What requires approval
 
@@ -362,9 +369,43 @@ refused rather than approved blindly.  Obfuscated shell can evade a pattern
 list; the OS confinement (Landlock/rooted opens) remains the security
 boundary.
 
-`write_file` is root-confined and audited as `workspace.write`; reviewable
-edits/diffs are #695.  Reads (`read_file`, `search`, `git_status`,
-`git_diff`) are not audited.
+Reads (`read_file`, `search`, `git_status`, `git_diff`) are not audited.
+`write_file` is root-confined and audited as `workspace.write`; the reviewed
+file flow below covers `write_file`, `edit_file` and `delete_file`.
+
+### 11.1.1 Reviewed file changes (Issue #695)
+
+Every mutation is compare-and-swap. `read_file` returns the full-file
+`sha256`; overwriting an existing file requires it, and `edit_file` /
+`delete_file` always require it. A missing, stale or malformed hash returns
+`stale_patch` before any write. Creates use `RENAME_NOREPLACE`, so a file that
+appears between read and write is refused rather than clobbered. Successful
+results carry a bounded unified diff, before/after hashes and line counts.
+
+The connection's `review_mode` controls the pre-write gate:
+
+| Mode | Behavior |
+|---|---|
+| `destructive` (default) | Overwrites, edits and deletes pause for a diff review; creates apply directly |
+| `always` | Every file change, including creates, pauses |
+| `off` | No pause; CAS, diff and audit still apply. Shared connections cannot select this |
+
+A reviewed mutation writes **nothing**: the helper stores the exact operation
+in a `0600` plan file under `<state-dir>/plans-<state-key>/` (30-minute TTL,
+bounded/pruned) and returns `approval_required` with a plan id, plan hash,
+pre-image hash, path, operation, diff and counts. The hub persists only that
+metadata plus an encrypted diff preview in `chat_run_approvals`; file content
+never enters the hub database. Approving mints a token bound to
+`(run, connection, apply_plan, plan_id, plan_sha256, expected_sha256)` and the
+resume run calls the hidden `apply_plan`, which re-loads the plan, re-checks
+the pre-image hash and applies through the same atomic write path. Rejecting
+writes nothing; the plan expires. An intervening change returns `stale_patch`;
+a missing/expired/corrupt plan returns `plan_missing`/`plan_expired`/
+`plan_corrupt`. Binaries and over-large files are refused for review with
+`review_unavailable` / `hash_unavailable` rather than reviewed blindly.
+
+Git remains the recommendation for multi-file review and undo; the hub does
+not auto-commit, create branches or worktrees.
 
 ### 11.2 Approval token
 
@@ -383,6 +424,9 @@ edits/diffs are #695.  Reads (`read_file`, `search`, `git_status`,
   model-reissued command.  A token for another command, run or connection is
   rejected (`approval_token_mismatch`), as are expired
   (`approval_token_expired`) and replayed (`approval_token_replayed`) tokens.
+  Reviewed file changes use `tool="apply_plan"` and hash
+  `{"tool","plan_id","plan_sha256","expected_sha256"}`; the plan hash binds
+  the exact reviewed content.
 
 ### 11.3 Pause and resume
 
@@ -406,7 +450,8 @@ edits/diffs are #695.  Reads (`read_file`, `search`, `git_status`,
   (default 900 s) and is audited as `approval_expired`.
 
 Autopilot, temporary sessions and widget/demo runs cannot pause; a destructive
-command there is refused with an audited `approval_unavailable`.
+command or a reviewed file change there is refused with an audited
+`approval_unavailable`.
 
 ### 11.4 Audit
 
@@ -415,7 +460,7 @@ One row per command invocation:
 | Action | Target | Payload |
 |---|---|---|
 | `workspace.exec` | `workspace_connection` | run, session, connection snapshot, tool, command (capped), cwd, result (`executed`/`failed`/`denied`/`cancelled`/`expired`/`token_rejected`/`unavailable`), exit code, duration, cancelled/timed-out, output bytes/truncated, approved-by, approval id, token id, command hash, `command_truncated` |
-| `workspace.write` | `workspace_connection` | run, session, connection snapshot, path, bytes, mode, sha256, result |
+| `workspace.write` | `workspace_connection` | run, session, connection snapshot, tool, operation (`create`/`update`/`delete`), path, bytes, mode, before/after sha256, additions/deletions, result (`executed`/`rejected`/`denied`/`cancelled`/`expired`/`stale`/`token_rejected`/`failed`), approved-by, approval id, token id |
 
 The payload **never** contains the SSH key/passphrase, environment values,
 file content or the command-output body.  The command is capped at
@@ -434,7 +479,7 @@ environment values.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `WORKSPACE_HELPER_PROTOCOL` | `phub-remote/2` | Protocol required by the hub; older helpers are refused |
+| `WORKSPACE_HELPER_PROTOCOL` | `phub-remote/3` | Protocol required by the hub; older helpers are refused |
 | `WORKSPACE_HELPER_AUTO_INSTALL` | `true` | Install/update the helper on first use (Issue #697) |
 | `WORKSPACE_HELPER_ARTIFACT_DIR` | `/opt/phub-remote` | Baked-in helper artifacts + `SHA256SUMS` + `VERSION` |
 | `WORKSPACE_HELPER_CHECK_INTERVAL_SECONDS` | `3600` | How long a verified helper is trusted |
@@ -452,7 +497,7 @@ connection's verified SSH session when the remote build is missing or stale
 (section 10.1).  The manual paths (`remote/scripts/install.sh`,
 `infrastructure/workspace-test.sh helper`) remain for development and as the
 fallback when `WORKSPACE_HELPER_AUTO_INSTALL=false`.  The protocol is still
-negotiated as `/2` and an older helper is refused fail-closed, so a failed
+negotiated as `/3` and an older helper is refused fail-closed, so a failed
 install leaves the workspace without tools rather than running an old binary.
 
 ### 11.6 Failure modes
@@ -462,6 +507,10 @@ install leaves the workspace without tools rather than running an old binary.
   no pause and no execution.
 - Token mismatch/expiry/replay: the helper refuses; the hub audits
   `token_rejected`/`failed` and the model receives an error tool result.
+- A reviewed file changed between plan and apply: `stale_patch`, no write,
+  audit `stale`; the model must re-read and propose again.
+- A reviewed plan is lost/expired/corrupt: `plan_missing`/`plan_expired`/
+  `plan_corrupt`, audit failed, no write.
 - A fully compromised hub can mint tokens or replace the trusted public key;
   the token protects against partial hub bugs, not a compromised hub.
 - `run_start` audit records the start (`result: started`); the final exit code

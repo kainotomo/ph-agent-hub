@@ -20,7 +20,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Index, String, Text, func
+from sqlalchemy import Boolean, JSON, DateTime, Index, Integer, String, Text, func
 from sqlalchemy.dialects.mysql import CHAR
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -58,6 +58,21 @@ class ChatRunApproval(Base):
     remote_tool: Mapped[str] = mapped_column(String(32), nullable=False)
     #: Fabricated call id used for the resume message pair.
     tool_call_id: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    # Issue #695 — a reviewed file change stores plan metadata, not file
+    # content. The helper keeps the exact plan in a 0600 file; the hub needs
+    # only the id/hashes plus a bounded, encrypted diff preview.
+    plan_id: Mapped[str | None] = mapped_column(CHAR(32), nullable=True)
+    plan_sha256: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
+    expected_sha256: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
+    path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    operation: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    diff: Mapped[str | None] = mapped_column(EncryptedText(), nullable=True)
+    diff_truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    additions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deletions: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     #: Exact arguments (including env values) for re-execution; encrypted.
     arguments_encrypted: Mapped[str] = mapped_column(EncryptedText(), nullable=False)

@@ -116,6 +116,20 @@ def _clean_fingerprint(value: str | None) -> str | None:
         raise ValidationError(str(exc))
 
 
+_REVIEW_MODES = {"off", "destructive", "always"}
+
+
+def _clean_review_mode(value: str | None, *, shared: bool) -> str:
+    mode = (value or "destructive").strip().lower()
+    if mode not in _REVIEW_MODES:
+        raise ValidationError("review_mode must be off, destructive, or always")
+    if shared and mode == "off":
+        raise ValidationError(
+            "A shared workspace cannot turn change review off"
+        )
+    return mode
+
+
 # ---------------------------------------------------------------------------
 # Access queries
 # ---------------------------------------------------------------------------
@@ -300,10 +314,12 @@ async def create_connection(
     ssh_user: str,
     root_path: str,
     host_key_fingerprint: str | None = None,
+    review_mode: str = "destructive",
     shared: bool = False,
 ) -> WorkspaceConnection:
     if shared and user.role != "admin":
         raise ForbiddenError("Only administrators can create shared workspaces")
+    review_mode = _clean_review_mode(review_mode, shared=shared)
 
     connection_id = str(uuid.uuid4())
     approval_private_key, approval_public_key = generate_ed25519_keypair()
@@ -328,6 +344,7 @@ async def create_connection(
         ssh_user=_clean_ssh_user(ssh_user),
         root_path=_clean_root_path(root_path),
         host_key_fingerprint=_clean_fingerprint(host_key_fingerprint),
+        review_mode=review_mode,
         approval_private_key=approval_private_key,
         approval_public_key=approval_public_key,
         tool_id=tool.id,
@@ -350,7 +367,15 @@ async def update_connection(
     if not can_manage(connection, user):
         raise ForbiddenError("Only the owner or a tenant admin can manage this workspace")
 
-    allowed = {"name", "host", "port", "ssh_user", "root_path", "host_key_fingerprint"}
+    allowed = {
+        "name",
+        "host",
+        "port",
+        "ssh_user",
+        "root_path",
+        "host_key_fingerprint",
+        "review_mode",
+    }
     updates = {key: value for key, value in fields.items() if key in allowed}
     if not updates:
         return connection
@@ -371,6 +396,10 @@ async def update_connection(
     if "host_key_fingerprint" in updates:
         updates["host_key_fingerprint"] = _clean_fingerprint(
             updates["host_key_fingerprint"]
+        )
+    if "review_mode" in updates:
+        updates["review_mode"] = _clean_review_mode(
+            updates["review_mode"], shared=is_shared(connection)
         )
 
     # A different machine must never silently keep the old pin.

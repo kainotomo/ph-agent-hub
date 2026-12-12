@@ -38,14 +38,21 @@ from agent_framework import Content, UserInputRequiredException
 from agent_framework.exceptions import ToolExecutionException
 
 from ..core.config import settings
-from ..services import workspace_approvals, workspace_audit
+from ..services import workspace_approvals, workspace_audit, workspace_tokens
 
 logger = logging.getLogger(__name__)
 
 #: MCP FunctionTools that need the gate.  Other workspace tools are read-only
 #: or state-only.
-GATED_REMOTE_TOOLS = frozenset({"exec", "run_start", "write_file"})
+GATED_REMOTE_TOOLS = frozenset(
+    {"exec", "run_start", "write_file", "edit_file", "delete_file"}
+)
 EXEC_TOOLS = frozenset({"exec", "run_start"})
+#: Issue #695 — file mutations audited as workspace.write and, when the
+#: connection's review mode asks for it, paused for approval.
+WRITE_TOOLS = frozenset({"write_file", "edit_file", "delete_file"})
+#: Helper tools the model must never see.  The hub calls apply_plan itself.
+INTERNAL_WORKSPACE_TOOLS = frozenset({"apply_plan"})
 
 _APPROVAL_STATE_KEY = "phub_approval_id"
 
@@ -56,7 +63,15 @@ _EXEC_HEADER_RE = re.compile(
 _RUN_START_HEADER_RE = re.compile(
     r"\[started handle=(\S+) pid=(\d+) pgid=(\d+)\]"
 )
-_WRITE_HEADER_RE = re.compile(r"\[wrote (\d+) bytes to (.*?) mode=([0-7]+)\]")
+_WRITE_HEADER_RE = re.compile(
+    r"\[(write_file|edit_file|delete_file) path=(.+?) op=(\w+) bytes=(\d+) "
+    r"mode=(\S*) before_sha256=(\S*) after_sha256=(\S*) "
+    r"additions=(\d+) deletions=(\d+) diff_truncated=(true|false)\]"
+)
+_APPLY_PLAN_HEADER_RE = re.compile(
+    r"\[apply_plan plan=(\S+) path=(.+?) op=(\w+) "
+    r"before_sha256=(\S*) after_sha256=(\S*) additions=(\d+) deletions=(\d+)\]"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -222,13 +237,32 @@ def _header_metadata(remote_tool: str, text: str) -> dict[str, Any]:
         match = _RUN_START_HEADER_RE.search(text)
         if match:
             return {"handle": match.group(1)}
-    elif remote_tool == "write_file":
+    elif remote_tool in WRITE_TOOLS:
         match = _WRITE_HEADER_RE.search(text)
         if match:
             return {
-                "bytes_written": int(match.group(1)),
+                "tool": match.group(1),
                 "path": match.group(2),
-                "mode": match.group(3),
+                "operation": match.group(3),
+                "bytes_written": int(match.group(4)),
+                "mode": match.group(5) or None,
+                "before_sha256": match.group(6) or None,
+                "after_sha256": match.group(7) or None,
+                "additions": int(match.group(8)),
+                "deletions": int(match.group(9)),
+                "diff_truncated": match.group(10) == "true",
+            }
+    elif remote_tool == "apply_plan":
+        match = _APPLY_PLAN_HEADER_RE.search(text)
+        if match:
+            return {
+                "plan_id": match.group(1),
+                "path": match.group(2),
+                "operation": match.group(3),
+                "before_sha256": match.group(4) or None,
+                "after_sha256": match.group(5) or None,
+                "additions": int(match.group(6)),
+                "deletions": int(match.group(7)),
             }
     return {}
 
@@ -241,9 +275,27 @@ def _header_metadata(remote_tool: str, text: str) -> dict[str, Any]:
 def install_workspace_gate(mcp_tool: Any) -> int:
     """Wrap the gated workspace FunctionTools after ``connect()``.
 
+    Internal helper tools (currently ``apply_plan``) are removed from the
+    model-visible function list first; the hub still calls them by name.
     Returns the number of tools wrapped.  The output-cap wrapper is installed
     afterwards by the runner (gate inside, cap outside).
     """
+
+    functions = getattr(mcp_tool, "_functions", None)
+    if isinstance(functions, list):
+        hidden = [
+            fn
+            for fn in functions
+            if _remote_tool_name(fn) in INTERNAL_WORKSPACE_TOOLS
+        ]
+        for fn in hidden:
+            functions.remove(fn)
+        if hidden:
+            logger.info(
+                "Hid %d internal workspace tool(s) for connection %s",
+                len(hidden),
+                _connection_meta(mcp_tool).get("id"),
+            )
 
     wrapped = 0
     connection = _connection_meta(mcp_tool)
@@ -319,8 +371,13 @@ async def _audit_failure(
 ) -> None:
     if context is None:
         return
-    if remote_tool == "write_file":
-        content = str(arguments.get("content") or "")
+    if remote_tool in WRITE_TOOLS:
+        content = arguments.get("content")
+        digest = (
+            hashlib.sha256(str(content).encode("utf-8")).hexdigest()
+            if isinstance(content, str)
+            else None
+        )
         await workspace_audit.record_write(
             actor_user_id=context.user_id,
             tenant_id=context.tenant_id,
@@ -328,11 +385,14 @@ async def _audit_failure(
             run_id=context.run_id,
             connection=_context_for_audit(context, connection),
             path=arguments.get("path") or None,
-            bytes_written=len(content.encode("utf-8")),
+            bytes_written=(
+                len(str(content).encode("utf-8")) if isinstance(content, str) else None
+            ),
             mode=arguments.get("mode") or None,
-            sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            sha256=digest,
             result=result,
             error_code=error_code,
+            tool=f"workspace_{remote_tool}",
         )
         return
     await workspace_audit.record_command(
@@ -362,6 +422,16 @@ async def _create_pending(
     request_id: str,
     tool_call_id: str,
 ) -> dict[str, Any]:
+    if error_data.get("kind") == "write" or remote_tool in WRITE_TOOLS:
+        return await _create_pending_write(
+            context=context,
+            connection=connection,
+            function_tool=function_tool,
+            remote_tool=remote_tool,
+            error_data=error_data,
+            request_id=request_id,
+            tool_call_id=tool_call_id,
+        )
     findings = error_data.get("findings")
     policy = findings if isinstance(findings, list) else []
     command_hash = error_data.get("command_hash")
@@ -405,6 +475,98 @@ async def _create_pending(
     return workspace_approvals.display_payload(approval)
 
 
+async def _create_pending_write(
+    *,
+    context: WorkspaceRunContext,
+    connection: dict[str, Any],
+    function_tool: Any,
+    remote_tool: str,
+    error_data: dict[str, Any],
+    request_id: str,
+    tool_call_id: str,
+) -> dict[str, Any]:
+    """Persist a reviewed file change from the helper's plan metadata.
+
+    No file content enters the hub: the helper keeps the exact plan and the
+    hub stores the plan id/hashes plus the bounded diff preview.
+    """
+
+    plan_id = error_data.get("plan_id")
+    plan_sha256 = error_data.get("plan_sha256")
+    expected_sha256 = error_data.get("expected_sha256")
+    command_hash = error_data.get("command_hash")
+    if not isinstance(plan_id, str) or not re.match(r"^[0-9a-f]{32}$", plan_id):
+        raise ValueError("review request without a valid plan id")
+    for value in (plan_sha256, expected_sha256):
+        if value is not None and not isinstance(value, str):
+            raise ValueError("review request with an invalid hash")
+        if value and not re.match(r"^[0-9a-f]{64}$", value):
+            raise ValueError("review request with an invalid hash")
+    if not isinstance(command_hash, str) or not re.match(r"^[0-9a-f]{64}$", command_hash):
+        raise ValueError("review request without a valid command hash")
+    computed = workspace_tokens.canonical_apply_plan_hash(
+        plan_id,
+        str(plan_sha256 or ""),
+        str(expected_sha256 or ""),
+    )
+    if computed != command_hash:
+        raise ValueError("review request hash does not match its plan")
+
+    path = str(error_data.get("path") or "")
+    operation = str(error_data.get("operation") or "update")
+    additions = int(error_data.get("additions") or 0)
+    deletions = int(error_data.get("deletions") or 0)
+    diff = error_data.get("diff")
+    diff_text = str(diff) if isinstance(diff, str) else None
+    command = f"{remote_tool} {path} (+{additions}/-{deletions})"
+    exact_arguments = {
+        "plan_id": plan_id,
+        "path": path,
+        "operation": operation,
+        "plan_sha256": str(plan_sha256 or ""),
+        "expected_sha256": str(expected_sha256 or ""),
+    }
+    policy = [
+        {
+            "rule": "review_mode",
+            "match": str(error_data.get("review_mode") or "destructive"),
+        }
+    ]
+
+    from ..db.base import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as db:
+        approval = await workspace_approvals.create_pending(
+            db,
+            request_id=request_id,
+            tenant_id=context.tenant_id,
+            session_id=context.session_id,
+            run_id=str(context.run_id),
+            user_id=context.user_id,
+            connection=connection,
+            tool_name=str(getattr(function_tool, "name", f"workspace_{remote_tool}")),
+            remote_tool=remote_tool,
+            tool_call_id=tool_call_id,
+            arguments=exact_arguments,
+            command=command,
+            cwd=None,
+            command_hash=computed,
+            policy=policy,
+            env_keys=[],
+            context_excerpt=context.user_message[:4000],
+            plan_id=plan_id,
+            plan_sha256=str(plan_sha256 or ""),
+            expected_sha256=str(expected_sha256 or ""),
+            path=path,
+            operation=operation,
+            diff_text=diff_text,
+            diff_truncated=bool(error_data.get("diff_truncated")),
+            additions=additions,
+            deletions=deletions,
+        )
+    return workspace_approvals.display_payload(approval)
+
+
 async def _invoke(
     *,
     original: Any,
@@ -426,7 +588,7 @@ async def _invoke(
     async def _call():
         return await original(*args, **kwargs)
 
-    if remote_tool not in EXEC_TOOLS and remote_tool != "write_file":
+    if remote_tool not in EXEC_TOOLS and remote_tool not in WRITE_TOOLS:
         return await _call()
 
     started = time.monotonic()
@@ -563,10 +725,21 @@ async def _invoke(
                     "because its approval request could not be saved."
                 )
 
+            if remote_tool in WRITE_TOOLS:
+                # Never duplicate the proposed file body into the approval
+                # event; the UI gets the bounded diff from the row instead.
+                display_arguments = {
+                    "path": arguments.get("path"),
+                    "operation": parsed[2].get("operation"),
+                    "additions": parsed[2].get("additions"),
+                    "deletions": parsed[2].get("deletions"),
+                }
+            else:
+                display_arguments = _display_arguments(arguments)
             function_call = Content.from_function_call(
                 call_id=tool_call_id,
                 name=str(getattr(function_tool, "name", f"workspace_{remote_tool}")),
-                arguments=_display_arguments(arguments),
+                arguments=display_arguments,
             )
             approval_content = Content.from_function_approval_request(
                 id=request_id,
@@ -585,7 +758,13 @@ async def _invoke(
             remote_tool=remote_tool,
             arguments=arguments,
             error_code=code,
-            result="cancelled" if code == "cancelled" else "failed",
+            result=(
+                "cancelled"
+                if code == "cancelled"
+                else "stale"
+                if code == "stale_patch"
+                else "failed"
+            ),
             cancelled=code == "cancelled",
         )
         raise
@@ -602,20 +781,37 @@ async def _invoke(
 
     text = _result_text(result)
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    if remote_tool == "write_file":
+    if remote_tool in WRITE_TOOLS:
+        metadata = _header_metadata(remote_tool, text)
+        content = arguments.get("content")
+        fallback_bytes = (
+            len(str(content).encode("utf-8"))
+            if remote_tool == "write_file" and isinstance(content, str)
+            else None
+        )
+        fallback_sha = (
+            hashlib.sha256(str(content).encode("utf-8")).hexdigest()
+            if remote_tool == "write_file" and isinstance(content, str)
+            else None
+        )
         if context is not None:
-            content = str(arguments.get("content") or "")
             await workspace_audit.record_write(
                 actor_user_id=context.user_id,
                 tenant_id=context.tenant_id,
                 session_id=context.session_id,
                 run_id=context.run_id,
                 connection=_context_for_audit(context, connection),
-                path=arguments.get("path") or None,
-                bytes_written=len(content.encode("utf-8")),
-                mode=arguments.get("mode") or None,
-                sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                path=metadata.get("path") or arguments.get("path") or None,
+                bytes_written=metadata.get("bytes_written", fallback_bytes),
+                mode=metadata.get("mode") or arguments.get("mode") or None,
+                sha256=metadata.get("after_sha256") or fallback_sha,
                 result="executed",
+                tool=f"workspace_{remote_tool}",
+                operation=metadata.get("operation"),
+                before_sha256=metadata.get("before_sha256"),
+                after_sha256=metadata.get("after_sha256") or fallback_sha,
+                additions=metadata.get("additions"),
+                deletions=metadata.get("deletions"),
             )
         return result
 
@@ -654,6 +850,22 @@ def _resume_instruction(grant: dict[str, Any], outcome: str) -> str:
         if excerpt
         else ""
     )
+    path = grant.get("path") or "the file"
+    operation = grant.get("operation") or "change"
+    if grant.get("plan_id"):
+        if outcome == "executed":
+            return (
+                f"{prefix}The user approved the pending file {operation} for "
+                f"`{path}` and it has already been applied.\n\n"
+                "Use the tool result below to continue the task. Do not repeat "
+                "the change; it is already on disk."
+            )
+        return (
+            f"{prefix}The user approved the pending file {operation} for "
+            f"`{path}`, but it could not be applied safely.\n\n"
+            "The file may have changed after review. Re-read it, then propose "
+            "the change again; do not force a stale write."
+        )
     if outcome == "executed":
         return (
             f"{prefix}The user approved the pending `{remote_tool}` command and it "
@@ -688,12 +900,21 @@ async def prepare_resume(
     connection = grant.get("connection") or {}
     connection_id = connection.get("id")
     remote_tool = grant.get("remote_tool") or "exec"
+    resume_tool = grant.get("resume_tool") or remote_tool
+    is_write = remote_tool in WRITE_TOOLS
     tool_name = grant.get("tool_name") or f"workspace_{remote_tool}"
     tool_call_id = grant.get("tool_call_id") or "phubresume"
     arguments = dict(grant.get("arguments") or {})
     token = grant.get("token") or ""
     approved_by = grant.get("approved_by") or {}
-    display_args = _display_arguments(arguments)
+    display_args = (
+        {
+            "path": grant.get("path"),
+            "operation": grant.get("operation"),
+        }
+        if is_write
+        else _display_arguments(arguments)
+    )
 
     mcp_tool = None
     for candidate in active_tool_callables or []:
@@ -708,6 +929,7 @@ async def prepare_resume(
     duration_ms: int | None = None
     output_bytes: int | None = None
     truncated = False
+    after_sha: str | None = None
     started = time.monotonic()
 
     if mcp_tool is None:
@@ -718,15 +940,31 @@ async def prepare_resume(
         )
     else:
         try:
-            call_args = {**arguments, "approval_token": token}
-            raw = await mcp_tool.call_tool(remote_tool, **call_args)
+            if resume_tool == "apply_plan":
+                call_args = {
+                    "plan_id": grant.get("plan_id"),
+                    "plan_sha256": grant.get("plan_sha256"),
+                    "expected_sha256": grant.get("expected_sha256"),
+                    "approval_token": token,
+                }
+            else:
+                call_args = {**arguments, "approval_token": token}
+            raw = await mcp_tool.call_tool(resume_tool, **call_args)
             result_text = _result_text(raw)
             elapsed = int((time.monotonic() - started) * 1000)
-            metadata = _header_metadata(remote_tool, result_text)
-            exit_code = metadata.get("exit_code")
-            duration_ms = metadata.get("duration_ms", elapsed)
-            output_bytes = metadata.get("output_bytes")
-            truncated = bool(metadata.get("truncated"))
+            metadata = _header_metadata(resume_tool, result_text)
+            if is_write:
+                apply_meta = _header_metadata("apply_plan", result_text)
+                output_bytes = None
+                truncated = False
+                duration_ms = elapsed
+                after_sha = apply_meta.get("after_sha256")
+            else:
+                exit_code = metadata.get("exit_code")
+                duration_ms = metadata.get("duration_ms", elapsed)
+                output_bytes = metadata.get("output_bytes")
+                truncated = bool(metadata.get("truncated"))
+                after_sha = None
             outcome = "executed"
         except ToolExecutionException as exc:
             parsed = _parse_helper_error(exc)
@@ -757,36 +995,67 @@ async def prepare_resume(
         pass
 
     audit_result = outcome if outcome == "executed" else "failed"
-    if audit_result == "executed" and remote_tool == "run_start":
+    if is_write:
+        if error_code == "stale_patch":
+            audit_result = "stale"
+        elif str(error_code or "").startswith("approval_token_"):
+            audit_result = "token_rejected"
+    elif audit_result == "executed" and remote_tool == "run_start":
         audit_result = "started"
-    if audit_result not in ("executed", "started") and str(error_code or "").startswith(
+    elif audit_result not in ("executed", "started") and str(error_code or "").startswith(
         "approval_token_"
     ):
         audit_result = "token_rejected"
 
     async with AsyncSessionLocal() as db:
-        await workspace_audit.record_command(
-            actor_user_id=approved_by.get("user_id"),
-            tenant_id=grant.get("tenant_id"),
-            session_id=grant.get("session_id"),
-            run_id=grant.get("resume_run_id"),
-            connection=connection,
-            tool_name=tool_name,
-            remote_tool=remote_tool,
-            command=grant.get("command"),
-            cwd=grant.get("cwd"),
-            result=audit_result,
-            exit_code=exit_code,
-            duration_ms=duration_ms,
-            output_bytes=output_bytes,
-            truncated=truncated,
-            error_code=error_code,
-            approved_by_user_id=approved_by.get("user_id"),
-            approved_by_email=approved_by.get("email"),
-            approved_by_name=approved_by.get("name"),
-            approval_id=grant.get("request_id"),
-            token_id=grant.get("token_id"),
-        )
+        if is_write:
+            await workspace_audit.record_write(
+                actor_user_id=approved_by.get("user_id"),
+                tenant_id=grant.get("tenant_id"),
+                session_id=grant.get("session_id"),
+                run_id=grant.get("resume_run_id"),
+                connection=connection,
+                path=grant.get("path"),
+                bytes_written=None,
+                mode=None,
+                sha256=after_sha,
+                result=audit_result,
+                error_code=error_code,
+                tool=tool_name,
+                operation=grant.get("operation"),
+                before_sha256=grant.get("expected_sha256"),
+                after_sha256=after_sha,
+                additions=grant.get("additions"),
+                deletions=grant.get("deletions"),
+                approved_by_user_id=approved_by.get("user_id"),
+                approved_by_email=approved_by.get("email"),
+                approved_by_name=approved_by.get("name"),
+                approval_id=grant.get("request_id"),
+                token_id=grant.get("token_id"),
+            )
+        else:
+            await workspace_audit.record_command(
+                actor_user_id=approved_by.get("user_id"),
+                tenant_id=grant.get("tenant_id"),
+                session_id=grant.get("session_id"),
+                run_id=grant.get("resume_run_id"),
+                connection=connection,
+                tool_name=tool_name,
+                remote_tool=remote_tool,
+                command=grant.get("command"),
+                cwd=grant.get("cwd"),
+                result=audit_result,
+                exit_code=exit_code,
+                duration_ms=duration_ms,
+                output_bytes=output_bytes,
+                truncated=truncated,
+                error_code=error_code,
+                approved_by_user_id=approved_by.get("user_id"),
+                approved_by_email=approved_by.get("email"),
+                approved_by_name=approved_by.get("name"),
+                approval_id=grant.get("request_id"),
+                token_id=grant.get("token_id"),
+            )
         if outcome == "executed":
             await workspace_approvals.mark_consumed(
                 db, request_id=grant.get("request_id")
@@ -842,7 +1111,13 @@ async def prepare_resume(
                     "tool_name": tool_name,
                     "success": outcome == "executed",
                     "result_summary": (
-                        "Command executed." if outcome == "executed" else "Command failed."
+                        "Change applied."
+                        if is_write and outcome == "executed"
+                        else "Change failed."
+                        if is_write
+                        else "Command executed."
+                        if outcome == "executed"
+                        else "Command failed."
                     ),
                     "output": result_text,
                 }

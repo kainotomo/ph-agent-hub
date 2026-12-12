@@ -34,6 +34,8 @@ async def _connection(db_session, tenant, user) -> WorkspaceConnection:
 
 
 async def _pending(db_session, tenant, user, session, connection, **overrides):
+    tool_name = overrides.pop("tool_name", "workspace_exec")
+    remote_tool = overrides.pop("remote_tool", "exec")
     approval = await workspace_approvals.create_pending(
         db_session,
         tenant_id=tenant.id,
@@ -46,8 +48,8 @@ async def _pending(db_session, tenant, user, session, connection, **overrides):
             "host": connection.host,
             "root_path": connection.root_path,
         },
-        tool_name="workspace_exec",
-        remote_tool="exec",
+        tool_name=tool_name,
+        remote_tool=remote_tool,
         tool_call_id=str(uuid.uuid4()),
         arguments={"command": "rm -rf build", "cwd": "", "env": {}, "timeout_seconds": 0},
         command="rm -rf build",
@@ -218,3 +220,61 @@ async def test_expire_stale_marks_and_audits(
         select(ChatRunApproval).where(ChatRunApproval.id == approval.id)
     )
     assert result.scalar_one().status == "expired"
+
+
+async def test_deny_write_audits_workspace_write(
+    db_session, test_tenant, test_user, test_session
+):
+    connection = await _connection(db_session, test_tenant, test_user)
+    approval = await workspace_approvals.create_pending(
+        db_session,
+        tenant_id=test_tenant.id,
+        session_id=test_session.id,
+        run_id=str(uuid.uuid4()),
+        user_id=test_user.id,
+        connection={
+            "id": connection.id,
+            "name": connection.name,
+            "host": connection.host,
+            "root_path": connection.root_path,
+        },
+        tool_name="workspace_write_file",
+        remote_tool="write_file",
+        tool_call_id=str(uuid.uuid4()),
+        arguments={"plan_id": "0" * 32, "path": "src/a.py"},
+        command="write_file src/a.py (+1/-1)",
+        cwd=None,
+        command_hash="b" * 64,
+        policy=[{"rule": "review_mode", "match": "destructive"}],
+        env_keys=[],
+        context_excerpt="edit the file",
+        plan_id="0" * 32,
+        plan_sha256="c" * 64,
+        expected_sha256="d" * 64,
+        path="src/a.py",
+        operation="update",
+        diff_text="--- a/src/a.py\n+++ b/src/a.py\n",
+        additions=1,
+        deletions=1,
+    )
+    with patch.object(
+        workspace_approvals.workspace_audit,
+        "record_write",
+        AsyncMock(return_value=True),
+    ) as audit, patch.object(
+        workspace_approvals.run_record,
+        "resolve_paused_run",
+        AsyncMock(return_value=True),
+    ):
+        denied = await workspace_approvals.deny(
+            db_session, request_id=approval.id, user=test_user, reason="no"
+        )
+    assert denied.status == "denied"
+    audit.assert_awaited_once()
+    kwargs = audit.await_args.kwargs
+    assert kwargs["result"] == "rejected"
+    assert kwargs["tool"] == "workspace_write_file"
+    assert kwargs["operation"] == "update"
+    assert kwargs["path"] == "src/a.py"
+    assert kwargs["before_sha256"] == "d" * 64
+    assert kwargs["approval_id"] == approval.id

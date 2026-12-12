@@ -19,6 +19,7 @@ export interface WorkspaceConnectionData {
   root_path: string;
   host_key_fingerprint: string | null;
   enabled: boolean;
+  review_mode?: "off" | "destructive" | "always";
   shared: boolean;
   can_manage: boolean;
   has_credential: boolean;
@@ -47,13 +48,20 @@ export interface CreateWorkspaceRequest {
   ssh_user: string;
   root_path: string;
   host_key_fingerprint?: string | null;
+  review_mode?: "off" | "destructive" | "always";
   shared?: boolean;
 }
 
 export type UpdateWorkspaceRequest = Partial<
   Pick<
     CreateWorkspaceRequest,
-    "name" | "host" | "port" | "ssh_user" | "root_path" | "host_key_fingerprint"
+    | "name"
+    | "host"
+    | "port"
+    | "ssh_user"
+    | "root_path"
+    | "host_key_fingerprint"
+    | "review_mode"
   >
 >;
 

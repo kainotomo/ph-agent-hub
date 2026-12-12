@@ -74,9 +74,10 @@ phub-remote --version
 | `--connection-id` | Opaque connection id; required |
 | `--state-key` | Per-connection/user state key (the hub passes a hash); default `default` |
 | `--state-dir` | State directory; default `~/.local/state/ph-agent-hub` (or `XDG_STATE_HOME`) |
-| `--hub-protocol` | Hub capability; default `phub-remote/2` |
+| `--hub-protocol` | Hub capability; default `phub-remote/3` |
 | `--run-id` | Authoritative chat run id; approval tokens are bound to it |
 | `--approval-pubkey` | Base64 Ed25519 public key used to verify approval tokens |
+| `--review-mode` | File-change review: `off`, `destructive` (default) or `always` |
 | `--allow-network` | Skip the Landlock network deny (default denies on ABI ≥4) |
 | `--max-cpu-seconds`, `--max-file-size-mb`, `--max-open-files`, `--max-processes`, `--max-address-space-mb` | Best-effort child rlimits |
 | `--debug` | Debug logging to stderr |
@@ -88,7 +89,7 @@ and detected Landlock ABI. The hub's connection probe reads the first line.
 
 - stdio, newline-delimited JSON-RPC through the official Go SDK.
 - `initialize` returns `serverInfo={name:"phub-remote",version}` and
-  capabilities `tools` plus the `phub-remote/2` extension/experimental entry
+  capabilities `tools` plus the `phub-remote/3` extension/experimental entry
   (`protocol`, `landlock_abi`, `network_denied`, `state_persistent`, `tools`).
 - The capability extension also reports `policy_version`, `approval` and
 `audit` (see below).  The first request may be `initialize` (MCP ≤2025-11-25 clients, including
@@ -110,8 +111,11 @@ Paths in file/search/git tools are **relative to the root**. Absolute paths and
 | Tool | Purpose |
 |---|---|
 | `exec` | Shell command; combined stdout/stderr, exit code, persistent cwd/env |
-| `read_file` | UTF-8 text with line offset/limit |
-| `write_file` | Atomic write (temp file + rename), optional parent creation |
+| `read_file` | UTF-8 text with line offset/limit and the full-file `sha256` |
+| `write_file` | Atomic write; overwrite requires `expected_sha256` (CAS) |
+| `edit_file` | Unique literal replacement; requires `expected_sha256` |
+| `delete_file` | Atomic delete; requires `expected_sha256` |
+| `apply_plan` | Internal: apply one reviewed plan after approval (hidden from the model) |
 | `search` | RE2 line search under a relative directory, bounded results |
 | `git_status` | `git status --porcelain=v1` in the root (read-only) |
 | `git_diff` | `git diff` (or `--cached`) in the root (read-only) |
@@ -148,11 +152,38 @@ The canonical hash is SHA-256 over compact JSON
 `{"tool","command","cwd","env":[[k,v]...sorted],"timeout_seconds"}` with HTML
 escaping disabled — byte-for-byte compatible with the Python hub.
 
-Each `exec`/`run_start`/`write_file` also appends a local `0600` JSONL audit
+Each `exec`/`run_start` and file mutation (including `apply_plan`) also appends a local `0600` JSONL audit
 line (`audit-<state-key>.log` under the state directory, rotated at 5 MiB):
 timestamp, connection, run, tool, command (capped), cwd, exit code, duration,
 cancelled/timed-out, result, approval status and token id.  No environment
 values or output body are written.
+
+### Reviewed file changes (Issue #695)
+
+File mutations are compare-and-swap. `read_file` returns the full-file
+`sha256`; `write_file` requires it to overwrite an existing file, and
+`edit_file`/`delete_file` always require it. A missing, stale or malformed
+hash is refused with `stale_patch` before anything is written. Creates use
+`RENAME_NOREPLACE`, so a file that appears between read and write is never
+clobbered. Every successful mutation returns a bounded unified diff in a
+```diff fence plus before/after hashes and line counts.
+
+With `--review-mode destructive` (the default), overwrites, edits and deletes
+do not write: the helper stores the exact proposed operation in a `0600` plan
+file under `<state-dir>/plans-<state-key>/` (30-minute TTL, pruned) and returns
+`approval_required` with `kind=write`, `plan_id`, `plan_sha256`,
+`expected_sha256`, path/operation, the diff and its counts. `always` also
+reviews creates; `off` applies directly (still CAS-checked). The hub shows the
+diff and, on approval, calls the hidden `apply_plan` tool with a token bound to
+`(run, connection, plan_id, plan_sha256, expected_sha256)`. Applying re-loads
+the plan, verifies its hash, re-checks the file against the pre-image hash,
+then writes through the same atomic path. Rejection writes nothing and the
+plan expires; a changed pre-image returns `stale_patch`; a missing, expired or
+corrupt plan returns `plan_missing`/`plan_expired`/`plan_corrupt`.
+
+`apply_plan` is not exposed to the model. Binaries are treated as
+`review_unavailable` (no reviewable diff), and files above 64 MiB cannot
+produce a pre-image hash (`hash_unavailable`).
 
 Tool errors are `CallToolResult{isError:true}` with a one-line JSON
 `{"code":...,"message":...}`; command exit codes are normal results with
@@ -167,6 +198,9 @@ Tool errors are `CallToolResult{isError:true}` with a one-line JSON
 `approval_required`, `approval_unavailable`, `approval_command_too_long`,
 `approval_token_invalid`, `approval_token_expired`,
 `approval_token_mismatch`, `approval_token_replayed`,
+`stale_patch`, `edit_noop`, `edit_not_found`, `edit_not_unique`,
+`review_unavailable`, `plan_missing`, `plan_expired`, `plan_corrupt`,
+`plan_error`, `hash_unavailable`,
 `too_many_runs`, `state_error`, `git_unavailable`, `install_permission_denied`,
 `install_receipt_mismatch`.
 
@@ -219,9 +253,9 @@ no state is captured (documented, not an error).
 
 ## Limitations (walking skeleton)
 
-- `search` and `git` are minimal read-only tools; the full surface and diff
-  review (#695) remain follow-ups.  Approvals and local audit are implemented
-  (protocol `/2`).
+- `search` and `git` are minimal read-only tools.  Reviewed edits (protocol
+  `/3`) are implemented; a change journal / "revert run" remains a follow-up,
+  and git is the recommended multi-file review/undo path.
 - cgroup v2 delegation is not implemented; rlimits are best-effort and the
   remote OS is the backstop.
 - No PTY/interactive applications; no Windows build; no multiple roots.

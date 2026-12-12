@@ -6,9 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"strings"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -107,7 +107,7 @@ func TestVerifyValidAndReplay(t *testing.T) {
 	verifier, priv := newTestVerifier(t)
 	token := mintToken(t, priv, basePayload())
 
-	tokenID, err := verifier.Verify(token, testCommand())
+	tokenID, err := verifier.Verify(token, testCommand().Tool, HashCommand(testCommand()))
 	if err != nil {
 		t.Fatalf("Verify valid token: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestVerifyValidAndReplay(t *testing.T) {
 		t.Fatalf("token id = %q", tokenID)
 	}
 
-	if _, err := verifier.Verify(token, testCommand()); !errors.Is(err, ErrReplayed) {
+	if _, err := verifier.Verify(token, testCommand().Tool, HashCommand(testCommand())); !errors.Is(err, ErrReplayed) {
 		t.Fatalf("replayed token error = %v, want ErrReplayed", err)
 	}
 }
@@ -123,7 +123,7 @@ func TestVerifyValidAndReplay(t *testing.T) {
 func TestVerifyReplayPersistsAcrossStores(t *testing.T) {
 	verifier, priv := newTestVerifier(t)
 	token := mintToken(t, priv, basePayload())
-	if _, err := verifier.Verify(token, testCommand()); err != nil {
+	if _, err := verifier.Verify(token, testCommand().Tool, HashCommand(testCommand())); err != nil {
 		t.Fatalf("first verify: %v", err)
 	}
 
@@ -136,7 +136,7 @@ func TestVerifyReplayPersistsAcrossStores(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reloaded.Verify(token, testCommand()); !errors.Is(err, ErrReplayed) {
+	if _, err := reloaded.Verify(token, testCommand().Tool, HashCommand(testCommand())); !errors.Is(err, ErrReplayed) {
 		t.Fatalf("replay after reload = %v, want ErrReplayed", err)
 	}
 }
@@ -189,7 +189,7 @@ func TestVerifyBoundFields(t *testing.T) {
 			payload.TokenID = "token-" + tc.name
 			tc.mutate(&payload)
 			token := mintToken(t, priv, payload)
-			if _, err := verifier.Verify(token, tc.command); !errors.Is(err, tc.want) {
+			if _, err := verifier.Verify(token, tc.command.Tool, HashCommand(tc.command)); !errors.Is(err, tc.want) {
 				t.Fatalf("Verify error = %v, want %v", err, tc.want)
 			}
 		})
@@ -208,10 +208,10 @@ func TestVerifyInvalid(t *testing.T) {
 	}
 	sig[0] ^= 0xff
 	corrupt := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(sig)
-	if _, err := verifier.Verify(corrupt, testCommand()); !errors.Is(err, ErrInvalid) {
+	if _, err := verifier.Verify(corrupt, testCommand().Tool, HashCommand(testCommand())); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("corrupt signature error = %v, want ErrInvalid", err)
 	}
-	if _, err := verifier.Verify("not-a-token", testCommand()); !errors.Is(err, ErrInvalid) {
+	if _, err := verifier.Verify("not-a-token", testCommand().Tool, HashCommand(testCommand())); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("malformed token error = %v, want ErrInvalid", err)
 	}
 }
@@ -255,7 +255,6 @@ func TestUsedStorePrunesExpired(t *testing.T) {
 	}
 }
 
-
 // TestVerifyHubMintedToken pins cross-language compatibility: this token was
 // minted by the Python hub (workspace_tokens.mint_approval_token) with the
 // same canonical command hash.  A change to the hash JSON, the signature
@@ -279,14 +278,26 @@ func TestVerifyHubMintedToken(t *testing.T) {
 		Cwd:     "sub",
 		Env:     map[string]string{"A": "1", "B": "2"},
 	}
-	tokenID, err := verifier.Verify(hubToken, command)
+	tokenID, err := verifier.Verify(hubToken, command.Tool, HashCommand(command))
 	if err != nil {
 		t.Fatalf("hub-minted token rejected: %v", err)
 	}
 	if tokenID != "765ef88b-a2b1-4cc1-93c0-7768ed703db3" {
 		t.Fatalf("token id = %q", tokenID)
 	}
-	if _, err := verifier.Verify(hubToken, command); !errors.Is(err, ErrReplayed) {
+	if _, err := verifier.Verify(hubToken, command.Tool, HashCommand(command)); !errors.Is(err, ErrReplayed) {
 		t.Fatalf("hub-minted replay = %v, want ErrReplayed", err)
+	}
+}
+
+func TestHashApplyPlanVector(t *testing.T) {
+	got := HashApplyPlan(
+		"0123456789abcdef0123456789abcdef",
+		strings.Repeat("a", 64),
+		strings.Repeat("b", 64),
+	)
+	const want = "260c94c4cf505e85b1f9ab1210d1c49eca823159bae7756cf4bdcbdb40cdd4f1"
+	if got != want {
+		t.Fatalf("HashApplyPlan = %q, want %q", got, want)
 	}
 }

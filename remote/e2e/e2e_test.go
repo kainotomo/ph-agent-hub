@@ -58,7 +58,7 @@ func stdioFactory(bin, root, stateDir, key string) factory {
 			"--connection-id", "e2e-"+key,
 			"--state-key", "e2e",
 			"--state-dir", stateDir,
-			"--hub-protocol", "phub-remote/2",
+			"--hub-protocol", "phub-remote/3",
 		)
 		cmd.Stderr = os.Stderr
 		return connect(t, &mcp.CommandTransport{Command: cmd})
@@ -84,7 +84,7 @@ func sshFactory(t *testing.T, target, root, key string) factory {
 	if out, err := sshRun(target, port, keyPath, knownHosts, setup); err != nil {
 		t.Fatalf("ssh setup failed: %v\n%s", err, out)
 	}
-	remote := fmt.Sprintf(`PATH="$HOME/.local/bin:$PATH" exec phub-remote mcp --root %q --connection-id e2e-%s --state-key e2e --hub-protocol phub-remote/2`, root, key)
+	remote := fmt.Sprintf(`PATH="$HOME/.local/bin:$PATH" exec phub-remote mcp --root %q --connection-id e2e-%s --state-key e2e --hub-protocol phub-remote/3`, root, key)
 	args := sshArgs(target, port, keyPath, knownHosts, remote)
 	return func(t *testing.T) (*mcp.ClientSession, func()) {
 		cmd := exec.Command("ssh", args...)
@@ -203,8 +203,8 @@ func runMusts(t *testing.T, f factory) {
 	if init == nil || init.ServerInfo.Name != "phub-remote" {
 		t.Fatalf("initialize = %+v", init)
 	}
-	if _, ok := init.Capabilities.Extensions["phub-remote/2"]; !ok {
-		t.Fatalf("missing phub-remote/2 capability: %+v", init.Capabilities)
+	if _, ok := init.Capabilities.Extensions["phub-remote/3"]; !ok {
+		t.Fatalf("missing phub-remote/3 capability: %+v", init.Capabilities)
 	}
 
 	// Must 1: exec + file + search + git.
@@ -345,7 +345,7 @@ func TestProtocolRefused(t *testing.T) {
 	}
 	root := t.TempDir()
 	stateDir := t.TempDir()
-	cmd := exec.Command(bin, "mcp", "--root", root, "--connection-id", "proto", "--state-key", "e2e", "--state-dir", stateDir, "--hub-protocol", "phub-remote/3")
+	cmd := exec.Command(bin, "mcp", "--root", root, "--connection-id", "proto", "--state-key", "e2e", "--state-dir", stateDir, "--hub-protocol", "phub-remote/4")
 	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}` + "\n")
 	out, err := cmd.CombinedOutput()
 	if err == nil {
@@ -388,7 +388,7 @@ func TestApprovalStdio(t *testing.T) {
 		"--approval-pubkey", base64.StdEncoding.EncodeToString(pub),
 		"--state-key", "e2e",
 		"--state-dir", stateDir,
-		"--hub-protocol", "phub-remote/2",
+		"--hub-protocol", "phub-remote/3",
 	)
 	cmd.Stderr = os.Stderr
 	cs, closeFn := connect(t, &mcp.CommandTransport{Command: cmd})
@@ -433,4 +433,139 @@ func TestApprovalStdio(t *testing.T) {
 	if !replayed.IsError || !strings.Contains(text(t, replayed), "approval_token_replayed") {
 		t.Fatalf("replay: isError=%v text=%q", replayed.IsError, text(t, replayed))
 	}
+}
+
+// TestReviewStdio proves the reviewed file-change flow over stdio: a create is
+// allowed in destructive mode, an overwrite returns a plan instead of writing,
+// the plan applies exactly once with a bound token, a replay is refused, and a
+// plan whose pre-image changed is refused as stale.
+func TestReviewStdio(t *testing.T) {
+	bin := os.Getenv("PHUB_REMOTE_BIN")
+	if bin == "" {
+		t.Skip("PHUB_REMOTE_BIN is not set")
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+
+	cmd := exec.Command(bin,
+		"mcp",
+		"--root", root,
+		"--connection-id", "e2e-review",
+		"--run-id", "e2e-review",
+		"--review-mode", "destructive",
+		"--approval-pubkey", base64.StdEncoding.EncodeToString(pub),
+		"--state-key", "e2e",
+		"--state-dir", stateDir,
+		"--hub-protocol", "phub-remote/3",
+	)
+	cmd.Stderr = os.Stderr
+	cs, closeFn := connect(t, &mcp.CommandTransport{Command: cmd})
+	defer closeFn()
+
+	mustOK(t, call(t, cs, "write_file", map[string]any{"path": "a.txt", "content": "one\n"}), "create")
+	read := mustOK(t, call(t, cs, "read_file", map[string]any{"path": "a.txt"}), "read")
+	sha := headerField(t, read, "sha256")
+
+	paused := call(t, cs, "write_file", map[string]any{
+		"path": "a.txt", "content": "two\n", "expected_sha256": sha,
+	})
+	if !paused.IsError || !strings.Contains(text(t, paused), "approval_required") {
+		t.Fatalf("overwrite without approval: isError=%v text=%q", paused.IsError, text(t, paused))
+	}
+	afterReview := mustOK(t, call(t, cs, "read_file", map[string]any{"path": "a.txt"}), "read after review")
+	if !strings.Contains(afterReview, "one") {
+		t.Fatalf("reviewed write happened before approval: %q", afterReview)
+	}
+
+	payload := structured(t, paused)
+	errObj, _ := payload["error"].(map[string]any)
+	data, _ := errObj["data"].(map[string]any)
+	planID, _ := data["plan_id"].(string)
+	planSHA, _ := data["plan_sha256"].(string)
+	if planID == "" || planSHA == "" {
+		t.Fatalf("review data = %#v", data)
+	}
+	applyToken := mintApplyToken(t, priv, planID, planSHA, sha)
+
+	applied := call(t, cs, "apply_plan", map[string]any{
+		"plan_id": planID, "plan_sha256": planSHA,
+		"expected_sha256": sha, "approval_token": applyToken,
+	})
+	if applied.IsError {
+		t.Fatalf("apply_plan: %s", text(t, applied))
+	}
+	updated := mustOK(t, call(t, cs, "read_file", map[string]any{"path": "a.txt"}), "read after apply")
+	if !strings.Contains(updated, "two") {
+		t.Fatalf("approved write missing: %q", updated)
+	}
+
+	replayed := call(t, cs, "apply_plan", map[string]any{
+		"plan_id": planID, "plan_sha256": planSHA,
+		"expected_sha256": sha, "approval_token": applyToken,
+	})
+	if !replayed.IsError || !strings.Contains(text(t, replayed), "approval_token_replayed") {
+		t.Fatalf("replay: isError=%v text=%q", replayed.IsError, text(t, replayed))
+	}
+
+	// A plan whose pre-image changed must not overwrite the new content.
+	sha2 := headerField(t, updated, "sha256")
+	stalePlan := call(t, cs, "write_file", map[string]any{
+		"path": "a.txt", "content": "three\n", "expected_sha256": sha2,
+	})
+	if !stalePlan.IsError || !strings.Contains(text(t, stalePlan), "approval_required") {
+		t.Fatalf("second review: %q", text(t, stalePlan))
+	}
+	payload = structured(t, stalePlan)
+	errObj, _ = payload["error"].(map[string]any)
+	data, _ = errObj["data"].(map[string]any)
+	mustOK(t, call(t, cs, "exec", map[string]any{"command": "printf 'other\\n' > a.txt"}), "external change")
+	staleToken := mintApplyToken(t, priv,
+		data["plan_id"].(string), data["plan_sha256"].(string), sha2)
+	stale := call(t, cs, "apply_plan", map[string]any{
+		"plan_id": data["plan_id"], "plan_sha256": data["plan_sha256"],
+		"expected_sha256": sha2, "approval_token": staleToken,
+	})
+	if !stale.IsError || !strings.Contains(text(t, stale), "stale_patch") {
+		t.Fatalf("stale apply: isError=%v text=%q", stale.IsError, text(t, stale))
+	}
+	final := mustOK(t, call(t, cs, "read_file", map[string]any{"path": "a.txt"}), "read after stale")
+	if !strings.Contains(final, "other") {
+		t.Fatalf("stale apply changed the file: %q", final)
+	}
+}
+
+func headerField(t *testing.T, text, key string) string {
+	t.Helper()
+	for _, field := range strings.Fields(text) {
+		if strings.HasPrefix(field, key+"=") {
+			return strings.TrimPrefix(field, key+"=")
+		}
+	}
+	t.Fatalf("no %s in header: %q", key, text)
+	return ""
+}
+
+func mintApplyToken(t *testing.T, priv ed25519.PrivateKey, planID, planSHA, expected string) string {
+	t.Helper()
+	payload := map[string]any{
+		"v":             1,
+		"token_id":      fmt.Sprintf("e2e-apply-%d", time.Now().UnixNano()),
+		"run_id":        "e2e-review",
+		"connection_id": "e2e-review",
+		"tool":          "apply_plan",
+		"command_hash":  approval.HashApplyPlan(planID, planSHA, expected),
+		"exp":           time.Now().Add(time.Minute).Unix(),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
+	signature := ed25519.Sign(priv, []byte(payloadB64))
+	return approval.TokenPrefix + "." + payloadB64 + "." + base64.RawURLEncoding.EncodeToString(signature)
 }

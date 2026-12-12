@@ -96,7 +96,7 @@ func (d *Deps) authorize(tool string, command approval.Command, token string) (s
 		return "", failureWithData("approval_required", "user approval is required", data)
 	}
 
-	tokenID, err := d.Approval.Verify(token, command)
+	tokenID, err := d.Approval.Verify(token, tool, hash)
 	if err != nil {
 		code := "approval_token_invalid"
 		switch {
@@ -116,6 +116,42 @@ func (d *Deps) authorize(tool string, command approval.Command, token string) (s
 			Result:   "failed",
 			Approval: "token",
 		})
+		return "", failureWithData(code, "the approval token was refused", data)
+	}
+	return tokenID, nil
+}
+
+// verifyWriteToken checks one approval token for a write plan. It is kept
+// separate from authorize so apply_plan does not pretend to be a shell command.
+func (d *Deps) verifyWriteToken(tool, hash, token string) (string, *mcp.CallToolResult) {
+	data := map[string]any{"tool": tool, "command_hash": hash}
+	if d.Approval == nil {
+		return "", failureWithData(
+			"approval_unavailable",
+			"approval verification is unavailable; the change was not applied",
+			data,
+		)
+	}
+	if token == "" {
+		return "", failureWithData(
+			"approval_required",
+			"user approval is required",
+			data,
+		)
+	}
+	tokenID, err := d.Approval.Verify(token, tool, hash)
+	if err != nil {
+		code := "approval_token_invalid"
+		switch {
+		case errors.Is(err, approval.ErrExpired):
+			code = "approval_token_expired"
+		case errors.Is(err, approval.ErrMismatch):
+			code = "approval_token_mismatch"
+		case errors.Is(err, approval.ErrReplayed):
+			code = "approval_token_replayed"
+		case errors.Is(err, approval.ErrUnavailable):
+			code = "approval_unavailable"
+		}
 		return "", failureWithData(code, "the approval token was refused", data)
 	}
 	return tokenID, nil

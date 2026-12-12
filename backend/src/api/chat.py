@@ -2483,7 +2483,7 @@ async def decide_session_approval(
             connection,
             private_key=private_key,
             run_id=lease.run_id,
-            tool=approval.remote_tool,
+            tool="apply_plan" if approval.plan_id else approval.remote_tool,
             args=arguments,
             command_hash=approval.command_hash,
         )

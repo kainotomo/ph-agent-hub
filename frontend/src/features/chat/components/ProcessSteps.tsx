@@ -53,6 +53,8 @@ import {
 } from "../utils/buildSteps";
 import { getMessageStep } from "../services/chat";
 import { useQuery } from "@tanstack/react-query";
+import { extractDiffBlock } from "../utils/diff";
+import { WorkspaceDiff } from "./WorkspaceDiff";
 
 // ---------------------------------------------------------------------------
 // Internal: StepRow (lazy-fetch)
@@ -98,6 +100,8 @@ function StepRow({
   // Merge full body into step for rendering.
   const displayText = fullStep?.full_text ?? step.text ?? step.summary;
   const displayOutput = fullStep?.full_output ?? step.output;
+  const diffOutput =
+    typeof displayOutput === "string" ? extractDiffBlock(displayOutput) : null;
   // Shown when the body is not (yet) available — keeps the row informative
   // even if the lazy fetch fails.
   const fallbackText =
@@ -291,11 +295,23 @@ function StepRow({
                     overflow: "auto",
                   }}
                 >
-                  {displayOutput !== undefined
-                    ? typeof displayOutput === "string"
-                      ? displayOutput
-                      : JSON.stringify(displayOutput)
-                    : "(no output)"}
+                  {diffOutput ? (
+                    <>
+                      {diffOutput.before && (
+                        <div style={{ marginBottom: 6 }}>{diffOutput.before}</div>
+                      )}
+                      <WorkspaceDiff diff={diffOutput.diff} />
+                      {diffOutput.after && <div>{diffOutput.after}</div>}
+                    </>
+                  ) : displayOutput !== undefined ? (
+                    typeof displayOutput === "string" ? (
+                      displayOutput
+                    ) : (
+                      JSON.stringify(displayOutput)
+                    )
+                  ) : (
+                    "(no output)"
+                  )}
                 </div>
               )}
               {step.kind === "text" && (

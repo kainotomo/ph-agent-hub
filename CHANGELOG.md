@@ -54,6 +54,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (upgrade required) and writes a local `0600` JSONL audit line. Docs:
   `docs/remote-workspaces.md`, `remote/README.md`.
 
+- **Reviewable remote workspace edits (Issue #695)** — the helper now exposes
+  `edit_file` and `delete_file`, returns a full-file `sha256` from
+  `read_file`, and makes `write_file`/`edit_file`/`delete_file`
+  compare-and-swap: an unread or changed file is refused with `stale_patch`
+  and a bounded unified diff is returned for every mutation. A per-connection
+  `review_mode` (`off`, `destructive` default, `always`) can pause overwrites,
+  edits and deletes before anything is written; the helper keeps the exact
+  proposed operation in a short-lived `0600` plan, the hub stores only the plan
+  id/hashes plus an encrypted diff preview in `chat_run_approvals`, and an
+  approval applies it exactly once through the hidden `apply_plan` tool.
+  The chat gains a diff viewer for pending approvals and completed mutations;
+  Account Settings gains the review-mode selector. New
+  `workspace.write` audit fields cover operation, before/after hashes,
+  additions/deletions and the approval outcome. Helper protocol is
+  `phub-remote/3`. Docs: `docs/remote-workspaces.md`, `remote/README.md`.
+
+### Changed
+
+- **Remote file writes now require a pre-image hash (Issue #695)** —
+  overwriting an existing file with `write_file` requires the `sha256`
+  returned by `read_file`; `edit_file` and `delete_file` always require it.
+  The model-facing remedy is included in the `stale_patch` error. Existing
+  helper binaries are refused (`phub-remote/3`) and updated by the automatic
+  installer (#697).
+
 ### Fixed
 
 - **Dev frontend silently kept pre-upgrade dependencies (Issue #690)** —

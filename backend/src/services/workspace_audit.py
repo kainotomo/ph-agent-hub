@@ -196,24 +196,45 @@ async def record_write(
     sha256: str | None,
     result: str,
     error_code: str | None = None,
+    tool: str = "workspace_write_file",
+    operation: str | None = None,
+    before_sha256: str | None = None,
+    after_sha256: str | None = None,
+    additions: int | None = None,
+    deletions: int | None = None,
+    approved_by_user_id: str | None = None,
+    approved_by_email: str | None = None,
+    approved_by_name: str | None = None,
+    approval_id: str | None = None,
+    token_id: str | None = None,
 ) -> bool:
-    """Write the one ``workspace.write`` row for a write_file outcome."""
+    """Write the one ``workspace.write`` row for a file mutation outcome."""
 
     payload: dict[str, Any] = {
         "session_id": session_id,
         "run_id": run_id,
         "connection": _connection_snapshot(connection),
-        "tool": "workspace_write_file",
+        "tool": tool,
         "path": path,
+        "operation": operation,
         "bytes_written": bytes_written,
         "mode": mode,
         "sha256": sha256,
+        "before_sha256": before_sha256,
+        "after_sha256": after_sha256,
+        "additions": additions,
+        "deletions": deletions,
         "result": result,
         "error_code": error_code,
+        "approved_by": _approved_by(
+            approved_by_user_id, approved_by_email, approved_by_name
+        ),
+        "approval_id": approval_id,
+        "token_id": token_id,
         "recorded_at": _utcnow_iso(),
     }
     return await _write(
-        actor_user_id=actor_user_id,
+        actor_user_id=approved_by_user_id or actor_user_id,
         tenant_id=tenant_id,
         action=ACTION_WRITE,
         target_id=(connection or {}).get("id"),

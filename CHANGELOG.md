@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [4.0.0] — 2026-12-12
+
+This release completes the remote-workspace epic (#688): remote execution is
+enabled by default, the hub installs and keeps the helper current on each
+workspace host, and remote commands and file edits are approval-gated and
+audited.
 
 ### Added
 
@@ -22,9 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PUT /chat/session/{id}/workspace`. The chat UI gains a workspace picker,
   an active-workspace badge and an empty state; Account Settings gains the
   connection/key/test UI. Disabling a connection cancels its live runs through
-  the existing run registry. **No remote execution is wired in this release** —
-  the execution helper, approvals, audit and diff review are later children of
-  #688. Docs: `docs/remote-workspaces.md`.
+  the existing run registry. Docs: `docs/remote-workspaces.md`.
 - **phub-remote walking skeleton + validation gate (Issue #693)** — a
   first-party static Linux helper (`remote/`) that runs as
   `ssh <host> -- phub-remote mcp`: MCP over stdio, Landlock + rooted
@@ -34,8 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cwd/env state file. Hub integration is enabled by default through
   `WORKSPACE_REMOTE_EXECUTION_ENABLED` (set it to `false` to disable) and
   builds one `MCPStdioTool` per bound session; auto-select force-retains it. The backend image gains
-  `openssh-client`; the helper itself is a checksummed release artifact, not
-  bundled. CI builds linux/amd64 + arm64, runs the escape suite and publishes
+  `openssh-client`; the helper is a checksummed release artifact that the hub
+  bakes into the image and installs remotely (Issue #697). CI builds
+  linux/amd64 + arm64, runs the escape suite and publishes
   the gate transcript. The execution plane is enabled by default; operators can
   disable it with `WORKSPACE_REMOTE_EXECUTION_ENABLED=false`. Docs:
   `remote/README.md`, `docs/remote-workspaces-gate.md`.
@@ -69,6 +73,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `workspace.write` audit fields cover operation, before/after hashes,
   additions/deletions and the approval outcome. Helper protocol is
   `phub-remote/3`. Docs: `docs/remote-workspaces.md`, `remote/README.md`.
+
+- **Automatic remote helper install/update (Issue #697)** — the backend image
+  bakes in the pinned `phub-remote` release: `PHUB_REMOTE_VERSION=<tag>`
+  downloads both Linux binaries and `SHA256SUMS`, verifies the checksums and
+  writes `VERSION` in `/opt/phub-remote`. On the first workspace operation of a
+  session, and on every connection test, the hub asks the remote host for its
+  platform and its current `phub-remote --version`; when the remote build is
+  missing or stale it pushes the matching artifact over the connection's
+  verified SSH session and installs it, and a matching version/checksum is a
+  no-op. Verdicts are cached per connection for an hour and a failed install is
+  remembered for five minutes. A failure fails open: `last_error` is recorded,
+  one `workspace.helper_install_failed` audit row is written and the MCP tool is
+  still built. A successful install/update writes `workspace.helper_installed`,
+  persists `helper_version`, `helper_protocol`, `helper_sha256`,
+  `helper_installed_at` and `helper_checked_at` on the connection (returned by
+  the connection API) and adds migration `d9e3f4a5b6c7`. New settings:
+  `WORKSPACE_HELPER_AUTO_INSTALL`, `WORKSPACE_HELPER_ARTIFACT_DIR`,
+  `WORKSPACE_HELPER_CHECK_INTERVAL_SECONDS`, `WORKSPACE_HELPER_RETRY_SECONDS`
+  and `WORKSPACE_HELPER_INSTALL_TIMEOUT_SECONDS`; auto-install can be turned
+  off to restore manual installation. Docs: `docs/remote-workspaces.md`.
 
 ### Changed
 

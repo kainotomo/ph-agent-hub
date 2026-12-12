@@ -71,7 +71,9 @@ jobs:
           --health-retries 5
 
       minio:
-        image: minio/minio:latest
+        # minio/minio was removed from Docker Hub; this digest is a drop-in
+        # MinIO build serving the same S3 API and credentials.
+        image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
         command: server /data
         env:
           MINIO_ROOT_USER: minioaccess
@@ -182,7 +184,9 @@ jobs:
           --health-retries 5
 
       minio:
-        image: minio/minio:latest
+        # minio/minio was removed from Docker Hub; this digest is a drop-in
+        # MinIO build serving the same S3 API and credentials.
+        image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
         command: server /data
         env:
           MINIO_ROOT_USER: minioaccess

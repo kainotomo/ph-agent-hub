@@ -53,6 +53,9 @@ vi.mock("./", () => ({
   SessionStatsButton: () => <div data-testid="session-stats-button" />,
   TokenUsageButton: () => <div data-testid="token-usage-button" />,
   SessionUsageToolbar: () => <div data-testid="session-usage-toolbar" />,
+  WorkspaceApprovalCard: ({ approval }: { approval: { command: string } }) => (
+    <div data-testid="approval-card">{approval.command}</div>
+  ),
 }));
 
 const AUTO_ROUTE_VALUE = "__auto__";
@@ -90,6 +93,8 @@ vi.mock("../services/chat", () => ({
   listAlwaysOnTools: vi.fn().mockResolvedValue([]),
   getStreamStatus: mockGetStreamStatus,
   getRunState: mockGetRunState,
+  getPendingApprovals: mockGetPendingApprovals,
+  decideApproval: vi.fn(),
 }));
 
 const mockApi = vi.hoisted(() => vi.fn());
@@ -98,6 +103,9 @@ const mockStartReconnect = vi.hoisted(() => vi.fn());
 const mockResetStream = vi.hoisted(() => vi.fn());
 const mockListMessages = vi.hoisted(() => vi.fn());
 const mockGetRunState = vi.hoisted(() => vi.fn());
+const mockGetPendingApprovals = vi.hoisted(() =>
+  vi.fn().mockResolvedValue({ items: [], total: 0 }),
+);
 const mockSetActiveSession = vi.hoisted(() => vi.fn());
 // Mutable transport flag: tests can drive `streaming` the way the real hook
 // would (Issue #616).
@@ -1578,6 +1586,87 @@ describe("ChatWindow — finished run settles the visible turn (Issue #616)", ()
     });
 
     expect(screen.queryByText(/AI is thinking/i)).toBeNull();
+  });
+
+  it("shows the approval card from the durable row when the paused event was missed", async () => {
+    mockGetPendingApprovals.mockResolvedValue({
+      items: [
+        {
+          request_id: "req-1",
+          run_id: "run-1",
+          session_id: "test-session-1",
+          tool_name: "workspace_exec",
+          remote_tool: "exec",
+          command: "rm -f approval-demo.txt",
+          cwd: null,
+          workspace: { id: "conn-1", name: "Dev box" },
+          policy: [{ rule: "rm", match: "rm" }],
+          env_keys: [],
+          created_at: null,
+          expires_at: null,
+        },
+      ],
+      total: 1,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(tree(client, 0.1));
+    await settle();
+
+    const handlers = await startStreaming(client, rerender);
+    // Deliberately do NOT call onChatApprovalRequired: the terminal frame is
+    // the fallback path exercised here.
+    await act(async () => {
+      handlers.onRunTerminal({
+        session_id: "test-session-1",
+        outcome: "paused",
+        persisted: true,
+        message_id: "msg-1",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(await screen.findByTestId("approval-card")).toHaveTextContent(
+      "rm -f approval-demo.txt",
+    );
+  });
+
+  it("reconciles the approval card when the stream closes without the paused event", async () => {
+    mockGetPendingApprovals.mockResolvedValue({
+      items: [
+        {
+          request_id: "req-close",
+          run_id: "run-close",
+          session_id: "test-session-1",
+          tool_name: "workspace_exec",
+          remote_tool: "exec",
+          command: "rm -f closed.txt",
+          cwd: null,
+          workspace: { id: "conn-1", name: "Dev box" },
+          policy: [{ rule: "rm", match: "rm" }],
+          env_keys: [],
+          created_at: null,
+          expires_at: null,
+        },
+      ],
+      total: 1,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(tree(client, 0.1));
+    await settle();
+
+    const handlers = await startStreaming(client, rerender);
+    await act(async () => {
+      handlers.onClose();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(await screen.findByTestId("approval-card")).toHaveTextContent(
+      "rm -f closed.txt",
+    );
   });
 
   it("explains a failed terminal state even while the transport still reports streaming", async () => {

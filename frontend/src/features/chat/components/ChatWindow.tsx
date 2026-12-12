@@ -582,15 +582,39 @@ export const ChatWindow = React.memo(function ChatWindow({
   // the fetch on mount/focus makes the card survive a reload.
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
+  // A fetch that started before an SSE event or a session transition must not
+  // overwrite the newer state when it resolves late.
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
+  const approvalRevisionRef = useRef(0);
+  // A cancelled/denied request must not reappear from a late stream-close
+  // fetch while the backend is still settling it.
+  const suppressedApprovalRef = useRef<string | null>(null);
 
-  const refreshPendingApproval = useCallback(async () => {
-    if (!sessionId || demo || widget) {
+  const refreshPendingApproval = useCallback(async (clearIfEmpty = true) => {
+    const currentSession = sessionIdRef.current;
+    if (!currentSession || demo || widget) {
       setPendingApproval(null);
       return;
     }
+    const revision = approvalRevisionRef.current;
     try {
-      const data = await getPendingApprovals(sessionId);
-      setPendingApproval(data.items[0] ?? null);
+      const data = await getPendingApprovals(currentSession);
+      if (
+        sessionIdRef.current !== currentSession ||
+        approvalRevisionRef.current !== revision
+      ) {
+        return;
+      }
+      const next =
+        data.items.find(
+          (item) => item.request_id !== suppressedApprovalRef.current,
+        ) ?? null;
+      if (next) {
+        setPendingApproval(next);
+      } else if (clearIfEmpty) {
+        setPendingApproval(null);
+      }
     } catch {
       // No pending approval is the normal state; a network error is retried
       // on the next focus/reconnect.
@@ -598,9 +622,22 @@ export const ChatWindow = React.memo(function ChatWindow({
   }, [sessionId, demo, widget]);
 
   useEffect(() => {
+    approvalRevisionRef.current += 1;
+    suppressedApprovalRef.current = null;
     setPendingApproval(null);
-    void refreshPendingApproval();
+    void refreshPendingApproval(true);
   }, [refreshPendingApproval]);
+
+  // Issue #694 — once the run reports `paused`, poll the durable approval
+  // row until it is visible.  This covers a missed SSE event, a transient
+  // pending lookup that raced the row commit, and the temp→real session-id
+  // transition on a brand-new chat.
+  useEffect(() => {
+    if (runState.snapshot.phase !== "awaiting_approval") return;
+    void refreshPendingApproval(false);
+    const timer = setInterval(() => void refreshPendingApproval(false), 1000);
+    return () => clearInterval(timer);
+  }, [runState.snapshot.phase, refreshPendingApproval]);
 
   useEffect(() => {
     if (demo || widget || !sessionId) return;
@@ -1238,6 +1275,8 @@ export const ChatWindow = React.memo(function ChatWindow({
         },
         // Issue #694 — the run paused for a remote-command approval.
         onChatApprovalRequired: (data: PendingApproval) => {
+          approvalRevisionRef.current += 1;
+          suppressedApprovalRef.current = null;
           setPendingApproval(data);
         },
         // Issue #635 — non-fatal setup warnings (e.g. a subagent delegate
@@ -1491,6 +1530,14 @@ export const ChatWindow = React.memo(function ChatWindow({
             messageId: data.message_id,
             persisted: data.persisted,
           });
+          // Issue #694 — the approval row is the durable source of truth.
+          // The SSE event is best-effort (a cancel/retry can race the stream
+          // handover); fetching on the terminal frame guarantees the card
+          // appears without a browser refresh.
+          if (data.outcome === "paused") {
+            void refreshPendingApproval(false);
+            setTimeout(() => void refreshPendingApproval(false), 400);
+          }
         },
         onTransportError: (err: string) => {
           // The connection dropped mid-run (backend killed, network loss).
@@ -1576,6 +1623,13 @@ export const ChatWindow = React.memo(function ChatWindow({
           queryClient.invalidateQueries({ queryKey: ["messages", sessionId] });
         },
         onClose: () => {
+          // Issue #694 — the durable approval row may outlive the SSE event
+          // (paused run, replay gap, cancel/retry handover).  A closed stream
+          // is a cheap, reliable point to reconcile it.  Do not clear a live
+          // card from this fallback; only an empty mount/focus reconciliation
+          // may clear.
+          void refreshPendingApproval(false);
+          setTimeout(() => void refreshPendingApproval(false), 400);
           dispatchRunState({ type: "stream_closed" });
           // The server record is the authority; confirm the outcome when
           // the transport closes (mount/focus also reconcile).
@@ -1649,6 +1703,7 @@ export const ChatWindow = React.memo(function ChatWindow({
       setHandoffPending,
       fetchFollowUpQuestions, refetchLatestPage,
       startReconnect, resetStream, dispatchRunState, reconcileRunState,
+      refreshPendingApproval,
     ],
   );
 
@@ -1900,6 +1955,11 @@ export const ChatWindow = React.memo(function ChatWindow({
     setStreamingSegments([]);
     setStreamingTokens(null);
     setHandoffPending(false);
+    // Issue #694 — a retry is a fresh run, not the stopped one.  Without
+    // clearing this the reconnect guard treats the new run as already
+    // stopped and a stalled retry cannot recover its approval event.
+    stoppedSessionsRef.current.delete(sessionId);
+    reconnectAttemptedRef.current = false;
     // Issue #634 — retrying starts a new turn: stop preserving the old bubble.
     preserveAnswerRef.current = false;
     beginRun();
@@ -1943,7 +2003,10 @@ export const ChatWindow = React.memo(function ChatWindow({
   ]);
 
   const handleStop = async () => {
-    // Issue #694 — stopping a paused approval cancels it server-side.
+    // Issue #694 — stopping a paused approval cancels it server-side.  Keep
+    // its id suppressed so a late onClose fetch cannot resurrect it.
+    suppressedApprovalRef.current = pendingApproval?.request_id ?? null;
+    approvalRevisionRef.current += 1;
     setPendingApproval(null);
     // Issue #609 — a manual stop is `cancelled`, not an error.
     dispatchRunState({ type: "cancel_requested" });
@@ -1981,6 +2044,8 @@ export const ChatWindow = React.memo(function ChatWindow({
     setApprovalBusy(true);
     try {
       await decideApproval(sessionId, pendingApproval.request_id, approved);
+      suppressedApprovalRef.current = pendingApproval.request_id;
+      approvalRevisionRef.current += 1;
       setPendingApproval(null);
       if (approved) {
         // The paused run is terminal; begin a fresh local run state and
@@ -1995,7 +2060,7 @@ export const ChatWindow = React.memo(function ChatWindow({
       message.error(
         err instanceof Error ? err.message : "Could not record the approval decision",
       );
-      void refreshPendingApproval();
+      void refreshPendingApproval(true);
     } finally {
       setApprovalBusy(false);
     }

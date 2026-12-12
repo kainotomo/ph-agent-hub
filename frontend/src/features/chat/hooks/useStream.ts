@@ -1039,6 +1039,10 @@ export function useStream(apiPrefix: string = "chat") {
 
   const stopStream = useCallback(
     async (sessionId: string) => {
+      // Capture the controller BEFORE the cancel round-trip.  A Retry can
+      // start a new stream while the DELETE is in flight; the safety-net
+      // abort must never kill that newer stream.
+      const controller = abortRef.current;
       // 1. Tell the backend to cancel via Redis flag — the agent runner
       //    checks this on every token yield, breaks, persists the partial
       //    response, and ends the stream normally.
@@ -1057,22 +1061,24 @@ export function useStream(apiPrefix: string = "chat") {
       } catch {
         // Best effort
       }
-      // Remove from active set immediately — user explicitly stopped this agent.
-      removeStreamingSession(sessionId);
+      // Only clear the active set for THIS stream.  A retry may already
+      // have registered its own stream while the DELETE was in flight.
+      if (abortRef.current === controller) {
+        removeStreamingSession(sessionId);
+      }
       // 2. Schedule a safety-net abort in case the backend doesn't finish
       //    within 2 s (e.g. stuck in a long tool call).  When the backend
       //    shuts down cleanly the onclose handler fires and does the final
       //    setStreaming(false) + setStreamingSessionId(null).
-      const controller = abortRef.current;
       if (controller) {
         setTimeout(() => {
-          if (!controller.signal.aborted) {
+          if (abortRef.current === controller && !controller.signal.aborted) {
             controller.abort();
             setStreaming(false);
             setStreamingSessionId(null);
           }
         }, 2000);
-      } else {
+      } else if (abortRef.current === controller) {
         setStreaming(false);
         setStreamingSessionId(null);
       }

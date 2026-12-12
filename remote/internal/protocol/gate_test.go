@@ -31,12 +31,12 @@ func TestGateReplaysInitialize(t *testing.T) {
 func TestGateRefusesUnknownProtocol(t *testing.T) {
 	line := `{"jsonrpc":"2.0","id":42,"method":"initialize","params":{}}` + "\n"
 	var out bytes.Buffer
-	_, err := Gate(strings.NewReader(line), &out, "phub-remote/2")
+	_, err := Gate(strings.NewReader(line), &out, "phub-remote/3")
 	if !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("err = %v, want ErrUnsupported", err)
 	}
 	text := out.String()
-	for _, want := range []string{"-32010", "unsupported_hub_protocol", "phub-remote/1", "phub-remote/2", `"id":42`} {
+	for _, want := range []string{"-32010", "unsupported_hub_protocol", "phub-remote/2", "phub-remote/3", `"id":42`} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("error response missing %q: %s", want, text)
 		}

@@ -48,6 +48,16 @@ class WorkspaceConnection(Base):
     ssh_user: Mapped[str] = mapped_column(String(255), nullable=False)
     root_path: Mapped[str] = mapped_column(String(1024), nullable=False)
     host_key_fingerprint: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Issue #694 — per-connection Ed25519 key pair used to sign approval
+    # tokens.  The private key is encrypted at rest and never returned by the
+    # API; the public key is passed to the helper over the authenticated SSH
+    # stdio command.
+    approval_private_key: Mapped[str | None] = mapped_column(
+        EncryptedText(), nullable=True
+    )
+    approval_public_key: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
     tool_id: Mapped[str | None] = mapped_column(
         CHAR(36), ForeignKey("tools.id", ondelete="SET NULL"), nullable=True
     )

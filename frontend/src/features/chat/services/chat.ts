@@ -940,3 +940,46 @@ export async function autopilotSteer(
     },
   );
 }
+
+// ---------------------------------------------------------------------------
+// Pending Approvals — Issue #694
+// ---------------------------------------------------------------------------
+
+export interface PendingApproval {
+  request_id: string;
+  run_id: string;
+  session_id: string;
+  tool_name: string;
+  remote_tool: string;
+  command: string;
+  cwd: string | null;
+  workspace: {
+    id: string;
+    name: string;
+    host?: string | null;
+    root_path?: string | null;
+  };
+  policy: Array<{ rule: string; match: string }>;
+  env_keys: string[];
+  created_at: string | null;
+  expires_at: string | null;
+}
+
+export function getPendingApprovals(
+  sessionId: string,
+): Promise<{ items: PendingApproval[]; total: number }> {
+  return api<{ items: PendingApproval[]; total: number }>(
+    `/chat/session/${sessionId}/approvals`,
+  );
+}
+
+export function decideApproval(
+  sessionId: string,
+  requestId: string,
+  approved: boolean,
+): Promise<{ request_id: string; status: string; run_id?: string }> {
+  return api<{ request_id: string; status: string; run_id?: string }>(
+    `/chat/session/${sessionId}/approvals/${requestId}`,
+    { method: "POST", body: { approved } },
+  );
+}

@@ -278,10 +278,29 @@ class Settings(BaseSettings):
     workspace tools (the connection test reports ``helper_missing``); it never
     breaks the chat turn."""
 
-    WORKSPACE_HELPER_PROTOCOL: str = "phub-remote/1"
+    WORKSPACE_HELPER_PROTOCOL: str = "phub-remote/2"
     """Hub/helper protocol capability passed to ``phub-remote mcp``.  The
     helper refuses an unknown value with ``unsupported_hub_protocol`` instead
-    of silently degrading."""
+    of silently degrading.  ``phub-remote/2`` is the first protocol that
+    enforces the destructive-command approval token; an older helper refuses
+    the connection (fail closed) rather than executing unapproved commands."""
+
+    WORKSPACE_APPROVAL_TTL_SECONDS: int = 900
+    """How long a paused chat run waits for an approval decision before the
+    request expires (and is audited as ``approval_expired``)."""
+
+    WORKSPACE_APPROVAL_TOKEN_TTL_SECONDS: int = 300
+    """Lifetime of the short-lived Ed25519 approval token minted when a user
+    approves a command.  The helper also enforces the expiry and single use."""
+
+    WORKSPACE_APPROVAL_SWEEP_SECONDS: int = 60
+    """Cadence of the background sweep that expires stale approval requests
+    and audits them."""
+
+    WORKSPACE_AUDIT_COMMAND_MAX_CHARS: int = 4096
+    """Maximum command length stored in the audit payload and shown in the
+    approval UI.  A destructive command longer than this is refused before it
+    can execute because the user cannot review it."""
 
     # --- Context-pressure telemetry (Issue #653) ---
     AGENT_CONTEXT_PRESSURE_MULTIPLIER: float = 20.0

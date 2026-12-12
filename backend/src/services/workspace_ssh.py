@@ -149,6 +149,20 @@ def parse_helper_version(stdout: str | bytes | None) -> str | None:
     return lines[0][:120]
 
 
+def parse_helper_protocol(stdout: str | bytes | None) -> str | None:
+    """Return the ``protocol <value>`` line from ``helper --version`` output."""
+
+    if stdout is None:
+        return None
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", "replace")
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("protocol "):
+            return stripped.split(None, 1)[1].strip()[:64] or None
+    return None
+
+
 def map_ssh_exception(exc: BaseException) -> tuple[str, str]:
     """Map an asyncssh/OS exception to a named code and a safe message."""
 
@@ -471,6 +485,11 @@ async def probe_connection(
                         timeout=probe_timeout,
                     )
                     helper_version = parse_helper_version(version_probe.stdout)
+                    helper_protocol = parse_helper_protocol(version_probe.stdout)
+                    if helper_protocol != settings.WORKSPACE_HELPER_PROTOCOL:
+                        # Issue #694 — the approval enforcement lives in /2;
+                        # an older helper is refused by the execution plane.
+                        warnings.append("helper_protocol_mismatch")
                 except Exception:  # noqa: BLE001 - version is best-effort
                     helper_version = None
             else:

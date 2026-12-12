@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 
+	"github.com/kainotomo/ph-agent-hub/remote/internal/policy"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/sandbox"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/tools"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/version"
@@ -25,6 +26,13 @@ func New(deps *tools.Deps, info sandbox.Info, logger *slog.Logger) *mcp.Server {
 		"landlock_abi":     info.ABI,
 		"network_denied":   info.NetworkDenied,
 		"state_persistent": true,
+		"policy_version":   policy.Version,
+		"approval": map[string]any{
+			"supported":    deps.Approval != nil,
+			"token_format": "ed25519-v1",
+			"replay_store": "state-dir",
+		},
+		"audit": map[string]any{"local": "0600-jsonl"},
 		"tools": []string{
 			"exec", "read_file", "write_file", "search", "git_status",
 			"git_diff", "run_start", "run_output", "run_cancel", "state_reset",

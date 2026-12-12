@@ -59,6 +59,7 @@ from .context_budget import (
     prompt_budget_for,
 )
 from .subagent_bus import SubagentBus, register_bus, remove_bus
+from . import workspace_gate
 from .usage_buckets import usage_buckets
 from .deepseek_patch import contains_dsml, strip_dsml_markers
 from .subagent_events import (
@@ -2975,6 +2976,8 @@ async def _resolve_tool_callables(
                     cleanup_clients.append(_extra_cleanup)
                 # Issue #651 — MCP exposes no ``.func`` until it is connected,
                 # so its FunctionTools are wrapped here, before the agent run.
+                if getattr(item, "_phub_workspace_connection_id", None):
+                    workspace_gate.install_workspace_gate(item)
                 _wrap_mcp_tool_output(item, context_length=context_length)
                 logger.info("Connected MCP tool '%s'", getattr(item, "name", "unknown"))
             except Exception:
@@ -3508,6 +3511,8 @@ async def _auto_select_tools(
                     cleanup_clients.append(_extra_cleanup)
                 # Issue #651 — wrap the MCP-discovered FunctionTools before
                 # the agent run can invoke them.
+                if getattr(item, "_phub_workspace_connection_id", None):
+                    workspace_gate.install_workspace_gate(item)
                 _wrap_mcp_tool_output(item, context_length=context_length)
                 logger.info("Connected MCP tool '%s'", getattr(item, "name", "unknown"))
             except Exception:
@@ -4707,6 +4712,8 @@ async def run_agent_stream(
     extra_tools: list | None = None,
     function_invocation_kwargs: dict | None = None,
     skip_user_persist: bool = False,
+    run_id: str | None = None,
+    approval_resume: dict | None = None,
 ) -> AsyncIterator[dict]:
     """Assemble and run a MAF agent, yielding typed SSE event dicts.
 
@@ -4734,6 +4741,13 @@ async def run_agent_stream(
             user's original message was already persisted by the caller
             (``_handle_streaming_autopilot``) before the background task
             started.
+        run_id: Issue #694 — the authoritative chat run id.  Passed to the
+            helper as ``--run-id`` and used to bind approval tokens.  When
+            absent (widget/demo/autopilot) a destructive command is refused
+            with ``approval_unavailable`` instead of pausing.
+        approval_resume: Issue #694 — the plain-dict grant built after the
+            user approved a paused command.  When set, the run executes that
+            exact command once and continues the model from its result.
 
     Yields:
         Dicts with ``event`` and ``data`` keys suitable for
@@ -4763,6 +4777,12 @@ async def run_agent_stream(
         "email": getattr(current_user, "email", "") or "",
         "full_name": getattr(current_user, "display_name", "") or "",
     }
+
+    # Issue #694 — the gate context is set at the top of the try below so the
+    # workspace tool builder sees the run id; reset in the finally.
+    _gate_token = None
+    if approval_resume is not None:
+        skip_user_persist = True
 
     accumulated_text: str = ""
     accumulated_reasoning: str = ""
@@ -4835,6 +4855,14 @@ async def run_agent_stream(
     accumulated_text = ""
 
     try:
+        _gate_token = workspace_gate.set_run_context(
+            run_id=run_id,
+            session_id=session_id,
+            user_id=user_info["id"] or session_data.get("user_id", ""),
+            tenant_id=tenant_id,
+            is_temporary=bool(is_temporary),
+            user_message=user_message,
+        )
         # ---- 1-6. Resolve session config --------------------------------
         cfg = await _resolve_session_config(db, session_data, tenant_id, current_user, file_ids=file_ids, user_message=user_message)
         # Issue #634 — read every model attribute the terminal path needs now,
@@ -4875,21 +4903,48 @@ async def run_agent_stream(
         # replayed history instead of appearing twice.
         _context_stats: dict = {}
         _context_plan: dict = {}
-        contextualized_message, summary_info = await _maybe_summarize_and_build_context(
-            db=db,
-            session_data=session_data,
-            cfg=cfg,
-            user_message=user_message,
-            context_stats=_context_stats,
-            tool_definition_tokens=_estimate_tool_definitions(
-                _stream_tools, estimate=estimate_tokens_conservative
-            ),
-            exclude_message_ids={user_msg_id} if user_msg_id else None,
-            plan_out=_context_plan,
-        )
-        _history_messages = int(_context_stats.get("history_messages", 0) or 0)
-        _contextualized = bool(_context_stats.get("contextualized", False))
+        input_messages = None
+        summary_info = None
+        if approval_resume is not None:
+            # Issue #694 — execute the approved command once, then hand the
+            # model a fabricated tool-call/result pair to continue from.
+            input_messages, _resume_events = await workspace_gate.prepare_resume(
+                approval_resume,
+                active_tool_callables=cfg.active_tool_callables,
+                cap_chars=_compute_tool_output_cap(
+                    getattr(cfg.model, "context_length", None)
+                ),
+            )
+            for _resume_event in _resume_events:
+                yield _resume_event
+            contextualized_message = "(resumed after an approved command)"
+            _history_messages = 0
+            _contextualized = False
+        else:
+            contextualized_message, summary_info = await _maybe_summarize_and_build_context(
+                db=db,
+                session_data=session_data,
+                cfg=cfg,
+                user_message=user_message,
+                context_stats=_context_stats,
+                tool_definition_tokens=_estimate_tool_definitions(
+                    _stream_tools, estimate=estimate_tokens_conservative
+                ),
+                exclude_message_ids={user_msg_id} if user_msg_id else None,
+                plan_out=_context_plan,
+            )
+            _history_messages = int(_context_stats.get("history_messages", 0) or 0)
+            _contextualized = bool(_context_stats.get("contextualized", False))
         _stream_token_info["context_plan"] = _context_plan
+        if (
+            approval_resume is None
+            and getattr(cfg, "execution_type", "") in ("workflow", "workflow_based")
+        ):
+            # Issue #694 — workflow runs keep their own approval machinery;
+            # the workspace gate refuses rather than pausing mid-workflow.
+            _gate_context = workspace_gate.current_context()
+            if _gate_context is not None:
+                _gate_context.pauses_allowed = False
 
         # ---- Pre-flight balance check -----------------------------------------
         if current_user is not None:
@@ -4973,6 +5028,7 @@ async def run_agent_stream(
                 budget=cfg.run_budget,
                 history_messages=_history_messages,
                 contextualized=_contextualized,
+                input_messages=input_messages,
                 # Issue #661 — the wrap-up call needs the user's actual
                 # request, not the history-prefixed agent input.
                 original_user_message=user_message,
@@ -5214,12 +5270,22 @@ async def run_agent_stream(
                 except Exception:
                     logger.debug("Failed to close client %s", type(client).__name__, exc_info=True)
 
+        if _gate_token is not None:
+            workspace_gate.reset_run_context(_gate_token)
+
     # ---- Issue #608: exactly one producer-reported terminal state -------
     # Reached on every path that is not a GeneratorExit.  `completed` is
     # only claimable when an assistant message was actually persisted;
     # otherwise the run is a failure that the durable record can explain.
+    _approval_pending = bool(_stream_token_info.get("approval_pending"))
     if terminal_outcome is None:
-        if cancelled_by_flag:
+        if _approval_pending and assistant_persisted:
+            # Issue #694 — the run ended its turn waiting for a command
+            # approval.  The run row is terminal (`paused`) so a decision can
+            # start a fresh resume run; the pending request lives in
+            # chat_run_approvals and survives a reload.
+            terminal_outcome = "paused"
+        elif cancelled_by_flag:
             terminal_outcome = "cancelled"
         elif assistant_persisted and accumulated_text.strip():
             terminal_outcome = "completed"
@@ -5301,10 +5367,11 @@ async def run_agent_stream(
         }),
     }
 
-    if cfg is not None and terminal_outcome != "failed":
+    if cfg is not None and terminal_outcome not in ("failed", "paused"):
         # Issue #634 — reuse the pre-run snapshot: the ORM Model instance may
         # be expired (or detached) by the time the background task runs, so
-        # it must never be read here.
+        # it must never be read here.  Issue #694 — a paused turn has no
+        # answer to generate follow-ups/tags from.
         _schedule_post_response_tasks(
             model_snapshot=model_info,
             system_prompt=cfg.system_prompt,
@@ -5452,6 +5519,7 @@ async def _run_agent_stream(
     history_messages: int = 0,
     contextualized: bool = False,
     original_user_message: str | None = None,
+    input_messages: Any | None = None,
 ) -> AsyncIterator[dict]:
     """Run a MAF Agent in streaming mode, yielding SSE event dicts.
 
@@ -5542,6 +5610,8 @@ async def _run_agent_stream(
     turn_notes: list[str] = []
     # Set when the stream is terminated early (step cap / detected loop).
     stop_reason: str | None = None
+    # Issue #694 — set when a workspace tool paused for a command approval.
+    approval_requested: dict | None = None
     # Issue #595 — run-budget accounting.  ``tool_calls`` counts individual
     # executions (a parallel batch is N calls but one step); ``stream_usage_*``
     # accumulate the provider-reported usage of every model round-trip.
@@ -5654,7 +5724,7 @@ async def _run_agent_stream(
     # degenerate round falls back to the #579 wrap-up instead of an empty
     # answer.
     attempt = 0
-    run_inputs: Any = user_message
+    run_inputs: Any = input_messages if input_messages is not None else user_message
     # Provider-reported reason the last model round ended (Issue #639).
     # Issue #642 — reset per round (in ``_close_round``) so a value from an
     # earlier round can never be attributed to the round that ended the turn.
@@ -6189,6 +6259,26 @@ async def _run_agent_stream(
                     if call_id:
                         tool_started_at_s[call_id] = time.monotonic()
                     _handle_streaming_function_call(content, pending_calls)
+                elif content_type == "function_approval_request":
+                    # Issue #694 — MAF surfaced the approval request created
+                    # by the workspace gate.  Emit the governed event and end
+                    # the turn in the paused state.
+                    pending = workspace_gate.pop_pending()
+                    if pending is None:
+                        logger.warning(
+                            "function_approval_request for session %s has no "
+                            "pending workspace approval row; ignoring",
+                            session_id,
+                        )
+                    else:
+                        for _approval_event in _workspace_approval_events(
+                            pending, session_id=session_id, message_id=message_id
+                        ):
+                            yield _approval_event
+                        approval_requested = pending
+                        stop_reason = "approval_pending"
+                        stream_end = "approval"
+                        pending_calls.clear()
                 elif content_type in ("function_result", "tool_result"):
                     round_tool_activity += 1
                     round_tool_results += 1
@@ -6214,6 +6304,10 @@ async def _run_agent_stream(
                         resolved_args = _resolve_tool_arguments(
                             pending.get("args_str", ""), output
                         )
+                    # Issue #694 — never persist/SSE workspace env VALUES.
+                    resolved_args = workspace_gate.redact_tool_arguments(
+                        tool_name, resolved_args
+                    )
 
                     # Issue #579 — record the call for runaway-loop detection and
                     # for the early-stop wrap-up prompt.
@@ -6287,6 +6381,10 @@ async def _run_agent_stream(
                             "key": memory_key,
                             "success": success,
                         }, session_id=session_id, message_id=message_id)
+
+            # Issue #694 — a pending approval ends the turn after this update.
+            if approval_requested is not None:
+                break
 
             # Issue #639 — a chunk carrying finish_reason closes a model round.
             # Snapshot its counters so the round that ends the stream can be
@@ -6526,6 +6624,24 @@ async def _run_agent_stream(
                     stop_reason = "loop"
                     stream_end = "loop"
                     break
+
+        # Issue #694 — some MAF versions only surface the approval request in
+        # the final response, not as a streaming update.  Consume the gate's
+        # pending slot here so the run still pauses instead of retrying.
+        if approval_requested is None:
+            pending = workspace_gate.pop_pending()
+            if pending is not None:
+                for _approval_event in _workspace_approval_events(
+                    pending, session_id=session_id, message_id=message_id
+                ):
+                    yield _approval_event
+                approval_requested = pending
+                if stop_reason is None:
+                    stop_reason = "approval_pending"
+                    stream_end = "approval"
+                    pending_calls.clear()
+        if approval_requested is not None and token_counts is not None:
+            token_counts["approval_pending"] = True
 
         # ---- Issue #645 — never leave an abandoned run executing ----------
         # The loop stopped pulling but MAF may still be running the model call
@@ -7081,6 +7197,47 @@ def _sse_event(
     if message_id is not None and "message_id" not in payload:
         payload["message_id"] = message_id
     return {"event": event, "data": json.dumps(payload)}
+
+
+def _workspace_approval_events(
+    pending: dict,
+    *,
+    session_id: str,
+    message_id: str,
+) -> list[dict]:
+    """Build the ``tool_start`` + ``chat_approval_required`` pair (Issue #694)."""
+
+    tool_call_id = pending.get("tool_call_id") or pending.get("request_id") or ""
+    tool_name = pending.get("tool_name") or "workspace_exec"
+    arguments: dict[str, Any] = {
+        "command": pending.get("command"),
+        "cwd": pending.get("cwd"),
+    }
+    env_keys = pending.get("env_keys") or []
+    if env_keys:
+        arguments["env"] = {str(key): "***" for key in env_keys}
+    approval_payload = {
+        **pending,
+        "type": "function_approval_request",
+    }
+    return [
+        _sse_event(
+            "tool_start",
+            {
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+            },
+            session_id=session_id,
+            message_id=message_id,
+        ),
+        _sse_event(
+            "chat_approval_required",
+            approval_payload,
+            session_id=session_id,
+            message_id=message_id,
+        ),
+    ]
 
 
 def _diagnostic_events(

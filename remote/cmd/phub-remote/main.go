@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"syscall"
 
+	"github.com/kainotomo/ph-agent-hub/remote/internal/approval"
+	"github.com/kainotomo/ph-agent-hub/remote/internal/audit"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/execx"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/install"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/protocol"
@@ -54,7 +56,7 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  phub-remote mcp --root <abs> --connection-id <id> [flags]
+  phub-remote mcp --root <abs> --connection-id <id> [--run-id <id>] [--approval-pubkey <b64>] [flags]
   phub-remote install [--prefix ~/.local/bin] [--add-to-path]
   phub-remote uninstall [--purge-state] [--force]
   phub-remote --version
@@ -83,6 +85,8 @@ func runMCP(args []string) int {
 	stateKey := fs.String("state-key", "default", "opaque per-connection/user state key")
 	stateDir := fs.String("state-dir", "", "state directory (default ~/.local/state/ph-agent-hub)")
 	hubProtocol := fs.String("hub-protocol", version.Protocol, "hub protocol capability")
+	runID := fs.String("run-id", "", "authoritative chat run id (binds approval tokens)")
+	approvalPubkey := fs.String("approval-pubkey", "", "base64 Ed25519 public key for approval tokens")
 	allowNetwork := fs.Bool("allow-network", false, "do not deny network access")
 	debug := fs.Bool("debug", false, "debug logging")
 	defaults := execx.DefaultLimits()
@@ -108,6 +112,10 @@ func runMCP(args []string) int {
 	}
 	if !idRe.MatchString(*stateKey) {
 		fmt.Fprintln(os.Stderr, "mcp: invalid --state-key")
+		return 2
+	}
+	if *runID != "" && !idRe.MatchString(*runID) {
+		fmt.Fprintln(os.Stderr, "mcp: invalid --run-id")
 		return 2
 	}
 
@@ -148,6 +156,28 @@ func runMCP(args []string) int {
 	if err != nil {
 		logger.Error("invalid state store", "error", err)
 		return 2
+	}
+
+	auditWriter := audit.NewWriter(
+		filepath.Join(dir, "audit-"+*stateKey+".log"),
+		audit.DefaultMaxBytes,
+	)
+
+	var verifier *approval.Verifier
+	if *approvalPubkey != "" && *runID != "" {
+		verifier, err = approval.NewVerifier(
+			*approvalPubkey,
+			*connectionID,
+			*runID,
+			filepath.Join(dir, "used-tokens-"+*stateKey+".json"),
+		)
+		if err != nil {
+			logger.Error("invalid approval configuration", "error", err)
+			return 2
+		}
+	} else if *approvalPubkey != "" || *runID != "" {
+		logger.Warn("approval configuration is incomplete; destructive commands will be refused",
+			"run_id_set", *runID != "", "approval_pubkey_set", *approvalPubkey != "")
 	}
 
 	info := sandbox.Apply(sandbox.Options{
@@ -191,6 +221,9 @@ func runMCP(args []string) int {
 		Runs:         registry,
 		SandboxErr:   sandboxErr,
 		ConnectionID: *connectionID,
+		RunID:        *runID,
+		Approval:     verifier,
+		Audit:        auditWriter,
 		Logger:       logger,
 	}
 	srv := server.New(deps, info, logger)

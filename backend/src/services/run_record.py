@@ -41,7 +41,7 @@ ERROR_MESSAGE_MAX_CHARS = 1000
 ERROR_CODE_MAX_CHARS = 64
 
 #: `outcome` values accepted by the table.
-TERMINAL_OUTCOMES = {"completed", "failed", "cancelled", "lost"}
+TERMINAL_OUTCOMES = {"completed", "failed", "cancelled", "lost", "paused"}
 
 
 def _utcnow() -> datetime:
@@ -309,6 +309,43 @@ async def finalize_run(
         snapshot.get("client_attached"), snapshot.get("last_event_seq"),
     )
     return snapshot
+
+
+async def resolve_paused_run(
+    *,
+    run_id: str,
+    outcome: str,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    db: AsyncSession | None = None,
+) -> bool:
+    """Transition a ``paused`` run row to its final decision outcome.
+
+    Issue #694 — a run that paused for a command approval is already finalized
+    with ``outcome=paused``.  When the request is denied, cancelled or expires,
+    the run never resumes, so the row is corrected to ``cancelled``/``failed``
+    to stop clients showing a stale "awaiting approval" state.  Only a row
+    whose current outcome is exactly ``paused`` is updated; a resume run has
+    its own row and is never touched.
+    """
+
+    if outcome == "paused" or outcome not in TERMINAL_OUTCOMES:
+        raise ValueError("resolve_paused_run requires a different terminal outcome")
+
+    async with _session_scope(db) as session:
+        result = await session.execute(
+            update(ChatRun)
+            .where(ChatRun.id == run_id, ChatRun.outcome == "paused")
+            .values(
+                outcome=outcome,
+                error_code=(error_code or None),
+                error_message=(
+                    error_message[:ERROR_MESSAGE_MAX_CHARS] if error_message else None
+                ),
+            )
+        )
+        await session.commit()
+        return bool(getattr(result, "rowcount", 0))
 
 
 # ---------------------------------------------------------------------------

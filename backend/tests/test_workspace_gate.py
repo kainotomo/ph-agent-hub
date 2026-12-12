@@ -1,0 +1,361 @@
+"""Unit tests for the remote-workspace approval gate (Issue #694)."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from agent_framework import Content, UserInputRequiredException
+from agent_framework.exceptions import ToolExecutionException
+
+from src.agents import workspace_gate
+
+pytestmark = [pytest.mark.unit]
+
+
+def _mcp_tool(*functions):
+    return SimpleNamespace(
+        name="workspace_conn-1",
+        _phub_workspace_connection_id="conn-1",
+        _phub_workspace_meta={
+            "id": "conn-1",
+            "name": "Dev box",
+            "host": "dev.example.com",
+            "root_path": "/srv/app",
+        },
+        _functions=list(functions),
+    )
+
+
+def _fn(remote="exec", func=None):
+    return SimpleNamespace(
+        name=f"workspace_{remote}",
+        additional_properties={"_mcp_remote_name": remote},
+        func=func,
+    )
+
+
+def _ctx(arguments):
+    return SimpleNamespace(arguments=arguments)
+
+
+def _approval_error(command="rm -rf x", hash_="a" * 64, findings=None):
+    return ToolExecutionException(
+        json.dumps(
+            {
+                "error": {
+                    "code": "approval_required",
+                    "message": "user approval is required",
+                    "data": {
+                        "policy_version": "destructive_shell/v1",
+                        "findings": findings or [{"rule": "rm", "match": "rm"}],
+                        "command_hash": hash_,
+                        "env_keys": [],
+                        "tool": "exec",
+                    },
+                }
+            }
+        )
+    )
+
+
+def test_redact_tool_arguments_replaces_env_values():
+    args = {"command": "make", "env": {"SECRET": "hunter2"}}
+    redacted = workspace_gate.redact_tool_arguments("workspace_exec", args)
+    assert redacted["env"] == {"SECRET": "***"}
+    assert args["env"]["SECRET"] == "hunter2"
+
+
+def test_redact_tool_arguments_leaves_other_tools_alone():
+    args = {"env": {"A": "1"}}
+    assert workspace_gate.redact_tool_arguments("other", args) == args
+
+
+def test_parse_helper_error():
+    parsed = workspace_gate._parse_helper_error(
+        _approval_error(findings=[{"rule": "rm", "match": "rm"}])
+    )
+    assert parsed is not None
+    code, _error, data = parsed
+    assert code == "approval_required"
+    assert data["findings"][0]["rule"] == "rm"
+
+
+def test_parse_helper_error_ignores_non_json():
+    assert workspace_gate._parse_helper_error(RuntimeError("boom")) is None
+
+
+async def test_approval_request_pauses_and_records_pending():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(func=destructive)
+    tool = _mcp_tool(fn)
+    assert workspace_gate.install_workspace_gate(tool) == 1
+
+    display = {
+        "request_id": "req-1",
+        "run_id": "run-1",
+        "session_id": "sess-1",
+        "tool_name": "workspace_exec",
+        "remote_tool": "exec",
+        "command": "rm -rf x",
+        "cwd": None,
+        "workspace": {"id": "conn-1", "name": "Dev box"},
+        "policy": [{"rule": "rm", "match": "rm"}],
+        "env_keys": [],
+        "created_at": "2026-12-11T00:00:00Z",
+        "expires_at": "2026-12-11T00:15:00Z",
+        "tool_call_id": "phubreq1",
+    }
+
+    token = workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="clean the build",
+    )
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value=display),
+        ) as create_pending:
+            with pytest.raises(UserInputRequiredException) as exc_info:
+                await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+        create_pending.assert_awaited_once()
+        content = exc_info.value.contents[0]
+        assert content.type == "function_approval_request"
+        assert content.additional_properties["phub_approval_id"]
+        pending = workspace_gate.pop_pending()
+        assert pending is not None
+        assert pending["command"] == "rm -rf x"
+    finally:
+        workspace_gate.reset_run_context(token)
+
+
+async def test_approval_refused_without_run_id_is_audited():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(func=destructive)
+    tool = _mcp_tool(fn)
+    workspace_gate.install_workspace_gate(tool)
+    token = workspace_gate.set_run_context(
+        run_id=None,
+        session_id="sess-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="clean",
+    )
+    try:
+        with patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            with pytest.raises(ToolExecutionException):
+                await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+    finally:
+        workspace_gate.reset_run_context(token)
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "approval_unavailable"
+
+
+async def test_non_destructive_command_is_audited_once():
+    async def ok(ctx=None, **kwargs):
+        return [Content.from_text(
+            "[exit_code=0 cwd=/srv/app duration_ms=12 output_bytes=3 truncated=false]"
+        )]
+
+    fn = _fn(func=ok)
+    tool = _mcp_tool(fn)
+    workspace_gate.install_workspace_gate(tool)
+    token = workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="build",
+    )
+    try:
+        with patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(
+                ctx=_ctx({"command": "make build", "env": {"A": "1"}})
+            )
+    finally:
+        workspace_gate.reset_run_context(token)
+    assert result
+    audit.assert_awaited_once()
+    kwargs = audit.await_args.kwargs
+    assert kwargs["result"] == "executed"
+    assert kwargs["exit_code"] == 0
+    assert kwargs["duration_ms"] == 12
+    assert "output" not in kwargs
+
+
+async def test_write_file_audits_metadata_only():
+    async def write(ctx=None, **kwargs):
+        return [Content.from_text("[wrote 5 bytes to a.txt mode=0644]")]
+
+    fn = _fn(remote="write_file", func=write)
+    tool = _mcp_tool(fn)
+    workspace_gate.install_workspace_gate(tool)
+    token = workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="write",
+    )
+    try:
+        with patch.object(
+            workspace_gate.workspace_audit,
+            "record_write",
+            AsyncMock(return_value=True),
+        ) as audit:
+            await fn.func(
+                ctx=_ctx({"path": "a.txt", "content": "secret-content"})
+            )
+    finally:
+        workspace_gate.reset_run_context(token)
+    kwargs = audit.await_args.kwargs
+    assert kwargs["bytes_written"] == len("secret-content")
+    assert kwargs["sha256"]
+    assert "secret-content" not in json.dumps(kwargs, default=str)
+
+
+def test_workspace_approval_events_are_sanitized():
+    from src.agents.runner import _workspace_approval_events
+
+    pending = {
+        "request_id": "req-1",
+        "run_id": "run-1",
+        "session_id": "sess-1",
+        "tool_name": "workspace_exec",
+        "remote_tool": "exec",
+        "command": "rm -rf build",
+        "cwd": "sub",
+        "workspace": {"id": "conn-1", "name": "Dev box"},
+        "policy": [{"rule": "rm", "match": "rm"}],
+        "env_keys": ["SECRET"],
+        "created_at": "2026-12-11T00:00:00Z",
+        "expires_at": "2026-12-11T00:15:00Z",
+        "tool_call_id": "phubreq1",
+    }
+    events = _workspace_approval_events(
+        pending, session_id="sess-1", message_id="msg-1"
+    )
+    assert [event["event"] for event in events] == [
+        "tool_start",
+        "chat_approval_required",
+    ]
+    start = json.loads(events[0]["data"])
+    assert start["arguments"]["env"] == {"SECRET": "***"}
+    approval = json.loads(events[1]["data"])
+    assert approval["request_id"] == "req-1"
+    assert approval["type"] == "function_approval_request"
+    assert approval["workspace"]["id"] == "conn-1"
+    assert approval["command"] == "rm -rf build"
+    assert approval["message_id"] == "msg-1"
+
+
+def _resume_grant():
+    return {
+        "request_id": "req-1",
+        "tenant_id": "tenant-1",
+        "session_id": "sess-1",
+        "paused_run_id": "run-0",
+        "resume_run_id": "run-1",
+        "user_id": "user-1",
+        "connection": {"id": "conn-1", "name": "Dev box"},
+        "tool_name": "workspace_exec",
+        "remote_tool": "exec",
+        "tool_call_id": "phubreq1",
+        "arguments": {"command": "rm -rf build", "cwd": "", "env": {"A": "1"}, "timeout_seconds": 0},
+        "command": "rm -rf build",
+        "cwd": None,
+        "command_hash": "a" * 64,
+        "token": "phub1.payload.signature",
+        "token_id": "token-1",
+        "approved_by": {"user_id": "user-1", "email": "u@example.com", "name": "User"},
+        "context_excerpt": "clean the build",
+    }
+
+
+async def test_prepare_resume_executes_once_and_audits():
+    fake_tool = SimpleNamespace(
+        _phub_workspace_connection_id="conn-1",
+        call_tool=AsyncMock(
+            return_value=[Content.from_text(
+                "[exit_code=0 cwd=/srv/app duration_ms=4 output_bytes=0 truncated=false]"
+            )]
+        ),
+    )
+    with patch.object(
+        workspace_gate.workspace_audit,
+        "record_command",
+        AsyncMock(return_value=True),
+    ) as audit, patch.object(
+        workspace_gate.workspace_approvals,
+        "mark_consumed",
+        AsyncMock(return_value=None),
+    ) as consumed, patch.object(
+        workspace_gate.workspace_approvals,
+        "mark_failed",
+        AsyncMock(return_value=None),
+    ):
+        messages, events = await workspace_gate.prepare_resume(
+            _resume_grant(),
+            active_tool_callables=[fake_tool],
+            cap_chars=10_000,
+        )
+    fake_tool.call_tool.assert_awaited_once()
+    assert fake_tool.call_tool.await_args.kwargs["approval_token"] == "phub1.payload.signature"
+    assert [message.role for message in messages] == ["user", "assistant", "tool"]
+    assert [event["event"] for event in events] == ["tool_start", "tool_result"]
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["result"] == "executed"
+    assert audit.await_args.kwargs["token_id"] == "token-1"
+    consumed.assert_awaited_once()
+
+
+async def test_prepare_resume_token_rejection_is_audited_and_continues():
+    fake_tool = SimpleNamespace(
+        _phub_workspace_connection_id="conn-1",
+        call_tool=AsyncMock(
+            side_effect=ToolExecutionException(
+                json.dumps(
+                    {"error": {"code": "approval_token_mismatch", "message": "no"}}
+                )
+            )
+        ),
+    )
+    with patch.object(
+        workspace_gate.workspace_audit,
+        "record_command",
+        AsyncMock(return_value=True),
+    ) as audit, patch.object(
+        workspace_gate.workspace_approvals,
+        "mark_failed",
+        AsyncMock(return_value=None),
+    ) as failed:
+        messages, _events = await workspace_gate.prepare_resume(
+            _resume_grant(),
+            active_tool_callables=[fake_tool],
+            cap_chars=10_000,
+        )
+    assert messages[2].contents[0].result.startswith("Error:")
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["result"] == "token_rejected"
+    assert audit.await_args.kwargs["error_code"] == "approval_token_mismatch"
+    failed.assert_awaited_once()

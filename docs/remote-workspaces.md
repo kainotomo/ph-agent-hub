@@ -5,9 +5,9 @@ remote development workspaces. Design source: the decision record on
 [#691](https://github.com/kainotomo/ph-agent-hub/issues/691).
 
 This document describes the **connection object, credentials, CRUD/test API and
-session binding** shipped by #692. The remote execution helper, command
-execution, approvals, audit wiring, diff review and Windows support are later
-child issues. **No agent tool executes on the remote machine in this release.**
+session binding** shipped by #692, the `phub-remote` execution plane shipped by
+#693, and the destructive-command approvals + audit shipped by #694.  Diff
+review (#695) and Windows support remain follow-ups.
 
 ---
 
@@ -135,7 +135,8 @@ Named codes: `connection_disabled`, `credential_missing`,
 `host_key_unpinned`, `host_key_mismatch`, `dns_lookup_failed`,
 `connection_refused`, `timeout`, `auth_failed`, `handshake_failed`,
 `root_not_found`, `root_not_directory`, `root_permission_denied`,
-`root_unavailable`, `helper_missing` (warning), `ssh_error`,
+`root_unavailable`, `helper_missing` (warning), `helper_protocol_mismatch`
+(warning; upgrade the helper to the `/2` protocol), `ssh_error`,
 `invalid_host_key_fingerprint`.
 
 The helper is reported as a warning so a connection can be prepared before
@@ -188,9 +189,9 @@ Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
 - Execution plane is controlled by `WORKSPACE_REMOTE_EXECUTION_ENABLED`
   (default true; set false to disable) and requires `phub-remote` on the target
   plus `openssh-client` in the hub image.
-- `search` and `git status`/`git diff` are minimal read-only walking-skeleton
-  tools; the full surface, approvals/audit wiring (#694) and diff review
-  (#695) are follow-ups.
+- `search` and `git status`/`git diff` are minimal read-only tools; the full
+  surface and diff review are #695.  Approvals and audit are implemented in
+  #694 (below); edit/diff review is still out of scope.
 - Windows/OpenSSH is not implemented.
 - cgroup v2 delegation is not implemented; the helper applies best-effort
   RLIMITs and the remote OS remains the backstop.
@@ -249,8 +250,10 @@ from a locally built binary (`phub-remote install`).  It never listens, never
 runs a daemon and never needs root.
 
 - **Protocol:** MCP over stdio; `serverInfo` carries name/version and the
-  `phub-remote/1` capability; an unknown `--hub-protocol` is refused with
-  JSON-RPC `-32010 unsupported_hub_protocol`.
+  `phub-remote/2` capability; an unknown `--hub-protocol` is refused with
+  JSON-RPC `-32010 unsupported_hub_protocol`.  Protocol `/2` adds the
+  destructive-command approval token and local audit; an older `/1` helper is
+  refused (fail closed) and must be upgraded before workspace tools reappear.
 - **Tools:** `exec`, `read_file`, `write_file`, `search`, `git_status`,
   `git_diff`, `run_start`, `run_output`, `run_cancel`, `state_reset`.  The
   hub exposes them with the `workspace_` prefix.
@@ -268,3 +271,121 @@ runs a daemon and never needs root.
   `uninstall` are user-local and state removal is opt-in.
 
 See `remote/README.md` for the full contract and limitations.
+
+---
+
+## 11. Approvals and audit (Issue #694)
+
+Every destructive remote command is governed twice:
+
+1. **Remote-side enforcement.** `phub-remote` scans `exec`/`run_start`
+   commands against the versioned `destructive_shell/v1` policy *before*
+   spawning anything.  A matched command without a valid hub-issued approval
+   token is refused with `approval_required`; nothing runs.
+2. **Hub-side approval.** The chat run pauses with a durable
+   `chat_run_approvals` row, the UI shows the exact command, cwd and
+   workspace, and only an explicit user decision lets the command execute.
+
+### 11.1 What requires approval
+
+The policy is a conservative pattern list (not a sandbox): `rm`, `mv`,
+`shred`, `truncate`, `dd`, `mkfs*`, `fdisk`, `parted`, `mount`, `umount`,
+`kill` (not `kill -0`), `pkill`, `killall`, `sudo`, `su`, `doas`, `pkexec`,
+`chmod`, `chown`, `chgrp`, `setfacl`, `git push|reset --hard|clean`,
+`find -delete`, package installs (`apt`, `apt-get`, `dpkg`, `snap`, `yum`,
+`dnf`, `pacman`, `apk`, `pip`, `npm/pnpm/yarn`, `gem/cargo/go`) and network
+commands (`curl`, `wget`, `nc`, `netcat`, `ncat`, `ssh`, `scp`, `sftp`,
+`rsync`, `ftp`, `telnet`).  A matched command longer than 4096 characters is
+refused rather than approved blindly.  Obfuscated shell can evade a pattern
+list; the OS confinement (Landlock/rooted opens) remains the security
+boundary.
+
+`write_file` is root-confined and audited as `workspace.write`; reviewable
+edits/diffs are #695.  Reads (`read_file`, `search`, `git_status`,
+`git_diff`) are not audited.
+
+### 11.2 Approval token
+
+- A per-connection Ed25519 key pair is stored with the connection (the private
+  key encrypted at rest).  The public key is passed to the helper over the
+  authenticated SSH stdio command as `--approval-pubkey`; the run id is passed
+  as `--run-id`.
+- On approval the hub mints `phub1.<b64url(payload)>.<b64url(sig)>` with
+  `{v, token_id, run_id, connection_id, tool, command_hash, exp}`.
+- The helper verifies the signature, binds it to its run/connection/tool,
+  recomputes the canonical command hash and rejects an expired or re-used
+  `token_id` (a `0600` replay store under the state directory).  Tokens are
+  single-use and short-lived (`WORKSPACE_APPROVAL_TOKEN_TTL_SECONDS`, default
+  300 s).
+- The hub executes the **stored exact arguments** with the token, not a
+  model-reissued command.  A token for another command, run or connection is
+  rejected (`approval_token_mismatch`), as are expired
+  (`approval_token_expired`) and replayed (`approval_token_replayed`) tokens.
+
+### 11.3 Pause and resume
+
+- The gate catches the helper's `approval_required` error and raises MAF's
+  `UserInputRequiredException`; the runner persists a pending row, emits
+  `chat_approval_required` and ends the turn with `run_terminal.outcome =
+  "paused"`.
+- `GET /api/chat/session/{id}/approvals` returns the pending request (owner
+  scoped; expired requests are resolved on read).  The UI survives a reload
+  by reading it on mount/focus.
+- `POST /api/chat/session/{id}/approvals/{request_id}` with
+  `{"approved": true}` acquires a new run lease, mints a token bound to that
+  run and starts a background resume run.  The client attaches with the normal
+  `GET /stream`.  The resume run executes the approved command once, then the
+  model continues from a fabricated `function_call`/`function_result` pair.
+- `{"approved": false}` denies immediately: no helper call, one audit row,
+  and the paused run is settled as `cancelled`.  Cancelling the paused run
+  (`DELETE /stream`), sending a new message, disabling/deleting the
+  connection or removing the SSH key cancels and audits the pending request.
+  An undecided request expires after `WORKSPACE_APPROVAL_TTL_SECONDS`
+  (default 900 s) and is audited as `approval_expired`.
+
+Autopilot, temporary sessions and widget/demo runs cannot pause; a destructive
+command there is refused with an audited `approval_unavailable`.
+
+### 11.4 Audit
+
+One row per command invocation:
+
+| Action | Target | Payload |
+|---|---|---|
+| `workspace.exec` | `workspace_connection` | run, session, connection snapshot, tool, command (capped), cwd, result (`executed`/`failed`/`denied`/`cancelled`/`expired`/`token_rejected`/`unavailable`), exit code, duration, cancelled/timed-out, output bytes/truncated, approved-by, approval id, token id, command hash, `command_truncated` |
+| `workspace.write` | `workspace_connection` | run, session, connection snapshot, path, bytes, mode, sha256, result |
+
+The payload **never** contains the SSH key/passphrase, environment values,
+file content or the command-output body.  The command is capped at
+`WORKSPACE_AUDIT_COMMAND_MAX_CHARS` (4096) and the payload is bounded to
+16 KiB.  Audit rows are append-only and retained indefinitely by default; the
+existing admin audit view renders the new actions without a schema change.
+Operators may apply their own DB retention/archival policy.
+
+The helper additionally writes a local `0600` JSONL audit line per command
+(`audit-<state-key>.log` in its state directory, rotated at 5 MiB) as
+defence in depth.  It contains the command, cwd, exit code, duration,
+cancelled/timed-out, approval status and token id; never the output body or
+environment values.
+
+### 11.5 Configuration
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `WORKSPACE_HELPER_PROTOCOL` | `phub-remote/2` | Protocol required by the hub; older helpers are refused |
+| `WORKSPACE_APPROVAL_TTL_SECONDS` | `900` | How long a pending decision waits |
+| `WORKSPACE_APPROVAL_TOKEN_TTL_SECONDS` | `300` | Minted token lifetime |
+| `WORKSPACE_APPROVAL_SWEEP_SECONDS` | `60` | Expiry sweep cadence |
+| `WORKSPACE_AUDIT_COMMAND_MAX_CHARS` | `4096` | Audit/UI command cap |
+
+### 11.6 Failure modes
+
+- Old `/1` helper / missing approval key: no workspace tools (fail closed).
+- Pending-row write failure: the command is refused, audited as unavailable;
+  no pause and no execution.
+- Token mismatch/expiry/replay: the helper refuses; the hub audits
+  `token_rejected`/`failed` and the model receives an error tool result.
+- A fully compromised hub can mint tokens or replace the trusted public key;
+  the token protects against partial hub bugs, not a compromised hub.
+- `run_start` audit records the start (`result: started`); the final exit code
+  of a background handle is not captured by the v1 hub audit.

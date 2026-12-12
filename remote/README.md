@@ -60,7 +60,9 @@ phub-remote --version
 | `--connection-id` | Opaque connection id; required |
 | `--state-key` | Per-connection/user state key (the hub passes a hash); default `default` |
 | `--state-dir` | State directory; default `~/.local/state/ph-agent-hub` (or `XDG_STATE_HOME`) |
-| `--hub-protocol` | Hub capability; default `phub-remote/1` |
+| `--hub-protocol` | Hub capability; default `phub-remote/2` |
+| `--run-id` | Authoritative chat run id; approval tokens are bound to it |
+| `--approval-pubkey` | Base64 Ed25519 public key used to verify approval tokens |
 | `--allow-network` | Skip the Landlock network deny (default denies on ABI ≥4) |
 | `--max-cpu-seconds`, `--max-file-size-mb`, `--max-open-files`, `--max-processes`, `--max-address-space-mb` | Best-effort child rlimits |
 | `--debug` | Debug logging to stderr |
@@ -72,9 +74,10 @@ and detected Landlock ABI. The hub's connection probe reads the first line.
 
 - stdio, newline-delimited JSON-RPC through the official Go SDK.
 - `initialize` returns `serverInfo={name:"phub-remote",version}` and
-  capabilities `tools` plus the `phub-remote/1` extension/experimental entry
+  capabilities `tools` plus the `phub-remote/2` extension/experimental entry
   (`protocol`, `landlock_abi`, `network_denied`, `state_persistent`, `tools`).
-- The first request may be `initialize` (MCP ≤2025-11-25 clients, including
+- The capability extension also reports `policy_version`, `approval` and
+`audit` (see below).  The first request may be `initialize` (MCP ≤2025-11-25 clients, including
   the hub's Python client) or `server/discover` (2026-07-28 clients). Any other
   first method is refused with `invalid_request`.
 - An unknown `--hub-protocol` is refused before the MCP session starts with
@@ -109,6 +112,34 @@ background uses `context.Background()` with its own timeout, so returning
 `run_start` does not cancel it. Closing stdin (SSH channel close), SIGTERM or
 SIGHUP kills every run's process group.
 
+### Approval tokens and destructive-command policy
+
+`exec` and `run_start` are policy-checked **before** a process is spawned.
+The versioned `destructive_shell/v1` rule set covers `rm`, `mv`, `shred`,
+`truncate`, `dd`, `mkfs*`, `fdisk`, `parted`, `mount`, `umount`, `kill`
+(not `kill -0`), `pkill`, `killall`, `sudo`, `su`, `doas`, `pkexec`,
+`chmod`, `chown`, `chgrp`, `setfacl`, `git push|reset --hard|clean`,
+`find -delete`, package installs and network commands (`curl`, `wget`, `nc`,
+`ssh`, `scp`, `sftp`, `rsync`, `ftp`, `telnet`).  A matched command requires
+an `approval_token` argument (hidden from the advertised schema, hub-injected
+only) carrying a short-lived Ed25519 token bound to the connection, run, tool
+and canonical command hash.  Missing → `approval_required`; bad signature →
+`approval_token_invalid`; wrong binding → `approval_token_mismatch`; expiry →
+`approval_token_expired`; reuse → `approval_token_replayed`;
+`--approval-pubkey`/`--run-id` absent → `approval_unavailable`.  A matched
+command longer than 4096 characters is refused with
+`approval_command_too_long`; nothing runs.
+
+The canonical hash is SHA-256 over compact JSON
+`{"tool","command","cwd","env":[[k,v]...sorted],"timeout_seconds"}` with HTML
+escaping disabled — byte-for-byte compatible with the Python hub.
+
+Each `exec`/`run_start`/`write_file` also appends a local `0600` JSONL audit
+line (`audit-<state-key>.log` under the state directory, rotated at 5 MiB):
+timestamp, connection, run, tool, command (capped), cwd, exit code, duration,
+cancelled/timed-out, result, approval status and token id.  No environment
+values or output body are written.
+
 Tool errors are `CallToolResult{isError:true}` with a one-line JSON
 `{"code":...,"message":...}`; command exit codes are normal results with
 `exit_code`. Named codes include:
@@ -119,6 +150,9 @@ Tool errors are `CallToolResult{isError:true}` with a one-line JSON
 `cwd_unavailable`, `root_unavailable`, `landlock_unavailable`,
 `landlock_abi_too_low`, `unsupported_hub_protocol`, `invalid_initialize`,
 `exec_failed`, `process_start_failed`, `timeout`, `cancelled`, `run_not_found`,
+`approval_required`, `approval_unavailable`, `approval_command_too_long`,
+`approval_token_invalid`, `approval_token_expired`,
+`approval_token_mismatch`, `approval_token_replayed`,
 `too_many_runs`, `state_error`, `git_unavailable`, `install_permission_denied`,
 `install_receipt_mismatch`.
 
@@ -171,14 +205,16 @@ no state is captured (documented, not an error).
 
 ## Limitations (walking skeleton)
 
-- `search` and `git` are minimal read-only tools; the full surface, approvals
-  and audit wiring (#694), and diff review (#695) are follow-ups.
+- `search` and `git` are minimal read-only tools; the full surface and diff
+  review (#695) remain follow-ups.  Approvals and local audit are implemented
+  (protocol `/2`).
 - cgroup v2 delegation is not implemented; rlimits are best-effort and the
   remote OS is the backstop.
 - No PTY/interactive applications; no Windows build; no multiple roots.
 - Shared SSH accounts still share the remote filesystem; cwd/env state is
   isolated per hub user via `--state-key`.
-- No local audit log; the hub's audit write (#694) is authoritative.
+- The hub's `audit_logs` row is authoritative; the helper's local `0600` JSONL
+  log is defence in depth.
 
 ## Validation gate
 

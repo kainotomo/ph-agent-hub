@@ -37,6 +37,7 @@ from .a2a_tasks import A2aTask
 from .embed_configs import EmbedConfig
 from .autopilot_runs import AutopilotRun
 from .chat_runs import ChatRun
+from .chat_run_approvals import ChatRunApproval
 from .scheduled_tasks import ScheduledTask
 from .notifications import Notification
 from .workflow_checkpoints import WorkflowCheckpointRecord
@@ -80,6 +81,7 @@ __all__ = [
     "EmbedConfig",
     "AutopilotRun",
     "ChatRun",
+    "ChatRunApproval",
     "ScheduledTask",
     "Notification",
     "WorkflowCheckpointRecord",

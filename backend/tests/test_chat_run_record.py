@@ -729,3 +729,53 @@ class TestAdmissionLogging:
         ]
         assert rejections, caplog.text
         assert "reason=busy" in rejections[-1]
+
+
+class TestPausedRunResolution:
+    """Issue #694 — a paused approval run is settled by the decision."""
+
+    async def _paused_row(self, db_session, test_session, test_user):
+        row = ChatRun(
+            id=str(uuid.uuid4()),
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            kind="chat",
+            started_at=datetime.now(timezone.utc) - timedelta(seconds=2),
+            finished_at=datetime.now(timezone.utc),
+            outcome="paused",
+            persisted=True,
+        )
+        db_session.add(row)
+        await db_session.flush()
+        return row
+
+    async def test_resolve_paused_run_to_cancelled(
+        self, db_session, test_session, test_user
+    ):
+        row = await self._paused_row(db_session, test_session, test_user)
+        changed = await run_record.resolve_paused_run(
+            run_id=row.id,
+            outcome="cancelled",
+            error_code="approval_denied",
+            error_message="denied",
+            db=db_session,
+        )
+        assert changed is True
+        refreshed = await db_session.get(ChatRun, row.id)
+        await db_session.refresh(refreshed)
+        assert refreshed.outcome == "cancelled"
+        assert refreshed.error_code == "approval_denied"
+
+    async def test_resolve_paused_run_ignores_non_paused(
+        self, db_session, test_session, test_user
+    ):
+        row = await self._paused_row(db_session, test_session, test_user)
+        row.outcome = "completed"
+        await db_session.flush()
+        changed = await run_record.resolve_paused_run(
+            run_id=row.id,
+            outcome="cancelled",
+            db=db_session,
+        )
+        assert changed is False

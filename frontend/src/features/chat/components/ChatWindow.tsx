@@ -37,7 +37,10 @@ import {
   updateAssistantMessage,
   listAlwaysOnTools,
   getStreamStatus,
+  getPendingApprovals,
+  decideApproval,
   type PaginatedMessagesResponse,
+  type PendingApproval,
 } from "../services/chat";
 import { AutopilotPanel, INITIAL_AUTOPILOT_STATE, type AutopilotState } from "./AutopilotPanel";
 import { getDemoMessages } from "../services/demo";
@@ -53,6 +56,7 @@ import {
   WorkspaceSelector,
   MemoryManager,
   SessionUsageToolbar,
+  WorkspaceApprovalCard,
 } from "./";
 import { AUTO_ROUTE_VALUE } from "./ModelSelector";
 import type { ContentPart } from "../utils/buildSteps";
@@ -573,6 +577,44 @@ export const ChatWindow = React.memo(function ChatWindow({
     dispatch: dispatchRunState,
     reconcile: reconcileRunState,
   } = runState;
+
+  // Issue #694 — a paused remote-command approval.  The decision is durable;
+  // the fetch on mount/focus makes the card survive a reload.
+  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+
+  const refreshPendingApproval = useCallback(async () => {
+    if (!sessionId || demo || widget) {
+      setPendingApproval(null);
+      return;
+    }
+    try {
+      const data = await getPendingApprovals(sessionId);
+      setPendingApproval(data.items[0] ?? null);
+    } catch {
+      // No pending approval is the normal state; a network error is retried
+      // on the next focus/reconnect.
+    }
+  }, [sessionId, demo, widget]);
+
+  useEffect(() => {
+    setPendingApproval(null);
+    void refreshPendingApproval();
+  }, [refreshPendingApproval]);
+
+  useEffect(() => {
+    if (demo || widget || !sessionId) return;
+    const onFocus = () => void refreshPendingApproval();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void refreshPendingApproval();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [demo, widget, sessionId, refreshPendingApproval]);
 
   // Issue #604 — tell the status store which conversation is on screen so
   // completion-unread markers clear when the user is actually looking.
@@ -1193,6 +1235,10 @@ export const ChatWindow = React.memo(function ChatWindow({
         },
         onTagsUpdated: () => {
           queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        },
+        // Issue #694 — the run paused for a remote-command approval.
+        onChatApprovalRequired: (data: PendingApproval) => {
+          setPendingApproval(data);
         },
         // Issue #635 — non-fatal setup warnings (e.g. a subagent delegate
         // that could not be built).  Suppress on reconnect: the event was
@@ -1887,6 +1933,8 @@ export const ChatWindow = React.memo(function ChatWindow({
   ]);
 
   const handleStop = async () => {
+    // Issue #694 — stopping a paused approval cancels it server-side.
+    setPendingApproval(null);
     // Issue #609 — a manual stop is `cancelled`, not an error.
     dispatchRunState({ type: "cancel_requested" });
     // Clear the streaming ghost bubble immediately for instant UX.
@@ -1913,6 +1961,39 @@ export const ChatWindow = React.memo(function ChatWindow({
     }
     setAutopilotState(INITIAL_AUTOPILOT_STATE);
     await stopStream(sessionId);
+  };
+
+  // Issue #694 — resolve a paused remote-command approval.  Approve starts a
+  // new run on the backend; the client attaches with the normal reconnect
+  // stream.  Deny ends the turn and is audited server-side.
+  const handleApprovalDecision = async (approved: boolean) => {
+    if (!sessionId || !pendingApproval || approvalBusy) return;
+    setApprovalBusy(true);
+    try {
+      await decideApproval(sessionId, pendingApproval.request_id, approved);
+      setPendingApproval(null);
+      if (approved) {
+        // The paused run is terminal; begin a fresh local run state and
+        // attach to the resume run the backend just started.
+        beginRun();
+        await startReconnect(sessionId, buildStreamHandlers("reconnect"));
+      } else {
+        dispatchRunState({ type: "cancel_requested" });
+        message.success("Command denied");
+      }
+    } catch (err) {
+      message.error(
+        err instanceof Error ? err.message : "Could not record the approval decision",
+      );
+      void refreshPendingApproval();
+    } finally {
+      setApprovalBusy(false);
+    }
+  };
+
+  const handleCancelApproval = async () => {
+    setPendingApproval(null);
+    await handleStop();
   };
 
   const handleAutopilotResume = useCallback((sid: string) => {
@@ -3048,6 +3129,18 @@ export const ChatWindow = React.memo(function ChatWindow({
           borderTop: "1px solid #f0f0f0",
         }}
       >
+        {pendingApproval && (
+          <div style={{ marginBottom: 8 }}>
+            <WorkspaceApprovalCard
+              approval={pendingApproval}
+              busy={approvalBusy}
+              onApprove={() => void handleApprovalDecision(true)}
+              onDeny={() => void handleApprovalDecision(false)}
+              onCancel={() => void handleCancelApproval()}
+            />
+          </div>
+        )}
+
         {/* Pending file chips */}
         {pendingFiles.length > 0 && (
           <div style={{ marginBottom: 8, display: "flex", flexWrap: "wrap", gap: 4 }}>

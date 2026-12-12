@@ -1,0 +1,256 @@
+package approval
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strings"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func testCommand() Command {
+	return Command{
+		Tool:           "exec",
+		Command:        "rm -rf build",
+		Cwd:            "sub",
+		Env:            map[string]string{"B": "2", "A": "1"},
+		TimeoutSeconds: 0,
+	}
+}
+
+func newTestVerifier(t *testing.T) (*Verifier, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usedPath := filepath.Join(t.TempDir(), "used-tokens.json")
+	verifier, err := NewVerifier(
+		base64.StdEncoding.EncodeToString(pub),
+		"conn-1",
+		"run-1",
+		usedPath,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return verifier, priv
+}
+
+func mintToken(t *testing.T, priv ed25519.PrivateKey, payload tokenPayload) string {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
+	signature := ed25519.Sign(priv, []byte(payloadB64))
+	return TokenPrefix + "." + payloadB64 + "." + base64.RawURLEncoding.EncodeToString(signature)
+}
+
+func basePayload() tokenPayload {
+	return tokenPayload{
+		V:            TokenVersion,
+		TokenID:      "token-1",
+		RunID:        "run-1",
+		ConnectionID: "conn-1",
+		Tool:         "exec",
+		CommandHash:  HashCommand(testCommand()),
+		Exp:          time.Now().Add(time.Minute).Unix(),
+	}
+}
+
+func TestHashCommandVectors(t *testing.T) {
+	tests := []struct {
+		name    string
+		command Command
+		want    string
+	}{
+		{
+			name:    "sorted env",
+			command: testCommand(),
+			want:    "b3cfcdb961cfd2fa7a2c063df1144beefe0d0ead4351c163efe064825d76c7b9",
+		},
+		{
+			name: "html characters are not escaped",
+			command: Command{
+				Tool:    "exec",
+				Command: "echo <x> & rm",
+			},
+			want: "5fdbd835a67d652be354ecadbe77d8657dd395218cf72e6f67fecd39bd3c20f0",
+		},
+		{
+			name: "run_start",
+			command: Command{
+				Tool:           "run_start",
+				Command:        "sleep 1",
+				TimeoutSeconds: 30,
+			},
+			want: "2a5d0a52eb9d288f5e332709ad38896e4bacb208613bd82f759a5ebae6f2a440",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HashCommand(tc.command); got != tc.want {
+				t.Fatalf("HashCommand = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifyValidAndReplay(t *testing.T) {
+	verifier, priv := newTestVerifier(t)
+	token := mintToken(t, priv, basePayload())
+
+	tokenID, err := verifier.Verify(token, testCommand())
+	if err != nil {
+		t.Fatalf("Verify valid token: %v", err)
+	}
+	if tokenID != "token-1" {
+		t.Fatalf("token id = %q", tokenID)
+	}
+
+	if _, err := verifier.Verify(token, testCommand()); !errors.Is(err, ErrReplayed) {
+		t.Fatalf("replayed token error = %v, want ErrReplayed", err)
+	}
+}
+
+func TestVerifyReplayPersistsAcrossStores(t *testing.T) {
+	verifier, priv := newTestVerifier(t)
+	token := mintToken(t, priv, basePayload())
+	if _, err := verifier.Verify(token, testCommand()); err != nil {
+		t.Fatalf("first verify: %v", err)
+	}
+
+	reloaded, err := NewVerifier(
+		base64.StdEncoding.EncodeToString(verifier.PubKey),
+		"conn-1",
+		"run-1",
+		verifier.Used.path,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.Verify(token, testCommand()); !errors.Is(err, ErrReplayed) {
+		t.Fatalf("replay after reload = %v, want ErrReplayed", err)
+	}
+}
+
+func TestVerifyBoundFields(t *testing.T) {
+	verifier, priv := newTestVerifier(t)
+
+	wrongCommand := testCommand()
+	wrongCommand.Command = "rm -rf other"
+	cases := []struct {
+		name    string
+		mutate  func(*tokenPayload)
+		command Command
+		want    error
+	}{
+		{
+			name:    "another command",
+			mutate:  func(p *tokenPayload) {},
+			command: wrongCommand,
+			want:    ErrMismatch,
+		},
+		{
+			name:    "another run",
+			mutate:  func(p *tokenPayload) { p.RunID = "run-2" },
+			command: testCommand(),
+			want:    ErrMismatch,
+		},
+		{
+			name:    "another connection",
+			mutate:  func(p *tokenPayload) { p.ConnectionID = "conn-2" },
+			command: testCommand(),
+			want:    ErrMismatch,
+		},
+		{
+			name:    "another tool",
+			mutate:  func(p *tokenPayload) { p.Tool = "run_start" },
+			command: testCommand(),
+			want:    ErrMismatch,
+		},
+		{
+			name:    "expired",
+			mutate:  func(p *tokenPayload) { p.Exp = time.Now().Add(-2 * time.Minute).Unix() },
+			command: testCommand(),
+			want:    ErrExpired,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := basePayload()
+			payload.TokenID = "token-" + tc.name
+			tc.mutate(&payload)
+			token := mintToken(t, priv, payload)
+			if _, err := verifier.Verify(token, tc.command); !errors.Is(err, tc.want) {
+				t.Fatalf("Verify error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifyInvalid(t *testing.T) {
+	verifier, priv := newTestVerifier(t)
+	token := mintToken(t, priv, basePayload())
+	// Corrupt a decoded signature byte (changing the last base64url character
+	// can be a no-op because its low bits are padding).
+	parts := strings.Split(token, ".")
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig[0] ^= 0xff
+	corrupt := parts[0] + "." + parts[1] + "." + base64.RawURLEncoding.EncodeToString(sig)
+	if _, err := verifier.Verify(corrupt, testCommand()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("corrupt signature error = %v, want ErrInvalid", err)
+	}
+	if _, err := verifier.Verify("not-a-token", testCommand()); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("malformed token error = %v, want ErrInvalid", err)
+	}
+}
+
+func TestNewVerifierUnavailable(t *testing.T) {
+	if _, err := NewVerifier("", "conn-1", "run-1", ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("empty key error = %v", err)
+	}
+	if _, err := NewVerifier("AAAA", "conn-1", "run-1", ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("short key error = %v", err)
+	}
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewVerifier(base64.StdEncoding.EncodeToString(pub), "conn-1", "", ""); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("empty run id error = %v", err)
+	}
+}
+
+func TestUsedStorePrunesExpired(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "used.json")
+	store, err := NewUsedStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CheckAndMark("old", time.Now().Add(-time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CheckAndMark("new", time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CheckAndMark("old", time.Now().Add(time.Hour).Unix()); err != nil {
+		// The old entry was pruned because it expired.
+		t.Fatalf("expired entry should have been pruned: %v", err)
+	}
+	if info, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("replay store mode = %o, want 0600", info.Mode().Perm())
+	}
+}

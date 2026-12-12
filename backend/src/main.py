@@ -250,6 +250,32 @@ async def _sweep_orphaned_chat_runs() -> None:
             )
 
 
+async def _sweep_expired_workspace_approvals() -> None:
+    """Periodic background task: expire and audit stale command approvals.
+
+    Issue #694 — a paused run whose approval is never decided must not stay
+    ``pending`` forever.  The sweep marks pending requests past their TTL and
+    unused approved tokens past their expiry as ``expired``, writes the single
+    audit row for the command and settles the paused run row.
+    """
+
+    from .db.base import AsyncSessionLocal
+    from .services.workspace_approvals import expire_stale
+
+    interval = int(settings.WORKSPACE_APPROVAL_SWEEP_SECONDS or 60)
+    if interval <= 0:
+        interval = 60
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            async with AsyncSessionLocal() as approval_db:
+                await expire_stale(approval_db)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Workspace approval expiry sweep failed", exc_info=True,
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: scan MAF registry, load agent identity, start cleanup task."""
@@ -327,6 +353,13 @@ async def lifespan(app: FastAPI):
     # without waiting for a process restart.
     _orphan_sweep_task = asyncio.create_task(_sweep_orphaned_chat_runs())
 
+    # Issue #694 — expire stale remote-command approvals (skip in tests).
+    _approval_sweep_task = (
+        asyncio.create_task(_sweep_expired_workspace_approvals())
+        if not settings.TESTING
+        else None
+    )
+
     # Start scheduler polling loop (Issue #297) — skip in test mode
     if not settings.TESTING:
         _scheduler_task = asyncio.create_task(_run_scheduler_loop())
@@ -341,6 +374,8 @@ async def lifespan(app: FastAPI):
     demo_cleanup_task.cancel()
     _bg_timeout_task.cancel()
     _orphan_sweep_task.cancel()
+    if _approval_sweep_task is not None:
+        _approval_sweep_task.cancel()
     if _scheduler_task is not None:
         _scheduler_task.cancel()
 

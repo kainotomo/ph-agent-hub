@@ -54,6 +54,9 @@ const ACTION_LABELS: Record<string, { label: string; color: string }> = {
   "group.deleted": { label: "Group Deleted", color: "red" },
   "memory.deleted": { label: "Memory Deleted", color: "red" },
   "session.deleted": { label: "Session Deleted", color: "red" },
+  // Issue #694 — remote workspace command governance.
+  "workspace.exec": { label: "Workspace Command", color: "geekblue" },
+  "workspace.write": { label: "Workspace Write", color: "purple" },
 };
 
 const ACTION_OPTIONS = Object.entries(ACTION_LABELS).map(([value, info]) => ({

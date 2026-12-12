@@ -32,13 +32,14 @@ import asyncssh
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..agents import workspace_gate
 from ..core.config import settings
 from ..db.orm.tools import Tool
 from ..db.orm.workspace_connections import (
     WorkspaceConnection,
     WorkspaceConnectionCredential,
 )
-from ..services import workspace_ssh
+from ..services import workspace_ssh, workspace_tokens
 from agent_framework import MCPStdioTool
 
 logger = logging.getLogger(__name__)
@@ -114,11 +115,14 @@ def build_remote_command(
     connection_id: str,
     protocol: str,
     key: str,
+    *,
+    run_id: str | None = None,
+    approval_pubkey: str | None = None,
 ) -> str:
     """Build the trusted remote command string (never model input)."""
 
     helper = shlex.quote(helper_binary)
-    return (
+    command = (
         'PATH="$HOME/.local/bin:$PATH" exec '
         f"{helper} mcp "
         f"--root {shlex.quote(root_path)} "
@@ -126,6 +130,11 @@ def build_remote_command(
         f"--state-key {shlex.quote(key)} "
         f"--hub-protocol {shlex.quote(protocol)}"
     )
+    if run_id:
+        command += f" --run-id {shlex.quote(str(run_id))}"
+    if approval_pubkey:
+        command += f" --approval-pubkey {shlex.quote(str(approval_pubkey))}"
+    return command
 
 
 def build_ssh_args(
@@ -299,6 +308,15 @@ async def build_workspace_mcp_tool(
             raise WorkspaceToolError(
                 "credential_missing", "Add your SSH key for this workspace before using it."
             )
+        try:
+            _approval_private, approval_public = (
+                await workspace_tokens.get_or_create_approval_keypair(db, connection)
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed, no workspace tools
+            raise WorkspaceToolError(
+                "approval_key_unavailable",
+                "The workspace approval key could not be initialised.",
+            ) from exc
         if not shutil.which("ssh"):
             raise WorkspaceToolError(
                 "ssh_client_missing", "The hub image does not provide the ssh client."
@@ -333,6 +351,12 @@ async def build_workspace_mcp_tool(
                 connection.id,
                 protocol,
                 state_key(connection.id, user_id),
+                run_id=(
+                    workspace_gate.current_context().run_id
+                    if workspace_gate.current_context() is not None
+                    else None
+                ),
+                approval_pubkey=approval_public,
             )
             args = build_ssh_args(
                 key_path=key_path,
@@ -360,6 +384,12 @@ async def build_workspace_mcp_tool(
                 **tool_kwargs,
             )
             mcp_tool._phub_workspace_connection_id = connection.id  # type: ignore[attr-defined]
+            mcp_tool._phub_workspace_meta = {  # type: ignore[attr-defined]
+                "id": connection.id,
+                "name": connection.name,
+                "host": connection.host,
+                "root_path": connection.root_path,
+            }
             mcp_tool._phub_cleanup = cleanup  # type: ignore[attr-defined]
             return [mcp_tool]
         except Exception:

@@ -454,6 +454,10 @@ full design.
 - ssh_user (string, 255)
 - root_path (string, 1024) — absolute POSIX path
 - host_key_fingerprint (string, 255, nullable) — pinned `SHA256:` fingerprint
+- approval_private_key (text, nullable, encrypted at rest via `EncryptedText`) —
+  Issue #694: per-connection Ed25519 key used to sign command approval tokens
+- approval_public_key (string, 64, nullable) — the matching public key, passed
+  to the helper over the authenticated SSH stdio command
 - tool_id (UUID, FK → tools.id, nullable, unique) — the managed `type="mcp"`,
   `config={"connection_id": id}` tool row; internal, not user-selectable
 - enabled (boolean, default true)
@@ -474,6 +478,22 @@ full design.
 - created_at (timestamp)
 - updated_at (timestamp)
 - unique (connection_id, user_id)
+
+**Table: chat_run_approvals** *(Issue #694)*
+- id (UUID, PK) — public `request_id` used by the SSE event and decision route
+- tenant_id, session_id, run_id, user_id (UUID) — no FKs (temporary sessions,
+  deletion survival); indexed
+- connection_id, connection_name, connection_host, root_path — snapshot
+- tool_name (local MCP name), remote_tool (`exec`/`run_start`), tool_call_id
+- arguments_encrypted (text, encrypted at rest) — exact args for re-execution
+  (may contain env values; never exposed)
+- command (text, capped), cwd, command_hash (sha256), policy (JSON findings),
+  env_keys (JSON; keys only)
+- status (`pending|approved|consumed|denied|cancelled|expired|failed`)
+- decided_by_user_id/email/name, decided_at, token_id, token_expires_at,
+  resume_run_id, consumed_at, error_code
+- context_excerpt (string, 4000) — original user message for the resume prompt
+- expires_at, created_at, updated_at
 
 ## 3.3 Messages
 

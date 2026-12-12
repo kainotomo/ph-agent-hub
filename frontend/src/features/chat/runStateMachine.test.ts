@@ -324,3 +324,53 @@ describe("runStateMachine", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #694 — command approval pause
+// ---------------------------------------------------------------------------
+
+describe("Issue #694 approval pause", () => {
+  const running = reduce(
+    INITIAL_RUN_STATE,
+    { type: "submit" },
+    { type: "stream_open", runId: "run-1" },
+    { type: "message_complete", messageId: "msg-1" },
+  );
+
+  it("run_terminal paused enters awaiting_approval and stays terminal", () => {
+    const state = reduce(running, {
+      type: "run_terminal",
+      outcome: "paused",
+      messageId: "msg-1",
+      message: "Waiting for your approval.",
+    });
+    expect(state.phase).toBe("awaiting_approval");
+    expect(isTerminalPhase(state.phase)).toBe(true);
+    expect(terminalCopy(state)).toBeNull();
+  });
+
+  it("server_state paused enters awaiting_approval", () => {
+    const state = reduce(INITIAL_RUN_STATE, {
+      type: "server_state",
+      state: "paused",
+      runId: "run-1",
+      messageId: "msg-1",
+    });
+    expect(state.phase).toBe("awaiting_approval");
+  });
+
+  it("stream_closed does not turn an approval pause into lost", () => {
+    const state = reduce(
+      running,
+      { type: "run_terminal", outcome: "paused" },
+      { type: "stream_closed" },
+    );
+    expect(state.phase).toBe("awaiting_approval");
+  });
+
+  it("a new submit starts a fresh run after the decision", () => {
+    const paused = reduce(running, { type: "run_terminal", outcome: "paused" });
+    const state = reduce(paused, { type: "submit" });
+    expect(state.phase).toBe("submitting");
+  });
+});

@@ -5,6 +5,9 @@ package e2e
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -15,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kainotomo/ph-agent-hub/remote/internal/approval"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -54,7 +58,7 @@ func stdioFactory(bin, root, stateDir, key string) factory {
 			"--connection-id", "e2e-"+key,
 			"--state-key", "e2e",
 			"--state-dir", stateDir,
-			"--hub-protocol", "phub-remote/1",
+			"--hub-protocol", "phub-remote/2",
 		)
 		cmd.Stderr = os.Stderr
 		return connect(t, &mcp.CommandTransport{Command: cmd})
@@ -80,7 +84,7 @@ func sshFactory(t *testing.T, target, root, key string) factory {
 	if out, err := sshRun(target, port, keyPath, knownHosts, setup); err != nil {
 		t.Fatalf("ssh setup failed: %v\n%s", err, out)
 	}
-	remote := fmt.Sprintf(`PATH="$HOME/.local/bin:$PATH" exec phub-remote mcp --root %q --connection-id e2e-%s --state-key e2e --hub-protocol phub-remote/1`, root, key)
+	remote := fmt.Sprintf(`PATH="$HOME/.local/bin:$PATH" exec phub-remote mcp --root %q --connection-id e2e-%s --state-key e2e --hub-protocol phub-remote/2`, root, key)
 	args := sshArgs(target, port, keyPath, knownHosts, remote)
 	return func(t *testing.T) (*mcp.ClientSession, func()) {
 		cmd := exec.Command("ssh", args...)
@@ -199,8 +203,8 @@ func runMusts(t *testing.T, f factory) {
 	if init == nil || init.ServerInfo.Name != "phub-remote" {
 		t.Fatalf("initialize = %+v", init)
 	}
-	if _, ok := init.Capabilities.Extensions["phub-remote/1"]; !ok {
-		t.Fatalf("missing phub-remote/1 capability: %+v", init.Capabilities)
+	if _, ok := init.Capabilities.Extensions["phub-remote/2"]; !ok {
+		t.Fatalf("missing phub-remote/2 capability: %+v", init.Capabilities)
 	}
 
 	// Must 1: exec + file + search + git.
@@ -341,7 +345,7 @@ func TestProtocolRefused(t *testing.T) {
 	}
 	root := t.TempDir()
 	stateDir := t.TempDir()
-	cmd := exec.Command(bin, "mcp", "--root", root, "--connection-id", "proto", "--state-key", "e2e", "--state-dir", stateDir, "--hub-protocol", "phub-remote/2")
+	cmd := exec.Command(bin, "mcp", "--root", root, "--connection-id", "proto", "--state-key", "e2e", "--state-dir", stateDir, "--hub-protocol", "phub-remote/3")
 	cmd.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}` + "\n")
 	out, err := cmd.CombinedOutput()
 	if err == nil {
@@ -353,5 +357,80 @@ func TestProtocolRefused(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "unsupported_hub_protocol") || !strings.Contains(string(out), "-32010") {
 		t.Fatalf("output = %s", out)
+	}
+}
+
+// TestApprovalStdio proves the destructive-command gate over stdio: the
+// command is refused without a token, executes with a correctly bound
+// single-use token, and the same token is then rejected as a replay.
+func TestApprovalStdio(t *testing.T) {
+	bin := os.Getenv("PHUB_REMOTE_BIN")
+	if bin == "" {
+		t.Skip("PHUB_REMOTE_BIN is not set")
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateDir)
+	victim := filepath.Join(root, "victim.txt")
+	if err := os.WriteFile(victim, []byte("delete me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(bin,
+		"mcp",
+		"--root", root,
+		"--connection-id", "e2e-approval",
+		"--run-id", "e2e-approval",
+		"--approval-pubkey", base64.StdEncoding.EncodeToString(pub),
+		"--state-key", "e2e",
+		"--state-dir", stateDir,
+		"--hub-protocol", "phub-remote/2",
+	)
+	cmd.Stderr = os.Stderr
+	cs, closeFn := connect(t, &mcp.CommandTransport{Command: cmd})
+	defer closeFn()
+
+	command := "rm -f victim.txt"
+	refused := call(t, cs, "exec", map[string]any{"command": command})
+	if !refused.IsError || !strings.Contains(text(t, refused), "approval_required") {
+		t.Fatalf("destructive command without token: isError=%v text=%q", refused.IsError, text(t, refused))
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("command executed before approval: %v", err)
+	}
+
+	hash := approval.HashCommand(approval.Command{Tool: "exec", Command: command})
+	payload := map[string]any{
+		"v":             1,
+		"token_id":      "e2e-token",
+		"run_id":        "e2e-approval",
+		"connection_id": "e2e-approval",
+		"tool":          "exec",
+		"command_hash":  hash,
+		"exp":           time.Now().Add(time.Minute).Unix(),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadB64 := base64.RawURLEncoding.EncodeToString(raw)
+	signature := ed25519.Sign(priv, []byte(payloadB64))
+	token := approval.TokenPrefix + "." + payloadB64 + "." + base64.RawURLEncoding.EncodeToString(signature)
+
+	executed := call(t, cs, "exec", map[string]any{"command": command, "approval_token": token})
+	if executed.IsError {
+		t.Fatalf("approved command failed: %s", text(t, executed))
+	}
+	if _, err := os.Stat(victim); !os.IsNotExist(err) {
+		t.Fatalf("approved command did not delete the file: %v", err)
+	}
+
+	replayed := call(t, cs, "exec", map[string]any{"command": command, "approval_token": token})
+	if !replayed.IsError || !strings.Contains(text(t, replayed), "approval_token_replayed") {
+		t.Fatalf("replay: isError=%v text=%q", replayed.IsError, text(t, replayed))
 	}
 }

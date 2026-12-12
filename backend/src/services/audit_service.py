@@ -18,6 +18,20 @@ logger = logging.getLogger(__name__)
 _SENTINEL = object()
 
 
+async def resolve_audit_actor(db: AsyncSession, user_id: str | None) -> User | None:
+    """Load the ``User`` actor for a background audit write.
+
+    The run registry and background tasks carry only ``user_id``.  This is the
+    single actor-resolution helper used by the workspace audit writer; it uses
+    the normal User table and does not create a parallel auth path (Issue #694).
+    """
+
+    if not user_id:
+        return None
+    result = await db.execute(select(User).where(User.id == str(user_id)))
+    return result.scalar_one_or_none()
+
+
 async def write_audit_log(
     db: AsyncSession,
     *,

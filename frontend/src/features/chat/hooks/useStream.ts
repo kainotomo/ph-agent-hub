@@ -203,7 +203,7 @@ export interface RunTerminalEvent {
   event: "run_terminal";
   data: {
     session_id: string;
-    outcome: "completed" | "failed" | "cancelled" | "lost" | string;
+    outcome: "completed" | "failed" | "cancelled" | "lost" | "paused" | string;
     error_code?: string | null;
     message?: string | null;
     message_id?: string | null;
@@ -410,6 +410,32 @@ export interface WorkflowApprovalRequiredEvent {
   };
 }
 
+// Issue #694 — a plain chat run paused for a remote-workspace command approval.
+export interface ChatApprovalRequiredEvent {
+  event: "chat_approval_required";
+  data: {
+    type: "function_approval_request";
+    request_id: string;
+    run_id: string;
+    session_id: string;
+    tool_name: string;
+    remote_tool: string;
+    command: string;
+    cwd: string | null;
+    workspace: {
+      id: string;
+      name: string;
+      host?: string | null;
+      root_path?: string | null;
+    };
+    policy: Array<{ rule: string; match: string }>;
+    env_keys: string[];
+    created_at: string | null;
+    expires_at: string | null;
+    [key: string]: unknown;
+  };
+}
+
 export type StreamEvent =
   | TokenEvent
   | ToolStartEvent
@@ -602,6 +628,8 @@ export function useStream(apiPrefix: string = "chat") {
         onProgress?: (data: ProgressEvent["data"]) => void;
         onWorkflowStep?: (data: WorkflowStepEvent["data"]) => void;
         onWorkflowApprovalRequired?: (data: WorkflowApprovalRequiredEvent["data"]) => void;
+        /** Issue #694 — a chat run paused for a remote-workspace command approval. */
+        onChatApprovalRequired?: (data: ChatApprovalRequiredEvent["data"]) => void;
         /** Delegated sub-agent progress event (Issue #574). */
         onSubagentEvent?: (
           name: string,
@@ -856,6 +884,9 @@ export function useStream(apiPrefix: string = "chat") {
                   case "subagent_error":
                     handlers?.onSubagentEvent?.(ev.event, parsed);
                     break;
+                  case "chat_approval_required":
+                    handlers.onChatApprovalRequired?.(parsed);
+                    break;
                   case "workflow_approval_required":
                     handlers.onWorkflowApprovalRequired?.(parsed);
                     break;
@@ -1075,6 +1106,8 @@ export function useStream(apiPrefix: string = "chat") {
         onProgress?: (data: ProgressEvent["data"]) => void;
         onWorkflowStep?: (data: WorkflowStepEvent["data"]) => void;
         onWorkflowApprovalRequired?: (data: WorkflowApprovalRequiredEvent["data"]) => void;
+        /** Issue #694 — a chat run paused for a remote-workspace command approval. */
+        onChatApprovalRequired?: (data: ChatApprovalRequiredEvent["data"]) => void;
         /** Delegated sub-agent progress event (Issue #574). */
         onSubagentEvent?: (
           name: string,
@@ -1263,6 +1296,9 @@ export function useStream(apiPrefix: string = "chat") {
                   case "subagent_error":
                     handlers?.onSubagentEvent?.(ev.event, parsed);
                     break;
+                  case "chat_approval_required":
+                    handlers.onChatApprovalRequired?.(parsed);
+                    break;
                   case "workflow_approval_required":
                     handlers.onWorkflowApprovalRequired?.(parsed);
                     break;
@@ -1393,6 +1429,8 @@ export function useStream(apiPrefix: string = "chat") {
         onProgress?: (data: ProgressEvent["data"]) => void;
         onWorkflowStep?: (data: WorkflowStepEvent["data"]) => void;
         onWorkflowApprovalRequired?: (data: WorkflowApprovalRequiredEvent["data"]) => void;
+        /** Issue #694 — a chat run paused for a remote-workspace command approval. */
+        onChatApprovalRequired?: (data: ChatApprovalRequiredEvent["data"]) => void;
         /** Delegated sub-agent progress event (Issue #574). */
         onSubagentEvent?: (
           name: string,
@@ -1481,6 +1519,9 @@ export function useStream(apiPrefix: string = "chat") {
                   case "subagent_complete":
                   case "subagent_error":
                     handlers?.onSubagentEvent?.(ev.event, parsed);
+                    break;
+                  case "chat_approval_required":
+                    if (handlers) handlers.onChatApprovalRequired?.(parsed);
                     break;
                   case "workflow_approval_required":
                     if (handlers) handlers.onWorkflowApprovalRequired?.(parsed);
@@ -1589,6 +1630,8 @@ export function useStream(apiPrefix: string = "chat") {
         onStreamStart?: () => void;
         onWorkflowStep?: (data: WorkflowStepEvent["data"]) => void;
         onWorkflowApprovalRequired?: (data: WorkflowApprovalRequiredEvent["data"]) => void;
+        /** Issue #694 — a chat run paused for a remote-workspace command approval. */
+        onChatApprovalRequired?: (data: ChatApprovalRequiredEvent["data"]) => void;
         /** Delegated sub-agent progress event (Issue #574). */
         onSubagentEvent?: (
           name: string,
@@ -1680,6 +1723,9 @@ export function useStream(apiPrefix: string = "chat") {
                   case "subagent_complete":
                   case "subagent_error":
                     handlers?.onSubagentEvent?.(ev.event, parsed);
+                    break;
+                  case "chat_approval_required":
+                    handlers.onChatApprovalRequired?.(parsed);
                     break;
                   case "workflow_approval_required":
                     handlers.onWorkflowApprovalRequired?.(parsed);

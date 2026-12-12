@@ -19,6 +19,7 @@ import asyncssh
 import pytest
 
 from src.core.config import settings
+from src.core.encryption import generate_ed25519_keypair
 from src.db.orm.workspace_connections import (
     WorkspaceConnection,
     WorkspaceConnectionCredential,
@@ -65,12 +66,13 @@ async def test_bound_session_calls_workspace_tool(
     env = _env()
     monkeypatch.setattr(settings, "WORKSPACE_REMOTE_EXECUTION_ENABLED", True)
     monkeypatch.setattr(settings, "WORKSPACE_HELPER_BINARY", "phub-remote")
-    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/1")
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/2")
     monkeypatch.setattr(settings, "WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS", 10)
 
     key_text = open(env["key_file"], encoding="utf-8").read()
     imported = asyncssh.import_private_key(key_text, None)
     host_key = await workspace_ssh.fetch_server_host_key(env["host"], env["port"])
+    approval_private, approval_public = generate_ed25519_keypair()
     connection = WorkspaceConnection(
         id=str(uuid.uuid4()),
         tenant_id=test_tenant.id,
@@ -83,6 +85,8 @@ async def test_bound_session_calls_workspace_tool(
         host_key_fingerprint=workspace_ssh.normalize_fingerprint(
             host_key.get_fingerprint("sha256")
         ),
+        approval_private_key=approval_private,
+        approval_public_key=approval_public,
         enabled=True,
     )
     db_session.add(connection)
@@ -145,7 +149,9 @@ async def test_bound_session_calls_workspace_tool(
         result = await tool.call_tool("git_status", path=".")
         assert not getattr(result, "is_error", False), _text(result)
 
-        await tool.call_tool("exec", command="rm -f e2e_backend.txt")
+        # `unlink` is not in the destructive policy list, so this cleanup does
+        # not need an approval token (the test calls the MCP tool directly).
+        await tool.call_tool("exec", command="unlink e2e_backend.txt")
     finally:
         for client in cleanup:
             close = getattr(client, "aclose", None) or getattr(client, "close", None)

@@ -40,6 +40,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   disable it with `WORKSPACE_REMOTE_EXECUTION_ENABLED=false`. Docs:
   `remote/README.md`, `docs/remote-workspaces-gate.md`.
 
+- **Remote workspace command approvals + audit (Issue #694)** — plain chat
+  runs can now pause for an explicit approval before a destructive remote
+  command executes. A helper-side `destructive_shell/v1` policy refuses
+  `exec`/`run_start` commands without a short-lived, single-use Ed25519 token
+  bound to the connection, run, tool and exact command hash; the hub shows the
+  command/workspace, persists the decision across reloads and audits every
+  outcome. New `GET/POST /chat/session/{id}/approvals` routes, the
+  `chat_approval_required` SSE event, a `paused` run outcome and the
+  `chat_run_approvals` table. Every `exec`/`run_start`/`write_file` produces
+  one `workspace.exec`/`workspace.write` audit row (never env values, output
+  bodies or key material). The helper protocol is now `phub-remote/2`
+  (upgrade required) and writes a local `0600` JSONL audit line. Docs:
+  `docs/remote-workspaces.md`, `remote/README.md`.
+
 ### Fixed
 
 - **Dev frontend silently kept pre-upgrade dependencies (Issue #690)** —

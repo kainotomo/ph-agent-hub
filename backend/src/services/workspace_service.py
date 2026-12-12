@@ -33,6 +33,7 @@ from ..core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from ..core.encryption import generate_ed25519_keypair
 from ..core.redis import get_redis, store_temp_session
 from ..db.orm.sessions import Session, SessionActiveTool
 from ..db.orm.tools import Tool
@@ -304,6 +305,7 @@ async def create_connection(
         raise ForbiddenError("Only administrators can create shared workspaces")
 
     connection_id = str(uuid.uuid4())
+    approval_private_key, approval_public_key = generate_ed25519_keypair()
     tool = Tool(
         id=str(uuid.uuid4()),
         tenant_id=user.tenant_id,
@@ -325,6 +327,8 @@ async def create_connection(
         ssh_user=_clean_ssh_user(ssh_user),
         root_path=_clean_root_path(root_path),
         host_key_fingerprint=_clean_fingerprint(host_key_fingerprint),
+        approval_private_key=approval_private_key,
+        approval_public_key=approval_public_key,
         tool_id=tool.id,
         enabled=True,
     )
@@ -396,6 +400,16 @@ async def set_enabled(
         # Access is removed immediately for every bound session (including
         # temporary ones) through the existing run registry.
         await cancel_runs_for_connection(db, connection.id)
+        # Issue #694 — a pending command approval must not survive a disable.
+        from . import workspace_approvals
+
+        await workspace_approvals.cancel_pending(
+            db,
+            actor_user_id=user.id,
+            tenant_id=user.tenant_id,
+            connection_id=connection.id,
+            reason="connection_disabled",
+        )
 
     return connection
 
@@ -407,6 +421,17 @@ async def delete_connection(
         raise ForbiddenError("Only the owner or a tenant admin can manage this workspace")
 
     await cancel_runs_for_connection(db, connection.id)
+    # Issue #694 — cancel and audit pending command approvals first; the
+    # connection row is about to disappear.
+    from . import workspace_approvals
+
+    await workspace_approvals.cancel_pending(
+        db,
+        actor_user_id=user.id,
+        tenant_id=user.tenant_id,
+        connection_id=connection.id,
+        reason="connection_deleted",
+    )
     tool_id = await workspace_tool_id(db, connection.id)
     await _clear_temp_bindings_for_connection(connection.id, tool_id=tool_id)
     await _delete_connection_rows(db, connection)
@@ -697,6 +722,18 @@ async def delete_credential(
 
     await db.delete(credential)
     await db.flush()
+    # Issue #694 — a pending command approval for this user must not survive
+    # removal of the key that would execute it.
+    from . import workspace_approvals
+
+    await workspace_approvals.cancel_pending(
+        db,
+        actor_user_id=user.id,
+        tenant_id=user.tenant_id,
+        connection_id=connection.id,
+        user_id=user.id,
+        reason="credential_deleted",
+    )
     await unbind_user_sessions_for_connection(db, connection.id, user.id)
     await db.commit()
 

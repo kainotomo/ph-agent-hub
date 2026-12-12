@@ -20,7 +20,8 @@ export type RunPhase =
   | "done"
   | "failed"
   | "cancelled"
-  | "lost";
+  | "lost"
+  | "awaiting_approval";
 
 export type RunTerminalOutcome =
   | "completed"
@@ -88,6 +89,9 @@ export const TERMINAL_PHASES: readonly RunPhase[] = [
   "failed",
   "cancelled",
   "lost",
+  // Issue #694 — the turn ended waiting for a command decision.  It is
+  // terminal for the transport; a decision starts a new run.
+  "awaiting_approval",
 ];
 
 export function isTerminalPhase(phase: RunPhase): boolean {
@@ -156,6 +160,16 @@ function applyOutcome(
         messageId,
         reason: input.message || "Generation stopped.",
         errorCode: null,
+        otherClient: false,
+      };
+    case "paused":
+      return {
+        ...prev,
+        phase: "awaiting_approval",
+        messageId,
+        persisted: true,
+        errorCode: null,
+        reason: input.message || "Waiting for your approval.",
         otherClient: false,
       };
     case "lost":
@@ -246,6 +260,16 @@ function applyServerState(
         messageId,
         errorCode: null,
         reason: input.message || "Generation stopped.",
+        otherClient: false,
+      };
+    case "paused":
+      return {
+        ...base,
+        phase: "awaiting_approval",
+        messageId,
+        persisted: true,
+        errorCode: null,
+        reason: input.message || "Waiting for your approval.",
         otherClient: false,
       };
     case "lost":

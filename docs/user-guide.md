@@ -430,6 +430,24 @@ SSH key** — one user's key is never used for another user.
 > file editing and diff review arrive in a later release; the remote helper is
 > not required yet.
 
+### Approving destructive commands
+
+Some commands are destructive (deleting or moving files, `git push`,
+`reset --hard`, `git clean`, package installs, network calls, permission
+changes).  When the agent asks for one, the run pauses and an approval card
+appears above the message box showing the workspace, the exact command and its
+working directory.  The command has **not** run yet.
+
+- **Approve** runs exactly that command once and the agent continues from its
+  output.
+- **Deny** stops it: nothing runs, the decision is audited, and you can ask
+  the agent for a different approach.
+- **Cancel run** cancels the waiting run; the cancellation is audited.
+- Reloading the page keeps the pending request; reopening the chat shows the
+  card again.  If you do not decide within 15 minutes the request expires.
+
+Environment variables set by the model are listed by name only; their values
+are hidden.  Very long commands are refused rather than approved blindly.
 See [remote-workspaces.md](remote-workspaces.md) for the full design and the
 named test errors.
 

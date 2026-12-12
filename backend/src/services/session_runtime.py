@@ -28,8 +28,9 @@ from ..db.orm.chat_runs import ChatRun
 from .run_record import row_is_recently_alive
 from .run_registry import get_last_run_markers, get_runs
 
-#: Terminal run states.
-TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "lost"})
+#: Terminal run states.  ``paused`` is the Issue #694 approval wait: the run
+#: has ended its turn and a decision can start a new run.
+TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "lost", "paused"})
 
 
 def _as_aware(value: datetime) -> datetime:

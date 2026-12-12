@@ -600,6 +600,26 @@ workspace callable so the binding survives the shortlist. The hub image ships
 `openssh-client`; the helper itself is installed on the remote machine and is
 never bundled in the image.
 
+**Approvals and audit (Issue #694)** reuse the existing run lifecycle:
+`agents/workspace_gate.py` wraps the workspace MCP FunctionTools after
+connect, catches the helper's `approval_required` error and raises MAF's
+`UserInputRequiredException`.  `run_agent_stream` turns that into the
+`chat_approval_required` event and a `paused` `chat_runs` row.
+`services/workspace_approvals.py` owns the durable `chat_run_approvals` row,
+the approve/deny/cancel/expire decisions and the one-audit-row-per-command
+contract; `services/workspace_tokens.py` mints the Ed25519 token and
+`services/workspace_audit.py` writes `workspace.exec`/`workspace.write` rows
+through the normal `audit_service`.  Routes:
+
+```
+GET    /chat/session/:id/approvals
+POST   /chat/session/:id/approvals/:request_id   {approved: bool}
+DELETE /chat/session/:id/stream                 (also cancels a pending approval)
+```
+
+SSE adds `chat_approval_required`; `run_terminal.outcome` can be `paused`.
+The helper protocol is `phub-remote/2` (older helpers are refused).
+
 ### **3.7 Admin / Manager Users**
 ```
 GET    /admin/users

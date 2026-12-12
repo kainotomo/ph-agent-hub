@@ -19,7 +19,7 @@ from typing import Any, AsyncIterator
 logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -88,6 +88,7 @@ from ..db.orm.sessions import Session, SessionActiveTool
 from ..db.orm.tools import Tool
 from ..db.orm.user_tool_preferences import UserToolPreference
 from ..db.orm.users import User as UserORM
+from ..db.orm.workspace_connections import WorkspaceConnection
 from ..services import (
     audit_service,
     folder_service,
@@ -96,7 +97,9 @@ from ..services import (
     session_runtime,
     session_service,
     upload_service,
+    workspace_approvals,
     workspace_service,
+    workspace_tokens,
 )
 from ..storage import s3
 
@@ -1587,6 +1590,15 @@ async def delete_session(
         raise SessionBusyError(session_id, None, "delete")
     try:
         await _stop_run_for_session_delete(session_id)
+        # Issue #694 — no pending command approval may outlive its session.
+        await workspace_approvals.cancel_pending(
+            db,
+            actor_user_id=current_user.id,
+            tenant_id=current_user.tenant_id,
+            session_id=session_id,
+            reason="session_deleted",
+        )
+        await workspace_approvals.delete_for_session(db, session_id)
 
         is_temp = data.get("is_temporary", False)
 
@@ -1628,6 +1640,17 @@ async def delete_sessions_batch(
 
     if len(ids) > 100:
         raise ValidationError("Cannot delete more than 100 sessions at once")
+
+    # Issue #694 — cancel and clean any pending command approvals first.
+    for session_id in ids:
+        await workspace_approvals.cancel_pending(
+            db,
+            actor_user_id=current_user.id,
+            tenant_id=current_user.tenant_id,
+            session_id=session_id,
+            reason="session_deleted",
+        )
+        await workspace_approvals.delete_for_session(db, session_id)
 
     result = await session_service.delete_sessions_batch(
         db=db,
@@ -1998,6 +2021,15 @@ async def send_message(
 
     run_kind = "autopilot" if (body.autopilot or body.background) else "chat"
     async with _session_run(session_id, current_user, kind=run_kind) as lease:
+        # Issue #694 — a new message supersedes any command approval that was
+        # waiting for this session.  Cancel and audit it before the new run.
+        await workspace_approvals.cancel_pending(
+            db,
+            actor_user_id=current_user.id,
+            tenant_id=current_user.tenant_id,
+            session_id=session_id,
+            reason="superseded_by_new_message",
+        )
         # Issue #608 — every accepted send leaves an admission line with the
         # run id.  Rejections (auth/busy/validation) are logged by the
         # middleware in main.py.
@@ -2359,6 +2391,134 @@ async def resume_workflow(
             yield event_dict
 
     return EventSourceResponse(_event_generator())
+
+
+# ---------------------------------------------------------------------------
+# Chat run approvals — Issue #694
+# ---------------------------------------------------------------------------
+
+
+class ChatApprovalDecision(BaseModel):
+    """One approval decision for a paused remote-workspace command."""
+
+    approved: bool
+
+
+@router.get("/session/{session_id}/approvals")
+async def list_session_approvals(
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """Return the caller's pending command approvals for a session.
+
+    Expired requests are resolved (and audited) on read so a reload never
+    shows an approval that can no longer be decided.
+    """
+
+    data = await _load_session(db, session_id)
+    await _require_session_owner(data, current_user)
+
+    await workspace_approvals.expire_stale(db)
+    items = await workspace_approvals.get_pending_for_session(
+        db, session_id=session_id, user_id=current_user.id
+    )
+    return {
+        "items": [workspace_approvals.display_payload(item) for item in items],
+        "total": len(items),
+    }
+
+
+@router.post("/session/{session_id}/approvals/{request_id}")
+async def decide_session_approval(
+    session_id: str,
+    request_id: str,
+    body: ChatApprovalDecision,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """Approve or deny one pending remote-workspace command.
+
+    Deny settles the paused run and audits immediately.  Approve acquires a
+    fresh run lease, mints a single-use token bound to that run and starts the
+    resume background task; the client attaches them with ``GET /stream``.
+    """
+
+    data = await _load_session(db, session_id)
+    await _require_session_owner(data, current_user)
+    if data.get("is_temporary"):
+        raise ValidationError("Command approvals are not supported for temporary chats")
+
+    approval = await workspace_approvals.get_by_request_id(db, request_id)
+    if approval is None or approval.session_id != session_id:
+        raise NotFoundError("Approval request not found")
+    if approval.user_id != current_user.id:
+        raise NotFoundError("Approval request not found")
+
+    if not body.approved:
+        decided = await workspace_approvals.deny(
+            db, request_id=request_id, user=current_user
+        )
+        return {
+            "request_id": decided.id,
+            "status": decided.status,
+        }
+
+    async with _session_run(session_id, current_user, kind="chat") as lease:
+        connection = await db.get(WorkspaceConnection, approval.connection_id)
+        if connection is None:
+            raise NotFoundError("Workspace connection not found")
+        if not connection.enabled:
+            raise ValidationError("This workspace connection is disabled")
+
+        try:
+            arguments = json.loads(approval.arguments_encrypted or "{}")
+        except (TypeError, ValueError):
+            raise ValidationError("The approval request arguments are unreadable")
+
+        _private, _public = await workspace_tokens.get_or_create_approval_keypair(
+            db, connection
+        )
+        minted = workspace_tokens.mint_approval_token(
+            connection,
+            run_id=lease.run_id,
+            tool=approval.remote_tool,
+            args=arguments,
+            command_hash=approval.command_hash,
+        )
+        decided = await workspace_approvals.approve(
+            db,
+            request_id=request_id,
+            user=current_user,
+            resume_run_id=lease.run_id,
+            token_id=minted.token_id,
+            token_expires_at=minted.expires_at,
+        )
+        grant = workspace_approvals.to_resume_grant(decided, token=minted.token)
+
+        message_id = str(uuid.uuid4())
+        bridge = StreamBridge(session_id=session_id, run_id=lease.run_id)
+        _spawn_agent_background(
+            session_id=session_id,
+            data=data,
+            user_message=decided.context_excerpt
+            or "(resumed after an approved remote command)",
+            current_user=current_user,
+            message_id=message_id,
+            bridge=bridge,
+            lease=lease,
+            approval_resume=grant,
+        )
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "request_id": decided.id,
+                "status": decided.status,
+                "run_id": lease.run_id,
+                "message_id": message_id,
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2727,6 +2887,7 @@ async def _run_agent_background(
     bridge: StreamBridge,
     lease: RunLease,
     file_ids: list[str] | None = None,
+    approval_resume: dict | None = None,
 ) -> None:
     """Run the agent in the background, writing events to *bridge*.
 
@@ -2801,6 +2962,8 @@ async def _run_agent_background(
                 current_user=local_user,
                 message_id=message_id,
                 file_ids=_file_ids,
+                run_id=lease.run_id,
+                approval_resume=approval_resume,
             ):
                 event_type = event_dict.get("event")
                 # Per-token logging is DEBUG (#608): at INFO it drowned the
@@ -3211,6 +3374,7 @@ def _spawn_agent_background(
     bridge: StreamBridge,
     lease: RunLease,
     file_ids: list[str] | None = None,
+    approval_resume: dict | None = None,
 ) -> asyncio.Task:
     """Create and return a background ``asyncio.Task`` for agent execution.
 
@@ -3220,6 +3384,9 @@ def _spawn_agent_background(
     stops immediately before that release).  Ownership transfer is atomic
     from the event loop's perspective: no ``await`` happens between
     creating the task and setting ``lease.handed_off``.
+
+    *approval_resume* (Issue #694) is the plain-dict grant for a run that
+    continues after the user approved a paused remote command.
     """
     # Register the bridge immediately so reconnect subscribers can find it.
     register_bridge(session_id, bridge)
@@ -3234,6 +3401,7 @@ def _spawn_agent_background(
             bridge=bridge,
             lease=lease,
             file_ids=file_ids,
+            approval_resume=approval_resume,
         )
     )
     lease.handed_off = True
@@ -3451,6 +3619,20 @@ async def cancel_stream(
     """
     data = await _load_session(db, session_id)
     await _require_session_owner(data, current_user)
+
+    lease = await get_run(session_id)
+    if lease is None:
+        # Issue #694 — a paused run has no lease.  Preserve the legacy cancel
+        # flag (callers/tests rely on it) and cancel the pending approval.
+        await request_run_cancel(session_id, run_id)
+        await workspace_approvals.cancel_pending(
+            db,
+            actor_user_id=current_user.id,
+            tenant_id=current_user.tenant_id,
+            session_id=session_id,
+            reason="approval_cancelled",
+        )
+        return Response(status_code=204)
 
     await request_run_cancel(session_id, run_id)
     return Response(status_code=204)

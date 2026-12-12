@@ -20,6 +20,7 @@ export { SessionStatsButton } from "./SessionStatsButton";
 export { TokenUsageButton } from "./TokenUsageButton";
 export { SessionUsageToolbar } from "./SessionUsageToolbar";
 export { MemoryManager } from "./MemoryManager";
+export { WorkspaceApprovalCard } from "./WorkspaceApprovalCard";
 export { SessionSidebar } from "./SessionSidebar";
 export { SessionFolderHeader } from "./SessionFolderHeader";
 export { AutopilotPanel } from "./AutopilotPanel";

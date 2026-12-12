@@ -201,6 +201,43 @@ describe("useStream", () => {
     );
   });
 
+  // ── Chat command approval (Issue #694) ────────────────────────────────
+
+  it("calls onChatApprovalRequired when chat_approval_required event arrives", async () => {
+    const { result } = renderHook(() => useStream());
+    const onChatApprovalRequired = vi.fn();
+
+    act(() => {
+      result.current.startStream("session-1", "Hello", [], undefined, {}, { onChatApprovalRequired });
+    });
+
+    await waitFor(() => expect(mockFetchEventSource).toHaveBeenCalled());
+
+    const payload = {
+      type: "function_approval_request",
+      request_id: "req-1",
+      run_id: "run-1",
+      session_id: "session-1",
+      tool_name: "workspace_exec",
+      remote_tool: "exec",
+      command: "rm -rf build",
+      cwd: "sub",
+      workspace: { id: "conn-1", name: "Dev box" },
+      policy: [{ rule: "rm", match: "rm" }],
+      env_keys: [],
+      created_at: "2026-12-11T00:00:00Z",
+      expires_at: "2026-12-11T00:15:00Z",
+    };
+    act(() => {
+      sseEvent("chat_approval_required", payload);
+    });
+
+    expect(onChatApprovalRequired).toHaveBeenCalledTimes(1);
+    expect(onChatApprovalRequired).toHaveBeenCalledWith(
+      expect.objectContaining({ request_id: "req-1", command: "rm -rf build" }),
+    );
+  });
+
   // ── Delegated sub-agent events (Issue #574) ───────────────────────────
 
   it.each([

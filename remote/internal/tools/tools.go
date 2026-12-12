@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/kainotomo/ph-agent-hub/remote/internal/approval"
+	"github.com/kainotomo/ph-agent-hub/remote/internal/audit"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/execx"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/runs"
 	"github.com/kainotomo/ph-agent-hub/remote/internal/safefs"
@@ -37,6 +39,9 @@ type Deps struct {
 	Runs         *runs.Registry
 	SandboxErr   string
 	ConnectionID string
+	RunID        string
+	Approval     *approval.Verifier
+	Audit        *audit.Writer
 	Logger       *slog.Logger
 }
 
@@ -67,6 +72,20 @@ func addTool[T any](s *mcp.Server, name, description string, fn toolFunc[T]) {
 	schema, err := jsonschema.For[T](nil)
 	if err != nil {
 		panic(fmt.Sprintf("tool %s: schema: %v", name, err))
+	}
+	// The approval token is hub-injected, never model-input.  Remove it from
+	// the advertised schema while keeping the field unmarshalable.
+	if schema.Properties != nil {
+		delete(schema.Properties, "approval_token")
+	}
+	if len(schema.Required) > 0 {
+		filtered := schema.Required[:0]
+		for _, field := range schema.Required {
+			if field != "approval_token" {
+				filtered = append(filtered, field)
+			}
+		}
+		schema.Required = filtered
 	}
 	s.AddTool(&mcp.Tool{Name: name, Description: description, InputSchema: schema}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		var in T
@@ -124,11 +143,18 @@ type ExecInput struct {
 	Cwd            string            `json:"cwd,omitempty" jsonschema:"working directory relative to the workspace root"`
 	Env            map[string]string `json:"env,omitempty" jsonschema:"environment variables for this command"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"wall-clock timeout in seconds (default 60, max 600)"`
+	ApprovalToken  string            `json:"approval_token,omitempty" jsonschema:"-"`
 }
 
 func (d *Deps) exec(ctx context.Context, req *mcp.CallToolRequest, in ExecInput) *mcp.CallToolResult {
 	if err := d.guard(); err != nil {
+		d.writeAudit(audit.Record{Tool: "exec", Command: in.Command, Cwd: in.Cwd, Result: "failed"})
 		return failure(err)
+	}
+	identity := commandIdentity("exec", in.Command, in.Cwd, in.Env, in.TimeoutSeconds)
+	tokenID, refused := d.authorize("exec", identity, in.ApprovalToken)
+	if refused != nil {
+		return refused
 	}
 	timeout := time.Duration(in.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
@@ -146,18 +172,23 @@ func (d *Deps) exec(ctx context.Context, req *mcp.CallToolRequest, in ExecInput)
 		Timeout: timeout,
 	})
 	if err != nil {
+		d.writeAudit(audit.Record{Tool: "exec", Command: in.Command, Cwd: in.Cwd, Result: "failed", Approval: approvalMode(tokenID), TokenID: tokenID})
 		return failure(err)
 	}
 	stop := startProgress(ctx, req, proc.Output(), timeout)
 	res, _ := proc.Wait(runCtx)
 	stop()
+	exitCode := res.ExitCode
 	if res.Cancelled {
+		d.writeAudit(audit.Record{Tool: "exec", Command: in.Command, Cwd: res.Cwd, ExitCode: &exitCode, DurationMS: res.DurationMS, Cancelled: true, Result: "failed", Approval: approvalMode(tokenID), TokenID: tokenID})
 		return failureWithOutput("cancelled", "command cancelled", res.Output)
 	}
 	if res.TimedOut {
+		d.writeAudit(audit.Record{Tool: "exec", Command: in.Command, Cwd: res.Cwd, ExitCode: &exitCode, DurationMS: res.DurationMS, TimedOut: true, Result: "failed", Approval: approvalMode(tokenID), TokenID: tokenID})
 		return failureWithOutput("timeout", "command timed out; use run_start for long work", res.Output)
 	}
-	header := fmt.Sprintf("[exit_code=%d cwd=%s duration_ms=%d]", res.ExitCode, res.Cwd, res.DurationMS)
+	d.writeAudit(audit.Record{Tool: "exec", Command: in.Command, Cwd: res.Cwd, ExitCode: &exitCode, DurationMS: res.DurationMS, Result: "executed", Approval: approvalMode(tokenID), TokenID: tokenID})
+	header := fmt.Sprintf("[exit_code=%d cwd=%s duration_ms=%d output_bytes=%d truncated=%t]", res.ExitCode, res.Cwd, res.DurationMS, res.OutputBytes, res.Truncated)
 	text := header
 	if res.Output != "" {
 		text += "\n" + res.Output
@@ -290,9 +321,12 @@ func (d *Deps) writeFile(ctx context.Context, req *mcp.CallToolRequest, in Write
 			}
 		}
 	}
-	if err := d.Root.WriteFileAtomic(in.Path, []byte(in.Content), mode); err != nil {
+	contentBytes := []byte(in.Content)
+	if err := d.Root.WriteFileAtomic(in.Path, contentBytes, mode); err != nil {
+		d.writeAudit(audit.Record{Tool: "write_file", Path: in.Path, Bytes: len(contentBytes), SHA256: sha256Hex(contentBytes), Result: "failed"})
 		return failure(err)
 	}
+	d.writeAudit(audit.Record{Tool: "write_file", Path: in.Path, Bytes: len(contentBytes), SHA256: sha256Hex(contentBytes), Result: "executed"})
 	return success(fmt.Sprintf("[wrote %d bytes to %s mode=%04o]", len(in.Content), in.Path, mode), map[string]any{
 		"path":          in.Path,
 		"bytes_written": len(in.Content),
@@ -480,11 +514,18 @@ type RunStartInput struct {
 	Cwd            string            `json:"cwd,omitempty" jsonschema:"working directory relative to the workspace root"`
 	Env            map[string]string `json:"env,omitempty" jsonschema:"environment variables"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"wall-clock timeout in seconds (default 3600)"`
+	ApprovalToken  string            `json:"approval_token,omitempty" jsonschema:"-"`
 }
 
 func (d *Deps) runStart(ctx context.Context, req *mcp.CallToolRequest, in RunStartInput) *mcp.CallToolResult {
 	if err := d.guard(); err != nil {
+		d.writeAudit(audit.Record{Tool: "run_start", Command: in.Command, Cwd: in.Cwd, Result: "failed"})
 		return failure(err)
+	}
+	identity := commandIdentity("run_start", in.Command, in.Cwd, in.Env, in.TimeoutSeconds)
+	tokenID, refused := d.authorize("run_start", identity, in.ApprovalToken)
+	if refused != nil {
+		return refused
 	}
 	timeout := time.Duration(in.TimeoutSeconds) * time.Second
 	if timeout <= 0 {
@@ -497,8 +538,10 @@ func (d *Deps) runStart(ctx context.Context, req *mcp.CallToolRequest, in RunSta
 		Timeout: timeout,
 	})
 	if err != nil {
+		d.writeAudit(audit.Record{Tool: "run_start", Command: in.Command, Cwd: in.Cwd, Result: "failed", Approval: approvalMode(tokenID), TokenID: tokenID})
 		return failure(err)
 	}
+	d.writeAudit(audit.Record{Tool: "run_start", Command: in.Command, Cwd: in.Cwd, Result: "started", Approval: approvalMode(tokenID), TokenID: tokenID})
 	return success(fmt.Sprintf("[started handle=%s pid=%d pgid=%d]", res.Handle, res.PID, res.PGID), res)
 }
 

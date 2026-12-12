@@ -209,3 +209,29 @@ class TestResolveRuntime:
         )
         assert set(view) == {test_session.id, missing}
         assert view[missing].state == "idle"
+
+
+async def test_paused_run_reports_paused(db_session, test_user, test_session):
+    """Issue #694 — a paused approval run is a terminal runtime state."""
+    from src.db.orm.chat_runs import ChatRun
+
+    row = ChatRun(
+        id=str(uuid.uuid4()),
+        session_id=test_session.id,
+        user_id=test_user.id,
+        tenant_id=test_user.tenant_id,
+        kind="chat",
+        started_at=_minutes_ago(1),
+        last_heartbeat_at=_minutes_ago(1),
+        finished_at=datetime.now(timezone.utc),
+        outcome="paused",
+        persisted=True,
+    )
+    db_session.add(row)
+    await db_session.flush()
+
+    view = await session_runtime.resolve_one(
+        db_session, test_session.id, user_id=test_user.id
+    )
+    assert view.state == "paused"
+    assert view.outcome == "paused"

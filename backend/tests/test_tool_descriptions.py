@@ -12,7 +12,12 @@ class TestTypeCapabilities:
         caps = type_capabilities("calculator")
         assert isinstance(caps, list)
         assert len(caps) >= 1
-        assert any("calculate" in c.lower() for c in caps)
+        # The capability label is the calculator's @tool docstring headline
+        # ("Safely evaluate a mathematical expression."); the function name
+        # ("calculate") is not part of the resolver contract.
+        assert any(
+            "evaluate" in c.lower() and "expression" in c.lower() for c in caps
+        )
 
     def test_web_search_capabilities(self):
         from src.tools.descriptions import type_capabilities

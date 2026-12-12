@@ -43,7 +43,10 @@ jobs:
           GOOS: linux
         run: |
           mkdir -p dist
-          VERSION="${GITHUB_REF_NAME}"
+          # The hub compares the remote --version output with the baked
+          # /opt/phub-remote/VERSION (the Dockerfile strips the leading v);
+          # publish the bare version so a v-tagged release matches it.
+          VERSION="${GITHUB_REF_NAME#v}"
           for arch in amd64 arm64; do
             GOARCH="$arch" go build -trimpath \
               -ldflags "-s -w -X github.com/kainotomo/ph-agent-hub/remote/internal/version.Version=${VERSION}" \

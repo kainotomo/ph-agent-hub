@@ -110,5 +110,11 @@ def test_build_custom_endpoint_client_defaults_placeholders_and_requires_url():
     assert mock_async_openai.call_args.kwargs["api_key"] == "customendpoint"
 
     bad = _make_model(provider="customendpoint", api_key="freetoken", base_url="")
-    with pytest.raises(ValueError, match="base_url.*customendpoint|customendpoint.*base_url"):
+    # The message names the provider in display form ("Custom endpoint"), so
+    # match it case-insensitively with an optional separator instead of the
+    # internal provider id.
+    with pytest.raises(
+        ValueError,
+        match=r"base_url.*[Cc]ustom[ _-]?endpoint|[Cc]ustom[ _-]?endpoint.*base_url",
+    ):
         build_custom_endpoint_client(bad)

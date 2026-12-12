@@ -2476,11 +2476,12 @@ async def decide_session_approval(
         except (TypeError, ValueError):
             raise ValidationError("The approval request arguments are unreadable")
 
-        _private, _public = await workspace_tokens.get_or_create_approval_keypair(
-            db, connection
+        private_key, _public = await workspace_tokens.get_or_create_approval_keypair(
+            connection
         )
         minted = workspace_tokens.mint_approval_token(
             connection,
+            private_key=private_key,
             run_id=lease.run_id,
             tool=approval.remote_tool,
             args=arguments,

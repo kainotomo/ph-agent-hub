@@ -73,6 +73,7 @@ def test_mint_token_binds_the_run_connection_tool_and_hash():
 
     minted = workspace_tokens.mint_approval_token(
         connection,
+        private_key=private_b64,
         run_id="run-1",
         tool="exec",
         args=args,
@@ -81,7 +82,15 @@ def test_mint_token_binds_the_run_connection_tool_and_hash():
     )
     prefix, payload_b64, signature_b64 = minted.token.split(".")
     assert prefix == workspace_tokens.TOKEN_PREFIX
-    assert ed25519_verify(public_b64, payload_b64.encode("ascii"), signature_b64)
+    # The Go helper decodes the signature with base64.RawURLEncoding.
+    assert "+" not in signature_b64 and "/" not in signature_b64
+    assert "=" not in signature_b64
+    # The signature is unpadded URL-safe base64, matching the Go helper's
+    # base64.RawURLEncoding decode; ed25519_verify expects standard base64.
+    signature_std = base64.b64encode(
+        base64.urlsafe_b64decode(signature_b64 + "=" * (-len(signature_b64) % 4))
+    ).decode("ascii")
+    assert ed25519_verify(public_b64, payload_b64.encode("ascii"), signature_std)
 
     payload = json.loads(base64.urlsafe_b64decode(payload_b64 + "=="))
     assert payload["v"] == 1
@@ -100,6 +109,7 @@ def test_mint_rejects_invalid_hash_and_missing_key():
     with pytest.raises(ValueError):
         workspace_tokens.mint_approval_token(
             connection,
+            private_key=private_b64,
             run_id="run-1",
             tool="exec",
             args={"command": "ls"},
@@ -108,6 +118,7 @@ def test_mint_rejects_invalid_hash_and_missing_key():
     with pytest.raises(ValueError):
         workspace_tokens.mint_approval_token(
             _connection(""),
+            private_key="",
             run_id="run-1",
             tool="exec",
             args={"command": "ls"},

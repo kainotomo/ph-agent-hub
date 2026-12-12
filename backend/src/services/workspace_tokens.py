@@ -84,7 +84,6 @@ def valid_command_hash(value: str | None) -> bool:
 
 
 async def get_or_create_approval_keypair(
-    db: AsyncSession,
     connection: WorkspaceConnection,
 ) -> tuple[str, str]:
     """Return ``(private_b64, public_b64)`` for *connection*.
@@ -92,6 +91,13 @@ async def get_or_create_approval_keypair(
     New connections get a key pair at creation.  Pre-#694 rows are backfilled
     lazily with a row lock so two concurrent runs cannot rotate the key while
     the other is minting a token.
+
+    Important: this function deliberately does **not** assign the generated
+    values back onto the caller's ORM instance.  The caller's session may be
+    inside a long agent transaction; marking the row dirty there makes a
+    later autoflush UPDATE race the separate backfill transaction and fail
+    with MariaDB 1020 ("record has changed since last read").  The caller only
+    needs the returned values; the next request loads the row fresh.
     """
 
     if connection.approval_private_key and connection.approval_public_key:
@@ -118,10 +124,6 @@ async def get_or_create_approval_keypair(
             private_b64 = row.approval_private_key
             public_b64 = row.approval_public_key
 
-    # Copy onto the caller's ORM instance; the caller may be in another
-    # transaction and must not use a stale public key.
-    connection.approval_private_key = private_b64
-    connection.approval_public_key = public_b64
     return private_b64, public_b64
 
 
@@ -132,6 +134,7 @@ def _b64url(data: bytes) -> str:
 def mint_approval_token(
     connection: WorkspaceConnection,
     *,
+    private_key: str,
     run_id: str,
     tool: str,
     args: dict | None,
@@ -144,7 +147,7 @@ def mint_approval_token(
     :func:`get_or_create_approval_keypair`).  The token value is never logged.
     """
 
-    if not connection.approval_private_key:
+    if not private_key:
         raise ValueError("approval key pair is not initialised")
 
     if not valid_command_hash(command_hash):
@@ -169,9 +172,12 @@ def mint_approval_token(
     payload_b64 = _b64url(
         json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     )
-    signature_b64 = ed25519_sign(
-        connection.approval_private_key, payload_b64.encode("ascii")
+    signature_std = ed25519_sign(
+        private_key, payload_b64.encode("ascii")
     )
+    # ed25519_sign returns standard base64; the helper decodes the token with
+    # unpadded URL-safe base64 (the same encoding as the payload).
+    signature_b64 = _b64url(base64.b64decode(signature_std))
     token = f"{TOKEN_PREFIX}.{payload_b64}.{signature_b64}"
     return MintedToken(
         token=token,

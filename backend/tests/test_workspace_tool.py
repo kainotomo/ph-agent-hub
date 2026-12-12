@@ -138,6 +138,9 @@ class TestBuildWorkspaceTool:
         assert kwargs["approval_mode"] == "never_require"
         assert kwargs["tool_result_content"] == "content_first"
         assert kwargs["request_timeout"] == 180
+        # The approval token is hub-injected and absent from the model schema;
+        # MAF must still forward it as an extra MCP argument (Issue #694).
+        assert kwargs["additional_tool_argument_names"] == ["approval_token"]
         args = kwargs["args"]
         assert args[0] == "-F"
         assert "-F" in args and "/dev/null" in args

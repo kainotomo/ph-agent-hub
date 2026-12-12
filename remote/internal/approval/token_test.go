@@ -254,3 +254,39 @@ func TestUsedStorePrunesExpired(t *testing.T) {
 		t.Fatalf("replay store mode = %o, want 0600", info.Mode().Perm())
 	}
 }
+
+
+// TestVerifyHubMintedToken pins cross-language compatibility: this token was
+// minted by the Python hub (workspace_tokens.mint_approval_token) with the
+// same canonical command hash.  A change to the hash JSON, the signature
+// encoding or the payload fields must be reflected on both sides.
+func TestVerifyHubMintedToken(t *testing.T) {
+	const hubPublicKey = "cpi0+uAcGL1+ZPkMA698whmLuWybBWis68rkcvjgwko="
+	const hubToken = "phub1.eyJjb21tYW5kX2hhc2giOiJiM2NmY2RiOTYxY2ZkMmZhN2EyYzA2M2RmMTE0NGJlZWZlMGQwZWFkNDM1MWMxNjNlZmUwNjQ4MjVkNzZjN2I5IiwiY29ubmVjdGlvbl9pZCI6ImNvbm4tMSIsImV4cCI6MjExMjQxNDIwNiwicnVuX2lkIjoicnVuLWZpeHR1cmUiLCJ0b2tlbl9pZCI6Ijc2NWVmODhiLWEyYjEtNGNjMS05M2MwLTc3NjhlZDcwM2RiMyIsInRvb2wiOiJleGVjIiwidiI6MX0.9rIdJKDUGLbUOotg1JXC86P3SLKN381VsYOENPeNlf5_2iYgW4gO1VjNaZQWk8ca4cpuvi44FtsONvXZdKsnCA"
+
+	verifier, err := NewVerifier(
+		hubPublicKey,
+		"conn-1",
+		"run-fixture",
+		filepath.Join(t.TempDir(), "used-tokens.json"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := Command{
+		Tool:    "exec",
+		Command: "rm -rf build",
+		Cwd:     "sub",
+		Env:     map[string]string{"A": "1", "B": "2"},
+	}
+	tokenID, err := verifier.Verify(hubToken, command)
+	if err != nil {
+		t.Fatalf("hub-minted token rejected: %v", err)
+	}
+	if tokenID != "765ef88b-a2b1-4cc1-93c0-7768ed703db3" {
+		t.Fatalf("token id = %q", tokenID)
+	}
+	if _, err := verifier.Verify(hubToken, command); !errors.Is(err, ErrReplayed) {
+		t.Fatalf("hub-minted replay = %v, want ErrReplayed", err)
+	}
+}

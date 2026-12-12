@@ -157,12 +157,45 @@ async def test_approval_refused_without_run_id_is_audited():
             "record_command",
             AsyncMock(return_value=True),
         ) as audit:
-            with pytest.raises(ToolExecutionException):
-                await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
     finally:
         workspace_gate.reset_run_context(token)
+    assert isinstance(result, str) and "approval_unavailable" in result
     audit.assert_awaited_once()
     assert audit.await_args.kwargs["error_code"] == "approval_unavailable"
+
+
+async def test_pending_persistence_failure_is_named_and_audited():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(func=destructive)
+    tool = _mcp_tool(fn)
+    workspace_gate.install_workspace_gate(tool)
+    token = workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="clean",
+    )
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(side_effect=RuntimeError("db down")),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+    finally:
+        workspace_gate.reset_run_context(token)
+    assert isinstance(result, str) and "approval_state_error" in result
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "approval_state_error"
 
 
 async def test_non_destructive_command_is_audited_once():

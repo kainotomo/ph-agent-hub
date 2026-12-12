@@ -446,6 +446,12 @@ async def _invoke(
     except ToolExecutionException as exc:
         parsed = _parse_helper_error(exc)
         if parsed is not None and parsed[0] == "approval_required":
+            logger.info(
+                "Helper requires approval (session=%s run=%s tool=%s)",
+                (context.session_id if context else "?"),
+                (context.run_id if context else None),
+                remote_tool,
+            )
             if context is None or not context.run_id or context.is_temporary or not context.pauses_allowed:
                 await _audit_failure(
                     context=context,
@@ -455,7 +461,17 @@ async def _invoke(
                     error_code="approval_unavailable",
                     result="unavailable",
                 )
-                raise
+                logger.warning(
+                    "Refusing destructive workspace command without a pausable "
+                    "run context (session=%s run=%s tool=%s)",
+                    (context.session_id if context else "?"),
+                    (context.run_id if context else None),
+                    remote_tool,
+                )
+                return (
+                    "Error: approval_unavailable - the workspace command was "
+                    "refused because this run cannot pause for approval."
+                )
             if not context.user_id:
                 await _audit_failure(
                     context=context,
@@ -465,7 +481,10 @@ async def _invoke(
                     error_code="approval_unavailable",
                     result="unavailable",
                 )
-                raise
+                return (
+                    "Error: approval_unavailable - the workspace command was "
+                    "refused because the run has no audit actor."
+                )
 
             request_id = str(uuid.uuid4())
             tool_call_id = "phub" + request_id.replace("-", "")
@@ -480,7 +499,16 @@ async def _invoke(
                             error_code="approval_batch_unsupported",
                             result="unavailable",
                         )
-                        raise
+                        logger.warning(
+                            "Refusing a second destructive workspace command in "
+                            "one batch (session=%s run=%s)",
+                            context.session_id,
+                            context.run_id,
+                        )
+                        return (
+                            "Error: approval_batch_unsupported - only one "
+                            "approval-gated command may run per tool batch."
+                        )
                     display = await _create_pending(
                         context=context,
                         connection=connection,
@@ -501,7 +529,39 @@ async def _invoke(
                     error_code="approval_state_invalid",
                     result="failed",
                 )
-                raise exc
+                logger.warning(
+                    "Workspace approval request rejected (session=%s run=%s tool=%s)",
+                    context.session_id,
+                    context.run_id,
+                    remote_tool,
+                )
+                return (
+                    "Error: approval_state_invalid - the command was not executed "
+                    "because its approval request was invalid."
+                )
+            except Exception:
+                # The approval row is the durable proof the user can decide
+                # on.  Never turn a persistence failure into a silent generic
+                # "Function failed": audit it and tell the model explicitly.
+                await _audit_failure(
+                    context=context,
+                    connection=connection,
+                    remote_tool=remote_tool,
+                    arguments=arguments,
+                    error_code="approval_state_error",
+                    result="failed",
+                )
+                logger.exception(
+                    "Failed to persist workspace approval request "
+                    "(session=%s run=%s tool=%s)",
+                    context.session_id,
+                    context.run_id,
+                    remote_tool,
+                )
+                return (
+                    "Error: approval_state_error - the command was not executed "
+                    "because its approval request could not be saved."
+                )
 
             function_call = Content.from_function_call(
                 call_id=tool_call_id,

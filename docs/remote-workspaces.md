@@ -209,11 +209,19 @@ It is not part of the canonical development stack and must never be added to
 
 ```bash
 cd infrastructure
-./workspace-test.sh up      # generates ssh-test/keys if needed, builds, starts ssh-target
+./workspace-test.sh up      # keys + ssh-target + current phub-remote helper
+./workspace-test.sh helper  # rebuild/reinstall the helper on the running target
 ./workspace-test.sh status
 ./workspace-test.sh key     # prints the private/public key paths
 ./workspace-test.sh down    # removes only ssh-target; the rest of the stack is untouched
 ```
+
+`up` builds the helper from the current checkout and installs it into
+`~/.local/bin` on the target, so a fresh `ssh-target` container always has the
+protocol the hub expects.  The target is disposable: if the container is
+recreated (`up`, `down` + `up`, a compose rebuild), run `./workspace-test.sh
+helper` (or `up` again) to reinstall.  The helper is not baked into the target
+image and is not auto-updated on production hosts — see section 11.5.
 
 Create a Hub connection with:
 
@@ -377,6 +385,17 @@ environment values.
 | `WORKSPACE_APPROVAL_TOKEN_TTL_SECONDS` | `300` | Minted token lifetime |
 | `WORKSPACE_APPROVAL_SWEEP_SECONDS` | `60` | Expiry sweep cadence |
 | `WORKSPACE_AUDIT_COMMAND_MAX_CHARS` | `4096` | Audit/UI command cap |
+
+**Helper distribution and updates.** The helper is a user-local binary on each
+target (`~/.local/bin/phub-remote`), installed from a checksummed release
+(`remote/scripts/install.sh`) or the development wrapper
+(`infrastructure/workspace-test.sh helper`).  The hub does not push binaries to
+remote machines in this release; it negotiates protocol `/2` and refuses an
+older helper (fail closed).  Upgrading an existing workspace therefore means
+re-running the installer on that machine.  The development stack automates
+this for its disposable target; production auto-update (hub-delivered,
+checksum-verified and admin-opt-in) is a separate follow-up because silently
+installing a binary on a user's machine is a security-sensitive action.
 
 ### 11.6 Failure modes
 

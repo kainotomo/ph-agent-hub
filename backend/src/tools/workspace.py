@@ -310,7 +310,7 @@ async def build_workspace_mcp_tool(
             )
         try:
             _approval_private, approval_public = (
-                await workspace_tokens.get_or_create_approval_keypair(db, connection)
+                await workspace_tokens.get_or_create_approval_keypair(connection)
             )
         except Exception as exc:  # noqa: BLE001 - fail closed, no workspace tools
             raise WorkspaceToolError(
@@ -381,6 +381,12 @@ async def build_workspace_mcp_tool(
                 # The helper's structured content is a short summary; the text
                 # block carries the actual command output / file content.
                 tool_result_content="content_first",
+                # Issue #694 — MAF filters tools/call kwargs down to the
+                # helper's advertised inputSchema plus this allowlist.  The
+                # approval token is intentionally absent from the schema (the
+                # model must never see or supply it), so opt the name in here
+                # or the approved execution silently loses its token.
+                additional_tool_argument_names=["approval_token"],
                 **tool_kwargs,
             )
             mcp_tool._phub_workspace_connection_id = connection.id  # type: ignore[attr-defined]

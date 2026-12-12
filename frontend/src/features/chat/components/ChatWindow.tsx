@@ -1921,6 +1921,15 @@ export const ChatWindow = React.memo(function ChatWindow({
       last?.sessionData,
       {
         ...buildStreamHandlers(last?.autopilot ? "autopilot" : "send"),
+        // Issue #694 follow-up — a retry starts a fresh run whose user
+        // message is persisted by the backend.  The base handlers do not
+        // refetch the transcript on stream start, so without this the
+        // retried question only appeared after a browser refresh.
+        onStreamStart: () => {
+          queryClient.invalidateQueries({ queryKey: ["messages", sessionId] });
+          refetchLatestPage();
+          setStreamingStart(Date.now());
+        },
         onSessionBusy: () => {
           dispatchRunState({ type: "busy" });
         },
@@ -1929,7 +1938,8 @@ export const ChatWindow = React.memo(function ChatWindow({
     );
   }, [
     streaming, sessionId, messages, beginRun, dispatchRunState, startStream,
-    buildStreamHandlers, followNow, addStreamingSession,
+    buildStreamHandlers, followNow, addStreamingSession, queryClient,
+    refetchLatestPage,
   ]);
 
   const handleStop = async () => {

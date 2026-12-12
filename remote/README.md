@@ -12,20 +12,30 @@ enables the execution plane by default; set
 
 ## Bootstrap decision
 
-The helper is **not bundled in the backend image**. It is published as a
-checksummed Linux release artifact and installed on the remote machine by the
-SSH user:
+The helper is always installed for the remote SSH user, never for the hub and
+never as root.  It is published as a checksummed Linux release artifact and the
+hub installs and updates it automatically (Issue #697):
 
-- `remote/scripts/install.sh` downloads `phub-remote-linux-<arch>` and
-  `SHA256SUMS`, verifies the checksum, then runs `phub-remote install`.
+- The backend image is built with `PHUB_REMOTE_VERSION=<tag>`, which downloads
+  `phub-remote-linux-{amd64,arm64}`, verifies them against `SHA256SUMS` and
+  keeps them plus `VERSION` in `/opt/phub-remote`
+  (`WORKSPACE_HELPER_ARTIFACT_DIR`).
+- On the first workspace use of a connection (and on the "Test" action) the hub
+  probes `phub-remote --version`; when the build is missing or stale it uploads
+  the matching artifact over the existing SSH session, runs
+  `phub-remote install` and re-verifies.  See `docs/remote-workspaces.md` §10.1.
+- Manual installation still works: `remote/scripts/install.sh` downloads
+  `phub-remote-linux-<arch>` and `SHA256SUMS`, verifies the checksum, then runs
+  `phub-remote install`.
 - `phub-remote install` copies the running binary to `~/.local/bin` (or
   `--prefix`) atomically and writes a `0600` receipt under
-  `~/.local/state/ph-agent-hub/install.json`.
+  `~/.local/state/ph-agent-hub/install.json` (the hub compares that receipt's
+  `sha256` with its artifact before declaring the remote current).
 - `phub-remote uninstall` removes only the receipt-matching binary;
   `--purge-state` also removes the helper state directory (opt-in), and
   `--force` allows removing a binary whose checksum changed.
-- The hub image only gains `openssh-client`.  CI publishes
-  `SHA256SUMS` plus GitHub build-provenance attestation; a project signing key
+- The hub image only gains `openssh-client`.  CI publishes `SHA256SUMS`,
+  `VERSION` plus GitHub build-provenance attestation; a project signing key
   (e.g. minisign) is a follow-up, not part of this gate.
 
 ## Build and test
@@ -37,8 +47,12 @@ make test           # go test ./...
 make race           # go test -race ./...
 make vet
 make e2e            # SSH/stdio gate tests (require env; skip otherwise)
-make dist           # linux/amd64 + linux/arm64 + SHA256SUMS
+make dist           # linux/amd64 + linux/arm64 + SHA256SUMS + VERSION
 ```
+
+`VERSION` is what the hub compares `--version` against before it decides whether
+a remote helper needs installing or replacing (Issue #697); keep it next to the
+artifacts when you serve them from a local directory.
 
 Go 1.27+ is required (`os.Root` and the MCP Go SDK).  No Go runtime is needed
 on the remote machine.

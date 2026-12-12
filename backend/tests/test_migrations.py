@@ -318,9 +318,9 @@ class TestMigrationDAG:
     def test_migration_count(self, migrations):
         """Snapshot the total migration count to detect unintended additions."""
         count = len(migrations)
-        # 2026-12-11: 85 files — remote workspace command approvals + audit (Issue #694).
-        assert count == 85, (
-            f"Expected 85 migration files, found {count}. "
+        # 2026-12-12: 86 files — remote workspace helper install/update state (Issue #697).
+        assert count == 86, (
+            f"Expected 86 migration files, found {count}. "
             "Update this assertion after adding/removing migrations."
         )
 

@@ -66,6 +66,18 @@ class WorkspaceConnection(Base):
         DateTime(timezone=True), nullable=True
     )
     last_error: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Issue #697 — state of the auto-installed remote helper.  The helper is
+    # installed into the SSH account's ~/.local/bin, and every connection is a
+    # single SSH account, so these columns are per connection (not per user).
+    helper_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    helper_protocol: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    helper_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    helper_installed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    helper_checked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

@@ -429,11 +429,11 @@ function KeyModal({
 function TestModal({
   connection,
   onClose,
-  onPinned,
+  onChanged,
 }: {
   connection: WorkspaceConnectionData | null;
   onClose: () => void;
-  onPinned: () => void;
+  onChanged: () => void;
 }) {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<WorkspaceTestResult | null>(null);
@@ -444,8 +444,14 @@ function TestModal({
     try {
       const tested = await testWorkspace(connection.id, trustNewHostKey);
       setResult(tested);
-      if (trustNewHostKey && tested.observed_fingerprint) {
-        onPinned();
+      // A new pin or an install/update changes the connection row, so refresh
+      // the list behind the modal (Issue #697).
+      if (
+        (trustNewHostKey && tested.observed_fingerprint) ||
+        tested.helper_action === "installed" ||
+        tested.helper_action === "updated"
+      ) {
+        onChanged();
       }
     } catch (err) {
       message.error(errorMessage(err, "Could not test the workspace"));
@@ -524,12 +530,40 @@ function TestModal({
               </div>
             ))}
           </div>
+          {result.helper_action === "installed" && (
+            <Alert
+              type="success"
+              showIcon
+              message="Remote helper installed"
+              description={`The phub-remote helper was installed on the workspace${
+                result.helper_version ? ` (${result.helper_version})` : ""
+              } and is ready for remote execution.`}
+            />
+          )}
+          {result.helper_action === "updated" && (
+            <Alert
+              type="success"
+              showIcon
+              message="Remote helper updated"
+              description={`The workspace helper now matches this hub${
+                result.helper_version ? ` (${result.helper_version})` : ""
+              }.`}
+            />
+          )}
+          {result.helper_action === "failed" && (
+            <Alert
+              type="warning"
+              showIcon
+              message="Remote helper could not be installed automatically"
+              description={`${result.helper_error ?? "unknown error"}. Remote execution will not work until the helper is installed; you can still run remote/scripts/install.sh on the machine.`}
+            />
+          )}
           {result.warnings.includes("helper_missing") && (
             <Alert
               type="warning"
               showIcon
               message="Remote helper not installed"
-              description="The connection is reachable, but the phub-remote helper is not on the machine yet. Install it under ~/.local/bin (remote/scripts/install.sh or `phub-remote install`) before using remote execution."
+              description="The connection is reachable, but the phub-remote helper is not on the machine yet. It is installed automatically on first use; you can also run remote/scripts/install.sh on the machine."
             />
           )}
           {connection.host_key_fingerprint || result.observed_fingerprint ? (
@@ -752,6 +786,11 @@ export function WorkspaceConnectionsSection() {
                     ) : (
                       <Tag color="orange">No key</Tag>
                     )}
+                    {item.helper_version ? (
+                      <Tag color="cyan">Helper {item.helper_version}</Tag>
+                    ) : (
+                      <Tag>Helper not installed</Tag>
+                    )}
                   </Space>
                 }
                 description={
@@ -775,6 +814,14 @@ export function WorkspaceConnectionsSection() {
                       <div>
                         <Text type="secondary">
                           Host pin: {item.host_key_fingerprint}
+                        </Text>
+                      </div>
+                    )}
+                    {item.helper_installed_at && (
+                      <div>
+                        <Text type="secondary">
+                          Helper installed:{" "}
+                          {new Date(item.helper_installed_at).toLocaleString()}
                         </Text>
                       </div>
                     )}
@@ -814,7 +861,7 @@ export function WorkspaceConnectionsSection() {
       <TestModal
         connection={testTarget}
         onClose={() => setTestTarget(null)}
-        onPinned={() => void invalidate()}
+        onChanged={() => void invalidate()}
       />
     </div>
   );

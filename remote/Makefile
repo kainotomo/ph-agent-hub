@@ -26,6 +26,10 @@ dist:
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/phub-remote-linux-amd64 ./cmd/phub-remote
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/phub-remote-linux-arm64 ./cmd/phub-remote
 	cd dist && sha256sum phub-remote-linux-amd64 phub-remote-linux-arm64 > SHA256SUMS
+	# The hub reads VERSION to decide whether the remote helper is current
+	# (Issue #697); keep it next to the artifacts.
+	printf '%s\n' "$(VERSION)" > dist/VERSION
+	ls -l dist/VERSION dist/SHA256SUMS dist/phub-remote-linux-*
 
 clean:
 	rm -rf bin dist coverage.out

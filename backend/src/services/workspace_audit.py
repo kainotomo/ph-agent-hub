@@ -6,6 +6,11 @@
 #   workspace.exec  — exec / run_start / denied / cancelled / expired / failed
 #   workspace.write — write_file
 #
+# and one row per automatic helper install/update (Issue #697):
+#
+#   workspace.helper_installed      — installed or updated
+#   workspace.helper_install_failed — missing artifact, denied, verify failure
+#
 # Payload rules (documented in docs/remote-workspaces.md):
 #   * never the SSH key, passphrase, environment VALUES, file content or
 #     command-output body;
@@ -30,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 ACTION_EXEC = "workspace.exec"
 ACTION_WRITE = "workspace.write"
+#: Issue #697 — automatic helper install/update outcomes.
+ACTION_HELPER_INSTALLED = "workspace.helper_installed"
+ACTION_HELPER_INSTALL_FAILED = "workspace.helper_install_failed"
 TARGET_TYPE = "workspace_connection"
 
 

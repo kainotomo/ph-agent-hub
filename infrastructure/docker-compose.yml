@@ -79,6 +79,11 @@ services:
         condition: service_started
     volumes:
       - ../backend:/app
+      # Issue #697 — the helper artifacts the automatic installer pushes.  The
+      # production image bakes them in; a dev backend reads remote/dist instead
+      # (run `make dist` in remote/ first).  A missing directory only disables
+      # the automatic install with helper_artifact_missing.
+      - ../remote/dist:/opt/phub-remote:ro
     ports:
       - "8000:8000"
       - "5678:5678"  # debugpy (VS Code remote attach)

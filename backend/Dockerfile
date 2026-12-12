@@ -15,6 +15,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc pkg-config libcairo2-dev libpango1.0-dev \
     libgdk-pixbuf-2.0-dev libffi-dev \
+    curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies
@@ -26,10 +27,31 @@ RUN pip install --no-cache-dir --timeout=1000 --retries=5 \
     --user \
     -r requirements.lock
 
+# Issue #697 — bake the pinned phub-remote release into the image so the hub can
+# install/update the helper on a workspace without any runtime download.  Both
+# architectures are kept; the hub pushes the one that matches the remote host.
+# Pass PHUB_REMOTE_VERSION= (empty) to build an image without artifacts — the
+# automatic install is then inert and reports helper_artifact_missing.
+ARG PHUB_REMOTE_VERSION=""
+RUN set -eux; \
+    mkdir -p /opt/phub-remote; \
+    if [ -n "${PHUB_REMOTE_VERSION}" ]; then \
+        base="https://github.com/kainotomo/ph-agent-hub/releases/download/${PHUB_REMOTE_VERSION}"; \
+        for arch in amd64 arm64; do \
+            curl -fsSL "${base}/phub-remote-linux-${arch}" -o "/opt/phub-remote/phub-remote-linux-${arch}"; \
+        done; \
+        curl -fsSL "${base}/SHA256SUMS" -o /opt/phub-remote/SHA256SUMS; \
+        (cd /opt/phub-remote && sha256sum -c SHA256SUMS); \
+        printf '%s\n' "${PHUB_REMOTE_VERSION#v}" > /opt/phub-remote/VERSION; \
+    fi
+
 # ── Final stage ────────────────────────────────────────────────────────────
 FROM python:3.14-slim
 
 WORKDIR /app
+
+# Issue #697 — the helper artifacts the automatic installer pushes.
+COPY --from=builder /opt/phub-remote /opt/phub-remote
 
 # Install runtime system dependencies for:
 # - weasyprint (libpango, libcairo, libgdk-pixbuf, libffi)

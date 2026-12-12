@@ -285,6 +285,34 @@ class Settings(BaseSettings):
     enforces the destructive-command approval token; an older helper refuses
     the connection (fail closed) rather than executing unapproved commands."""
 
+    # --- Remote Workspaces — helper install/update (Issue #697) ---
+    WORKSPACE_HELPER_AUTO_INSTALL: bool = True
+    """When True, a session that uses a workspace connection installs or
+    updates the remote ``phub-remote`` from the hub's own pinned artifact
+    before the first tool call of that connection.  Set it to ``false`` to
+    restore manual installation (``remote/scripts/install.sh``): the session
+    then behaves as before and a missing or stale helper is only reported."""
+
+    WORKSPACE_HELPER_ARTIFACT_DIR: str = "/opt/phub-remote"
+    """Directory holding the hub-pinned helper artifacts:
+    ``phub-remote-linux-amd64``, ``phub-remote-linux-arm64``, ``SHA256SUMS``
+    and ``VERSION``.  An empty value or a missing directory disables the
+    automatic install with the named ``helper_artifact_missing`` error; it
+    never breaks a chat turn."""
+
+    WORKSPACE_HELPER_CHECK_INTERVAL_SECONDS: int = 3600
+    """How long a successful helper verification is trusted before the hub
+    re-checks the remote version.  A change of the hub's own artifact bypasses
+    the interval immediately, so a hub upgrade is never served by a stale
+    helper."""
+
+    WORKSPACE_HELPER_RETRY_SECONDS: int = 300
+    """How long a failed install is remembered before it is retried.  Keeps a
+    broken or read-only remote from costing an SSH round-trip on every turn."""
+
+    WORKSPACE_HELPER_INSTALL_TIMEOUT_SECONDS: int = 120
+    """Maximum wall-clock seconds for the push + install + verify sequence."""
+
     WORKSPACE_APPROVAL_TTL_SECONDS: int = 900
     """How long a paused chat run waits for an approval decision before the
     request expires (and is audited as ``approval_expired``)."""

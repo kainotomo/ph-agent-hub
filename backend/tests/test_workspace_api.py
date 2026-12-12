@@ -17,6 +17,7 @@ from sqlalchemy import select
 from src.core.redis import delete_temp_session
 from src.db.orm.audit_logs import AuditLog
 from src.main import app
+from src.services import workspace_helper
 from src.services.workspace_ssh import WorkspaceProbeResult
 
 pytestmark = [pytest.mark.integration]
@@ -415,6 +416,152 @@ class TestConnectionTestApi:
         assert body["code"] == "host_key_unpinned"
         assert body["observed_fingerprint"] == "SHA256:observed"
         assert body["checks"]["handshake"] is True
+
+    async def test_test_endpoint_reports_helper_install(
+        self, async_client, auth_headers, test_user
+    ):
+        """Issue #697 — the test action both installs and reports the outcome."""
+
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, created["id"])
+
+        probe = WorkspaceProbeResult(
+            ok=True,
+            message="Connection ready. The remote helper is not installed yet.",
+            checks={
+                "handshake": True,
+                "host_key": True,
+                "auth": True,
+                "root": True,
+                "helper": False,
+            },
+            helper_present=False,
+            warnings=["helper_missing"],
+        )
+        ensured = workspace_helper.HelperEnsureResult(
+            action=workspace_helper.ACTION_INSTALLED,
+            version="phub-remote 9.9.9",
+            sha256="f" * 64,
+        )
+        with (
+            patch(
+                "src.services.workspace_ssh.probe_connection",
+                return_value=probe,
+            ),
+            patch(
+                "src.services.workspace_helper.ensure_remote_helper",
+                return_value=ensured,
+            ),
+        ):
+            response = await async_client.post(
+                f"/api/workspace/connections/{created['id']}/test",
+                json={},
+                headers=headers,
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["helper_action"] == "installed"
+        assert body["helper_version"] == "phub-remote 9.9.9"
+        assert body["helper_present"] is True
+        assert body["warnings"] == []
+        assert body["message"] == "Connection ready. The remote helper was installed."
+
+    async def test_test_endpoint_reports_helper_install_failure(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, created["id"])
+
+        probe = WorkspaceProbeResult(
+            ok=True,
+            message="Connection ready.",
+            checks={
+                "handshake": True,
+                "host_key": True,
+                "auth": True,
+                "root": True,
+                "helper": False,
+            },
+            warnings=["helper_missing"],
+        )
+        failed = workspace_helper.HelperEnsureResult(
+            action=workspace_helper.ACTION_FAILED,
+            code="helper_artifact_missing",
+            message="No helper artifact directory is configured.",
+        )
+        with (
+            patch(
+                "src.services.workspace_ssh.probe_connection",
+                return_value=probe,
+            ),
+            patch(
+                "src.services.workspace_helper.ensure_remote_helper",
+                return_value=failed,
+            ),
+        ):
+            response = await async_client.post(
+                f"/api/workspace/connections/{created['id']}/test",
+                json={},
+                headers=headers,
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["ok"] is True
+        assert body["helper_action"] == "failed"
+        assert body["helper_error"] == "helper_artifact_missing"
+
+        detail = await async_client.get(
+            f"/api/workspace/connections/{created['id']}", headers=headers
+        )
+        assert detail.json()["last_error"].startswith("helper_artifact_missing:")
+
+    async def test_test_endpoint_keeps_warnings_when_auto_install_is_off(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, created["id"])
+
+        probe = WorkspaceProbeResult(
+            ok=True,
+            message="Connection ready. The remote helper is not installed yet.",
+            checks={
+                "handshake": True,
+                "host_key": True,
+                "auth": True,
+                "root": True,
+                "helper": False,
+            },
+            warnings=["helper_missing"],
+        )
+        skipped = workspace_helper.HelperEnsureResult(
+            action=workspace_helper.ACTION_SKIPPED, code="auto_install_disabled"
+        )
+        with (
+            patch(
+                "src.services.workspace_ssh.probe_connection",
+                return_value=probe,
+            ),
+            patch(
+                "src.services.workspace_helper.ensure_remote_helper",
+                return_value=skipped,
+            ),
+        ):
+            response = await async_client.post(
+                f"/api/workspace/connections/{created['id']}/test",
+                json={},
+                headers=headers,
+            )
+
+        body = response.json()
+        assert body["helper_action"] == "skipped"
+        assert body["helper_present"] is False
+        assert body["warnings"] == ["helper_missing"]
+        assert body["message"].endswith("not installed yet.")
 
     async def test_disabled_connection_is_not_tested(
         self, async_client, auth_headers, test_user

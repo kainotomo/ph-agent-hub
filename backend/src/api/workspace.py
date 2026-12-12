@@ -116,6 +116,12 @@ class WorkspaceConnectionResponse(BaseModel):
     credential_fingerprint: str | None = None
     last_used_at: datetime | None = None
     last_error: str | None = None
+    # Issue #697 — state of the auto-installed remote helper.
+    helper_version: str | None = None
+    helper_protocol: str | None = None
+    helper_sha256: str | None = None
+    helper_installed_at: datetime | None = None
+    helper_checked_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -169,6 +175,11 @@ def _connection_response(
         ),
         last_used_at=connection.last_used_at,
         last_error=connection.last_error,
+        helper_version=connection.helper_version,
+        helper_protocol=connection.helper_protocol,
+        helper_sha256=connection.helper_sha256,
+        helper_installed_at=connection.helper_installed_at,
+        helper_checked_at=connection.helper_checked_at,
         created_at=connection.created_at,
         updated_at=connection.updated_at,
     )

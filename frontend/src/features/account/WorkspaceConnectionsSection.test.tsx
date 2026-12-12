@@ -58,6 +58,11 @@ function connection(
     credential_fingerprint: null,
     last_used_at: null,
     last_error: null,
+    helper_version: null,
+    helper_protocol: null,
+    helper_sha256: null,
+    helper_installed_at: null,
+    helper_checked_at: null,
     created_at: "",
     updated_at: "",
     ...overrides,
@@ -91,6 +96,8 @@ function testResult(
     pinned_fingerprint: null,
     helper_present: false,
     helper_version: null,
+    helper_action: null,
+    helper_error: null,
     warnings: [],
     ...overrides,
   };
@@ -257,5 +264,97 @@ describe("WorkspaceConnectionsSection", () => {
     await waitFor(() =>
       expect(mocks.disableWorkspace).toHaveBeenCalledWith("conn-1"),
     );
+  });
+
+  it("shows the installed helper version or a not-installed tag", async () => {
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [
+        connection({ id: "conn-a", name: "Fresh box" }),
+        connection({
+          id: "conn-b",
+          name: "Ready box",
+          helper_version: "phub-remote 0.2.0",
+        }),
+      ],
+      total: 2,
+    });
+
+    renderSection();
+
+    expect(await screen.findByText("Helper phub-remote 0.2.0")).toBeInTheDocument();
+    expect(screen.getByText("Helper not installed")).toBeInTheDocument();
+  });
+
+  it("reports an automatic helper install from the test modal", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.testWorkspace.mockResolvedValue(
+      testResult({
+        ok: true,
+        code: null,
+        message: "Connection ready. The remote helper was installed.",
+        checks: {
+          handshake: true,
+          host_key: true,
+          auth: true,
+          root: true,
+          helper: true,
+        },
+        helper_present: true,
+        helper_version: "phub-remote 0.2.0",
+        helper_action: "installed",
+        warnings: [],
+      }),
+    );
+
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /Test/i }));
+
+    expect(
+      await screen.findByText("Remote helper installed"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/phub-remote 0\.2\.0/),
+    ).toBeInTheDocument();
+  });
+
+  it("reports a failed automatic helper install", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.testWorkspace.mockResolvedValue(
+      testResult({
+        ok: true,
+        code: null,
+        message: "Connection ready.",
+        checks: {
+          handshake: true,
+          host_key: true,
+          auth: true,
+          root: true,
+          helper: false,
+        },
+        helper_action: "failed",
+        helper_error: "helper_platform_unsupported",
+        warnings: ["helper_missing"],
+      }),
+    );
+
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /Test/i }));
+
+    expect(
+      await screen.findByText(
+        "Remote helper could not be installed automatically",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/helper_platform_unsupported/),
+    ).toBeInTheDocument();
   });
 });

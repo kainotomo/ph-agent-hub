@@ -72,6 +72,11 @@ class WorkspaceProbeResult:
     pinned_fingerprint: str | None = None
     helper_present: bool = False
     helper_version: str | None = None
+    helper_protocol: str | None = None
+    # Issue #697 — what the automatic helper install/update did for this
+    # probe.  ``None`` means the caller did not run an ensure step.
+    helper_action: str | None = None
+    helper_error: str | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -262,6 +267,116 @@ def _failed(
         pinned_fingerprint=pinned_fingerprint,
         warnings=list(warnings or []),
     )
+
+
+async def connect_for_helper(
+    *,
+    host: str,
+    port: int,
+    ssh_user: str,
+    private_key: str,
+    passphrase: str | None,
+    pinned_fingerprint: str | None,
+    connect_timeout: float | None = None,
+    host_key: asyncssh.SSHKey | None = None,
+) -> tuple[asyncssh.SSHClientConnection, str]:
+    """Open one verified SSH connection for the helper install/update step.
+
+    Issue #697.  Reuses the same primitives as :func:`probe_connection` (host
+    key fetch with the pinned algorithm preference, explicit known_hosts entry,
+    public-key-only authentication) but is deliberately *not* the probe: it
+    only runs after a successful probe, so it fails closed when the fingerprint
+    is missing or changed instead of offering a trust-new-key path.
+
+    When the caller already verified the host key (*host_key*), the extra
+    handshake probe is skipped; the key is still written to ``known_hosts`` so
+    the authenticated connection verifies the same key family.
+
+    Returns the live connection and the observed fingerprint.  The caller owns
+    the connection and must close it.  Every failure is a named
+    :class:`WorkspaceProbeError`.
+    """
+
+    connect_timeout = float(
+        connect_timeout
+        if connect_timeout is not None
+        else settings.WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS
+    )
+
+    try:
+        pinned = normalize_fingerprint(pinned_fingerprint)
+    except ValueError as exc:
+        raise WorkspaceProbeError("invalid_host_key_fingerprint", str(exc)) from exc
+    if pinned is None:
+        raise WorkspaceProbeError(
+            "host_key_unpinned",
+            "Pin the host key with a connection test before using the workspace.",
+        )
+
+    if host_key is None:
+        try:
+            host_key = await fetch_server_host_key(
+                host, port, timeout=connect_timeout
+            )
+        except Exception as exc:  # noqa: BLE001 - mapped to a safe named error
+            code, message = map_ssh_exception(exc)
+            raise WorkspaceProbeError(code, message) from exc
+
+    if host_key is None:
+        raise WorkspaceProbeError(
+            "handshake_failed", "The SSH server did not present a host key."
+        )
+
+    try:
+        observed = normalize_fingerprint(host_key.get_fingerprint("sha256"))
+    except ValueError as exc:
+        raise WorkspaceProbeError(
+            "handshake_failed", "The SSH server presented an invalid host key."
+        ) from exc
+
+    if observed != pinned:
+        raise WorkspaceProbeError(
+            "host_key_mismatch",
+            "The host key does not match the pinned fingerprint.",
+        )
+
+    try:
+        key = asyncssh.import_private_key(private_key, passphrase=passphrase or None)
+    except Exception as exc:  # noqa: BLE001
+        code, message = map_ssh_exception(exc)
+        raise WorkspaceProbeError(code, message) from exc
+
+    try:
+        known_hosts = asyncssh.import_known_hosts(
+            known_hosts_entry(
+                host, port, host_key.export_public_key("openssh").decode()
+            )
+        )
+    except Exception as exc:
+        raise WorkspaceProbeError(
+            "handshake_failed", "The host key could not be pinned for verification."
+        ) from exc
+
+    try:
+        connection = await asyncio.wait_for(
+            asyncssh.connect(
+                host,
+                port=port,
+                username=ssh_user,
+                client_keys=[key],
+                known_hosts=known_hosts,
+                agent_path=None,
+                preferred_auth="publickey",
+                server_host_key_algs=host_key_algorithms(host_key),
+                config=None,
+            ),
+            timeout=connect_timeout,
+        )
+    except Exception as exc:  # noqa: BLE001
+        code, message = map_ssh_exception(exc)
+        raise WorkspaceProbeError(code, message) from exc
+
+    return connection, observed
 
 
 # ---------------------------------------------------------------------------
@@ -473,6 +588,7 @@ async def probe_connection(
                 (probe.stdout or "").strip()
             )
             helper_version = None
+            helper_protocol = None
             if helper_found:
                 checks["helper"] = True
                 try:
@@ -492,12 +608,14 @@ async def probe_connection(
                         warnings.append("helper_protocol_mismatch")
                 except Exception:  # noqa: BLE001 - version is best-effort
                     helper_version = None
+                    helper_protocol = None
             else:
                 warnings.append("helper_missing")
         except Exception:  # noqa: BLE001 - helper probe is best-effort
             warnings.append("helper_missing")
             helper_found = False
             helper_version = None
+            helper_protocol = None
 
         message = "Connection ready."
         if warnings:
@@ -511,6 +629,7 @@ async def probe_connection(
             pinned_fingerprint=pinned,
             helper_present=helper_found,
             helper_version=helper_version,
+            helper_protocol=helper_protocol,
             warnings=warnings,
         )
     finally:

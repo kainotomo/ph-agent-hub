@@ -44,6 +44,7 @@ from ..db.orm.workspace_connections import (
 )
 from . import run_registry
 from . import tool_service
+from . import workspace_helper
 from . import workspace_ssh
 
 logger = logging.getLogger(__name__)
@@ -787,9 +788,73 @@ async def test_connection(
     ):
         connection.host_key_fingerprint = result.pinned_fingerprint
 
+    # Issue #697 — the connection test is user-initiated, so it also installs or
+    # updates the helper.  A probe that already reports the shipped build
+    # short-circuits below, so the warm path stays one SSH connection.
+    ensured: workspace_helper.HelperEnsureResult | None = None
+    if result.ok:
+        # The probe already tells us whether the helper matches the hub; only a
+        # missing or stale helper costs the second connection.
+        ensured = workspace_helper.unchanged_verdict(
+            result.helper_version, result.helper_protocol
+        )
+    if result.ok and ensured is None:
+        try:
+            ensured = await workspace_helper.ensure_remote_helper(
+                connection=connection,
+                credential=credential,
+                host_key=None,
+                user_id=user.id,
+                # The ensure step runs in its own session; this request already
+                # owns the row, so it applies the verdict below and commits once.
+                persist=False,
+                # A user-initiated test always reflects the machine as it is.
+                force=True,
+            )
+        except Exception:  # noqa: BLE001 - a test must still report its probe
+            logger.warning(
+                "Helper ensure raised for connection %s", connection.id, exc_info=True
+            )
+    if ensured is not None:
+        result.helper_action = ensured.action
+        result.helper_error = None if ensured.ok else ensured.code
+        if ensured.action == workspace_helper.ACTION_SKIPPED:
+            # Auto-install is disabled: keep the probe's diagnostics and leave
+            # the recorded helper state untouched.
+            pass
+        else:
+            workspace_helper.apply_helper_state(connection, ensured)
+            if ensured.ok:
+                if ensured.version:
+                    result.helper_version = ensured.version
+                result.helper_present = True
+                result.checks["helper"] = True
+                result.warnings = [
+                    warning
+                    for warning in result.warnings
+                    if warning not in ("helper_missing", "helper_protocol_mismatch")
+                ]
+                result.message = (
+                    "Connection ready. The remote helper was installed."
+                    if ensured.changed
+                    else "Connection ready."
+                )
+            else:
+                result.warnings = [
+                    warning
+                    for warning in result.warnings
+                    if warning != "helper_missing"
+                ]
+                result.message = ensured.message or "Connection ready."
+
     if result.ok:
         connection.last_used_at = datetime.now(timezone.utc)
-        connection.last_error = None
+        if ensured is not None and not ensured.ok:
+            connection.last_error = (
+                f"{ensured.code}: {ensured.message}"
+            )[:1000]
+        else:
+            connection.last_error = None
     else:
         safe_message = (result.message or result.code or "connection test failed")[:900]
         connection.last_error = f"{result.code}: {safe_message}"[:1000]

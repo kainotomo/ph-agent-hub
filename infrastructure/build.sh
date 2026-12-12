@@ -40,6 +40,13 @@ TAG="${APP_VERSION:-latest}"   # Auto-tag from package.json, fallback: latest
 PUSH=true                       # Push by default; --no-push to skip
 NO_CACHE=""                     # Use cache by default; --no-cache to opt out
 
+# Issue #697 — pin the phub-remote release whose Linux binaries are baked into
+# the backend image (the hub pushes that build to workspace hosts).  Defaults to
+# the release tag that matches the image tag; set PHUB_REMOTE_VERSION= (empty)
+# to build an image without helper artifacts.
+PHUB_REMOTE_VERSION="${PHUB_REMOTE_VERSION:-v${TAG}}"
+echo "Detected helper release: ${PHUB_REMOTE_VERSION:-none}"
+
 # ── Help ───────────────────────────────────────────────────────────────────
 usage() {
   cat <<EOF
@@ -71,6 +78,7 @@ echo " Building backend: ${BACKEND_IMAGE}:${TAG}"
 echo "========================================"
 docker build ${NO_CACHE} \
   --build-arg "GIT_COMMIT=${GIT_COMMIT}" \
+  --build-arg "PHUB_REMOTE_VERSION=${PHUB_REMOTE_VERSION}" \
   -t "${BACKEND_IMAGE}:${TAG}" \
   -t "${BACKEND_IMAGE}:latest" \
   -f "${PROJECT_DIR}/backend/Dockerfile" \

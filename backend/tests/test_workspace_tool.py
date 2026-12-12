@@ -84,6 +84,9 @@ def _enabled(monkeypatch):
     monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/2")
     monkeypatch.setattr(settings, "WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS", 10)
     monkeypatch.setattr(settings, "MCP_TOOL_TIMEOUT_SECONDS", 180)
+    # Issue #697 — these tests build the tool only; the helper ensure step has
+    # its own suite (tests/test_workspace_helper.py).
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_AUTO_INSTALL", False)
     monkeypatch.setattr(
         ws.workspace_tokens,
         "get_or_create_approval_keypair",
@@ -205,6 +208,41 @@ class TestBuildWorkspaceTool:
             db, _tool(), "tenant-1", user_id="user-1", cleanup_clients=[]
         )
         assert result == []
+
+    async def test_ensure_helper_is_skipped_when_disabled(self, monkeypatch):
+        ensure = AsyncMock()
+        monkeypatch.setattr(ws.workspace_helper, "ensure_remote_helper", ensure)
+
+        await _build(monkeypatch)
+
+        # The flag is off in the fixture, so the builder must not touch the
+        # helper state machine at all.
+        ensure.assert_not_called()
+
+    async def test_ensure_helper_runs_before_the_tool_is_built(self, monkeypatch):
+        monkeypatch.setattr(settings, "WORKSPACE_HELPER_AUTO_INSTALL", True)
+        ensure = AsyncMock(return_value=None)
+        monkeypatch.setattr(ws.workspace_helper, "ensure_remote_helper", ensure)
+
+        result, _mcp_cls, connection = await _build(monkeypatch)
+
+        assert len(result) == 1
+        kwargs = ensure.call_args.kwargs
+        assert kwargs["connection"] is connection
+        assert kwargs["user_id"] == "user-1"
+        assert kwargs["host_key"] is not None
+
+    async def test_ensure_helper_failure_never_blocks_the_tool(self, monkeypatch):
+        monkeypatch.setattr(settings, "WORKSPACE_HELPER_AUTO_INSTALL", True)
+
+        async def _boom(**_kwargs):
+            raise RuntimeError("install exploded")
+
+        monkeypatch.setattr(ws.workspace_helper, "ensure_remote_helper", _boom)
+
+        result, _mcp_cls, _connection = await _build(monkeypatch)
+
+        assert len(result) == 1
 
 
 class TestPureHelpers:

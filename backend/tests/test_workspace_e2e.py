@@ -24,7 +24,7 @@ from src.db.orm.workspace_connections import (
     WorkspaceConnection,
     WorkspaceConnectionCredential,
 )
-from src.services import workspace_ssh
+from src.services import workspace_helper, workspace_ssh
 from src.services.workspace_service import (
     bind_session_workspace,
     ensure_connection_tool,
@@ -157,3 +157,97 @@ async def test_bound_session_calls_workspace_tool(
             close = getattr(client, "aclose", None) or getattr(client, "close", None)
             if close is not None:
                 await close()
+
+
+async def test_helper_is_installed_from_the_hub_artifact(
+    db_session, test_tenant, test_user, monkeypatch
+):
+    """Issue #697 — the hub pushes its own helper build over SSH.
+
+    Runs against the same opt-in target as the MCP test.  The target starts
+    without ``phub-remote`` in ``~/.local/bin``; the hub must install it from
+    ``WORKSPACE_HELPER_ARTIFACT_DIR`` and then report the second ensure as a
+    no-op.
+    """
+
+    env = _env()
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_AUTO_INSTALL", True)
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_BINARY", "phub-remote")
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_PROTOCOL", "phub-remote/2")
+    monkeypatch.setattr(settings, "WORKSPACE_SSH_CONNECT_TIMEOUT_SECONDS", 10)
+    monkeypatch.setattr(settings, "WORKSPACE_HELPER_INSTALL_TIMEOUT_SECONDS", 120)
+    artifact = workspace_helper.load_artifact()
+
+    key_text = open(env["key_file"], encoding="utf-8").read()
+    imported = asyncssh.import_private_key(key_text, None)
+    host_key = await workspace_ssh.fetch_server_host_key(env["host"], env["port"])
+    connection = WorkspaceConnection(
+        id=str(uuid.uuid4()),
+        tenant_id=test_tenant.id,
+        owner_user_id=test_user.id,
+        name="E2E helper target",
+        host=env["host"],
+        port=env["port"],
+        ssh_user=env["ssh_user"],
+        root_path=env["root"],
+        host_key_fingerprint=workspace_ssh.normalize_fingerprint(
+            host_key.get_fingerprint("sha256")
+        ),
+        enabled=True,
+    )
+    credential = WorkspaceConnectionCredential(
+        tenant_id=test_tenant.id,
+        connection_id=connection.id,
+        user_id=test_user.id,
+        private_key=key_text,
+        passphrase=None,
+        key_type=imported.get_algorithm(),
+        public_key_fingerprint=workspace_ssh.normalize_fingerprint(
+            imported.get_fingerprint("sha256")
+        ),
+    )
+
+    workspace_helper.clear_helper_cache()
+    try:
+        first = await workspace_helper.ensure_remote_helper(
+            connection=connection,
+            credential=credential,
+            host_key=host_key,
+            user_id=test_user.id,
+        )
+        assert first.ok, (first.code, first.message)
+        assert first.action in (
+            workspace_helper.ACTION_INSTALLED,
+            workspace_helper.ACTION_UPDATED,
+            workspace_helper.ACTION_UNCHANGED,
+        ), first.action
+        assert workspace_helper.normalize_version(
+            first.version
+        ) == workspace_helper.normalize_version(artifact.version)
+
+        # A fresh ensure (cache cleared) must find the helper already current.
+        workspace_helper.clear_helper_cache()
+        second = await workspace_helper.ensure_remote_helper(
+            connection=connection,
+            credential=credential,
+            host_key=host_key,
+            user_id=test_user.id,
+        )
+        assert second.action == workspace_helper.ACTION_UNCHANGED, (
+            second.action,
+            second.code,
+        )
+
+        probe = await workspace_ssh.probe_connection(
+            host=env["host"],
+            port=env["port"],
+            ssh_user=env["ssh_user"],
+            root_path=env["root"],
+            private_key=key_text,
+            passphrase=None,
+            pinned_fingerprint=connection.host_key_fingerprint,
+        )
+        assert probe.helper_present is True
+        assert probe.warnings == []
+    finally:
+        workspace_helper.clear_helper_cache()

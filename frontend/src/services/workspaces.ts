@@ -25,6 +25,12 @@ export interface WorkspaceConnectionData {
   credential_fingerprint: string | null;
   last_used_at: string | null;
   last_error: string | null;
+  // Issue #697 — state of the auto-installed remote helper.
+  helper_version: string | null;
+  helper_protocol: string | null;
+  helper_sha256: string | null;
+  helper_installed_at: string | null;
+  helper_checked_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -75,6 +81,9 @@ export interface WorkspaceTestResult {
   pinned_fingerprint: string | null;
   helper_present: boolean;
   helper_version: string | null;
+  // Issue #697 — result of the automatic helper install/update.
+  helper_action: string | null;
+  helper_error: string | null;
   warnings: string[];
 }
 

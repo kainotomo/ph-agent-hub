@@ -6,8 +6,9 @@ remote development workspaces. Design source: the decision record on
 
 This document describes the **connection object, credentials, CRUD/test API and
 session binding** shipped by #692, the `phub-remote` execution plane shipped by
-#693, and the destructive-command approvals + audit shipped by #694.  Diff
-review (#695) and Windows support remain follow-ups.
+#693, the destructive-command approvals + audit shipped by #694, and the
+automatic helper install/update shipped by #697.  Diff review (#695) and
+Windows support remain follow-ups.
 
 ---
 
@@ -219,9 +220,9 @@ cd infrastructure
 `up` builds the helper from the current checkout and installs it into
 `~/.local/bin` on the target, so a fresh `ssh-target` container always has the
 protocol the hub expects.  The target is disposable: if the container is
-recreated (`up`, `down` + `up`, a compose rebuild), run `./workspace-test.sh
-helper` (or `up` again) to reinstall.  The helper is not baked into the target
-image and is not auto-updated on production hosts — see section 11.5.
+recreated (`up`, `down` + `up`, a compose rebuild), the hub installs the helper
+automatically on the next connection test or workspace tool call (Issue #697);
+`./workspace-test.sh helper` remains a manual shortcut.
 
 Create a Hub connection with:
 
@@ -245,6 +246,10 @@ docker cp dist/phub-remote-linux-amd64 phagent-hub-ssh-target-1:/tmp/phub-remote
 docker exec -u dev phagent-hub-ssh-target-1 sh -c   'chmod 0755 /tmp/phub-remote && /tmp/phub-remote install --prefix ~/.local/bin'
 ```
 
+This manual step is no longer required for the hub path: with the dev backend
+mounting `remote/dist` at `/opt/phub-remote` (see section 10.1), the connection
+test installs the helper the hub ships.
+
 The connection test then reports the helper version.  The complete gate
 (install/uninstall, no listener, escape suite, cancellation, persistence) is
 documented in `remote-workspaces-gate.md`.
@@ -252,10 +257,10 @@ documented in `remote-workspaces-gate.md`.
 ## 10. `phub-remote` helper (Issue #693)
 
 A single static Linux binary (linux/amd64 and linux/arm64) launched over SSH
-stdio.  It is **not** bundled in the hub image; install it on the remote
-machine from a checksummed release artifact (`remote/scripts/install.sh`) or
-from a locally built binary (`phub-remote install`).  It never listens, never
-runs a daemon and never needs root.
+stdio.  The hub ships the build it expects (see 10.1) and installs or updates it
+on the remote machine; the manual fallback is `remote/scripts/install.sh` or
+`phub-remote install`.  It never listens, never runs a daemon and never needs
+root.
 
 - **Protocol:** MCP over stdio; `serverInfo` carries name/version and the
   `phub-remote/2` capability; an unknown `--hub-protocol` is refused with
@@ -275,10 +280,59 @@ runs a daemon and never needs root.
   `~/.local/state/ph-agent-hub/` (per connection *and* hub user), `state_reset`
   clears it.
 - **Packaging:** `CGO_ENABLED=0`, `-trimpath`; CI builds both arches and
-  publishes `SHA256SUMS` + GitHub build-provenance attestation; `install` /
-  `uninstall` are user-local and state removal is opt-in.
+  publishes `SHA256SUMS`, `VERSION` + GitHub build-provenance attestation;
+  `install` / `uninstall` are user-local and state removal is opt-in.
 
 See `remote/README.md` for the full contract and limitations.
+
+### 10.1 Automatic install/update (Issue #697)
+
+The hub is the only source of truth for the helper: it never asks the remote
+host to download "latest".  The backend image is built with
+`PHUB_REMOTE_VERSION=<release tag>`, which downloads
+`phub-remote-linux-{amd64,arm64}`, verifies them against `SHA256SUMS` and stores
+them with `VERSION` in `/opt/phub-remote` (`WORKSPACE_HELPER_ARTIFACT_DIR`).
+
+On the first workspace operation of a session, and on every "Test" action,
+`workspace_helper.ensure_remote_helper()` runs over the connection's verified
+host key:
+
+1. It asks the remote host for its platform (`uname -s`, `uname -m`) and picks
+   the matching artifact.  Non-Linux or unknown architectures stop with
+   `helper_platform_unsupported`.
+2. It runs `phub-remote --version`.  When the version and `protocol` line match
+   the shipped artifact *and* the install receipt's sha256 matches the artifact
+   (or no receipt is readable), nothing is written (`unchanged`).
+3. Otherwise it uploads the artifact into a `mktemp -d` directory over SFTP,
+   `chmod 0700`s it, runs
+   `"<tmp>/phub-remote" install --prefix "$HOME/.local/bin"`, compares the
+   receipt sha256, re-probes `--version` and removes the staging directory.
+   The result is `installed` (nothing was there) or `updated` (a different
+   build was there).
+
+Verdicts are cached in-process per `(connection, artifact identity)` for
+`WORKSPACE_HELPER_CHECK_INTERVAL_SECONDS` (default 1 h) so a warm connection
+costs no extra SSH connection; a hub upgrade changes the artifact identity and
+is verified immediately.  The explicit **Test** action ignores that cache — it
+reports the machine as it is now, and when its probe already matches the
+artifact it skips the install connection entirely.  A failure is remembered for
+`WORKSPACE_HELPER_RETRY_SECONDS` (default 300 s) so a read-only or unsupported
+host is not retried on every turn.
+
+**Failure handling.** The step fails open.  A failed install sets
+`last_error` on the connection (shown in the account list and the test modal),
+writes one `workspace.helper_install_failed` audit row and still builds the MCP
+tool, exactly as before.  A successful install/update writes
+`workspace.helper_installed` and records `helper_version`, `helper_protocol`,
+`helper_sha256`, `helper_installed_at`, `helper_checked_at` on the connection.
+Named errors: `helper_artifact_missing`, `helper_artifact_invalid`,
+`helper_platform_unsupported`, `helper_install_denied`,
+`helper_install_verify_failed`, `helper_install_timeout` (plus the SSH codes
+from `workspace_ssh`).
+
+Set `WORKSPACE_HELPER_AUTO_INSTALL=false` to restore manual installation.  For
+a dev backend, run `make dist` in `remote/`; the compose stack mounts
+`remote/dist` into `/opt/phub-remote` read-only.
 
 ---
 
@@ -381,21 +435,25 @@ environment values.
 | Setting | Default | Meaning |
 |---|---|---|
 | `WORKSPACE_HELPER_PROTOCOL` | `phub-remote/2` | Protocol required by the hub; older helpers are refused |
+| `WORKSPACE_HELPER_AUTO_INSTALL` | `true` | Install/update the helper on first use (Issue #697) |
+| `WORKSPACE_HELPER_ARTIFACT_DIR` | `/opt/phub-remote` | Baked-in helper artifacts + `SHA256SUMS` + `VERSION` |
+| `WORKSPACE_HELPER_CHECK_INTERVAL_SECONDS` | `3600` | How long a verified helper is trusted |
+| `WORKSPACE_HELPER_RETRY_SECONDS` | `300` | How long a failed install is remembered |
+| `WORKSPACE_HELPER_INSTALL_TIMEOUT_SECONDS` | `120` | Push + install + verify timeout |
 | `WORKSPACE_APPROVAL_TTL_SECONDS` | `900` | How long a pending decision waits |
 | `WORKSPACE_APPROVAL_TOKEN_TTL_SECONDS` | `300` | Minted token lifetime |
 | `WORKSPACE_APPROVAL_SWEEP_SECONDS` | `60` | Expiry sweep cadence |
 | `WORKSPACE_AUDIT_COMMAND_MAX_CHARS` | `4096` | Audit/UI command cap |
 
 **Helper distribution and updates.** The helper is a user-local binary on each
-target (`~/.local/bin/phub-remote`), installed from a checksummed release
-(`remote/scripts/install.sh`) or the development wrapper
-(`infrastructure/workspace-test.sh helper`).  The hub does not push binaries to
-remote machines in this release; it negotiates protocol `/2` and refuses an
-older helper (fail closed).  Upgrading an existing workspace therefore means
-re-running the installer on that machine.  The development stack automates
-this for its disposable target; production auto-update (hub-delivered,
-checksum-verified and admin-opt-in) is a separate follow-up because silently
-installing a binary on a user's machine is a security-sensitive action.
+target (`~/.local/bin/phub-remote`).  Since Issue #697 the hub delivers it: the
+pinned release binaries are baked into the backend image and pushed over the
+connection's verified SSH session when the remote build is missing or stale
+(section 10.1).  The manual paths (`remote/scripts/install.sh`,
+`infrastructure/workspace-test.sh helper`) remain for development and as the
+fallback when `WORKSPACE_HELPER_AUTO_INSTALL=false`.  The protocol is still
+negotiated as `/2` and an older helper is refused fail-closed, so a failed
+install leaves the workspace without tools rather than running an old binary.
 
 ### 11.6 Failure modes
 

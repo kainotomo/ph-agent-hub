@@ -2,8 +2,10 @@
 # PH Agent Hub — phub-remote release artifacts (Issue #693)
 # =============================================================================
 # Builds the static linux/amd64 + linux/arm64 helper on a version tag, publishes
-# SHA256SUMS and a GitHub build-provenance attestation, and attaches the files
-# to the release.  The hub image does NOT bundle the helper.
+# SHA256SUMS, VERSION and a GitHub build-provenance attestation, and attaches
+# the files to the release.  The hub image bakes this release in as the build it
+# installs on workspaces (Issue #697); the backend Dockerfile fetches the assets
+# of PHUB_REMOTE_VERSION at build time.
 # =============================================================================
 
 name: Remote Helper Release
@@ -48,7 +50,8 @@ jobs:
               -o "dist/phub-remote-linux-${arch}" ./cmd/phub-remote
           done
           (cd dist && sha256sum phub-remote-linux-amd64 phub-remote-linux-arm64 > SHA256SUMS)
-          cat dist/SHA256SUMS
+          printf '%s\n' "${VERSION}" > dist/VERSION
+          cat dist/SHA256SUMS dist/VERSION
           file dist/phub-remote-linux-*
 
       - name: Attest build provenance
@@ -63,4 +66,5 @@ jobs:
             remote/dist/phub-remote-linux-amd64
             remote/dist/phub-remote-linux-arm64
             remote/dist/SHA256SUMS
+            remote/dist/VERSION
           generate_release_notes: false

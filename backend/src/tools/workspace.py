@@ -39,7 +39,7 @@ from ..db.orm.workspace_connections import (
     WorkspaceConnection,
     WorkspaceConnectionCredential,
 )
-from ..services import workspace_ssh, workspace_tokens
+from ..services import workspace_helper, workspace_ssh, workspace_tokens
 from agent_framework import MCPStdioTool
 
 logger = logging.getLogger(__name__)
@@ -335,6 +335,26 @@ async def build_workspace_mcp_tool(
             host_key.export_public_key("openssh").decode("utf-8"),
         )
         key_bytes = _export_private_key(credential)
+
+        # Issue #697 — make sure the remote helper is the build this hub ships
+        # before the session starts using it.  A cached verdict costs nothing;
+        # a missing or stale helper is pushed over the same verified host key.
+        # ``ensure_remote_helper`` fails open, and the extra try/except keeps a
+        # future regression in that contract from ever breaking the turn.
+        if settings.WORKSPACE_HELPER_AUTO_INSTALL:
+            try:
+                await workspace_helper.ensure_remote_helper(
+                    connection=connection,
+                    credential=credential,
+                    host_key=host_key,
+                    user_id=user_id,
+                )
+            except Exception:  # noqa: BLE001 - never break a chat turn
+                logger.warning(
+                    "Helper ensure raised for connection %s",
+                    connection.id,
+                    exc_info=True,
+                )
 
         temp_dir = tempfile.mkdtemp(prefix="phub-ws-")
         cleanup = _TempFileCleanup(temp_dir)

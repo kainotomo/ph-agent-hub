@@ -60,6 +60,15 @@ The project uses **pytest** for backend testing. Tests are organized by marker a
 | `test_background_tasks.py` | — | Background task creation, monitoring, cancellation, limits (Issue #449) |
 | `test_agent_runner.py` | — | Agent execution flow, parallel tool execution, auto tool selection (Issue #447) |
 | `test_agent_memory_integration.py` | — | Self-improving agent: feedback learning, usage patterns (Issue #451) |
+| `test_workspace_api.py` | — | Remote workspace connections: CRUD, per-user keys, host-key pinning/test, cross-user 404, session binding (Issues #692–#697) |
+| `test_workspace_service.py` | — | Connection lifecycle, managed tool row, shared ownership, enable/disable/delete effects, binding/rebinding (Issue #692) |
+| `test_workspace_ssh.py` | — | SSH probe: host-key pinning, named connect/auth/root errors, helper version parse (Issue #692) |
+| `test_workspace_helper.py` | — | Automatic helper install/update: platform and version detection, caching, retry, fail-open (Issue #697) |
+| `test_workspace_tool.py` | — | Hub-side workspace tool build, flag off, helper ensure before the build, per-user state key (Issue #693) |
+| `test_workspace_approvals.py`, `test_workspace_approval_api.py`, `test_workspace_runner_approval.py` | — | Approval gate: pending row, deny/cancel/expire, approve binds a resume run and token, write approvals (Issue #694) |
+| `test_workspace_tokens.py` | — | Ed25519 approval token minting, binding, expiry, replay rejection (Issues #694, #695) |
+| `test_workspace_audit.py` | — | `workspace.exec`/`workspace.write` audit payloads: redaction, caps, outcomes (Issue #694) |
+| `test_workspace_gate.py` | — | Approval gate: pause + audit, single resume execution, `apply_plan` resume, token rejection (Issues #694, #695) |
 
 ### Security & Isolation Tests
 
@@ -90,6 +99,11 @@ The project uses **pytest** for backend testing. Tests are organized by marker a
 | `e2e_user_journey.py` | 5 | Full user journey (login → session → chat → history) |
 | `e2e_admin_flow.py` | 5 | Admin management flow (tenant → user → model → group) |
 | `e2e_a2a_input_required.py` | — | A2A INPUT_REQUIRED flow end-to-end (Issue #416) |
+| `test_workspace_e2e.py` | — | Remote workspace end-to-end through `MCPStdioTool` (the model-facing list hides `apply_plan`); needs `PHUB_E2E_WORKSPACE_HOST`, `PHUB_E2E_PRIVATE_KEY_FILE` and `PHUB_E2E_WORKSPACE_ROOT` |
+
+The remote helper's own gate (install/uninstall, no listener, escape suite,
+cancellation, persistence) is documented in
+[remote-workspaces-gate.md](remote-workspaces-gate.md).
 
 ---
 

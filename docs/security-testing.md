@@ -49,6 +49,15 @@ pytest backend/tests/ -m "not security and not tenant_isolation"
 | `test_concurrency.py` | integration | Stream cancellation, temp session races, rate limiter under concurrent load |
 | `test_oauth_state_security.py` | unit + integration | OAuth state edge cases: cross-user binding, tampered payloads, expiry boundaries, concurrent callbacks, Microsoft replay (Issue #354) |
 | `test_upload_auth.py` | integration | Upload authorization: non-owner access, cross-tenant, path-traversal filenames, size limits, content-type spoofing (Issue #354) |
+| `test_workspace_api.py` | integration | Remote workspace authorization: cross-user access returns 404, tenant scoping, per-user encrypted SSH keys, host-key pinning (Issue #692) |
+| `test_workspace_tokens.py` | unit | Approval token binding to run/connection/tool/command hash, expiry and replay rejection (Issues #694, #695) |
+| `test_workspace_ssh.py` | unit | SSH probe: a pinned host-key mismatch is never auto-trusted; named auth/connect/root errors (Issue #692) |
+| `test_workspace_audit.py` | unit | Audit payload redaction: no key material, environment values, file content or output body (Issue #694) |
+| `test_workspace_gate.py` | unit | Approval gate: environment-value redaction in tool arguments, pause + audit, single resume execution, token rejection (Issues #694, #695) |
+
+The workspace tests are marked `unit`/`integration`, not `security`, so they
+run in the Tier 1 CI job; the helper-side escape suite is part of the gate
+described in [remote-workspaces-gate.md](remote-workspaces-gate.md).
 
 ## Tenant Isolation Model
 
@@ -67,6 +76,9 @@ Authentication-related operations are logged via the audit system with the follo
 - `token.revoked` — recorded when a refresh token is revoked during logout
 - `user.impersonation_started` — an administrator started impersonating a user
 - `user.impersonation_ended` — the administrator ended the impersonation session
+- `workspace.exec` / `workspace.write` — a remote command or reviewed file mutation (Issues #694, #695)
+- `workspace.connection_*`, `workspace.credential_*`, `workspace.session_*` — remote workspace lifecycle and SSH-key changes
+- `workspace.helper_installed` / `workspace.helper_install_failed` — automatic helper install/update outcome (Issue #697)
 
 Each audit entry includes the actor ID, actor role, IP address, and relevant
 context. Audited actions performed during impersonation additionally carry

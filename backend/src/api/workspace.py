@@ -521,8 +521,9 @@ async def test_connection(
 ):
     """Probe the connection and return a structured, named result.
 
-    A missing helper is a warning in this issue; handshake, host key,
-    authentication and root checks are the hard gates.
+    Handshake, host key, authentication and root checks are the hard gates.
+    The helper check is advisory, and the test also installs or updates the
+    helper from the hub's baked artifact (Issue #697).
     """
 
     connection = await workspace_service.get_accessible_connection(

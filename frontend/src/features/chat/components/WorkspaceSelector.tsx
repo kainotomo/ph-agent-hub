@@ -1,10 +1,10 @@
 // =============================================================================
 // PH Agent Hub — Chat Workspace Selector (Issue #692)
 // =============================================================================
-// The picker in the Chat Options drawer.  Pending (lazy) sessions buffer the
-// choice for the first message; persisted sessions call the binding endpoint.
-// Temporary chats cannot bind a workspace.  When no workspace exists, the
-// empty state explains how to add one.
+// The picker appears inline in the chat toolbar and in the Chat Options
+// drawer.  Pending (lazy) sessions buffer the choice for the first message;
+// persisted and temporary (Redis) sessions call the binding endpoint.  When no
+// workspace exists, the empty state explains how to add one.
 // =============================================================================
 
 import { useMemo } from "react";

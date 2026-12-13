@@ -461,8 +461,15 @@ full design.
 - tool_id (UUID, FK → tools.id, nullable, unique) — the managed `type="mcp"`,
   `config={"connection_id": id}` tool row; internal, not user-selectable
 - enabled (boolean, default true)
+- review_mode (string, 16, default `destructive`, migration `e9f0a1b2c3d4`) —
+  `off` | `destructive` | `always`; shared connections may not be `off`
 - last_used_at (timestamp, nullable)
 - last_error (string, 1000, nullable) — sanitized named error, never key material
+- helper_version (string, 64, nullable) — verified `phub-remote` version
+- helper_protocol (string, 64, nullable) — e.g. `phub-remote/3`
+- helper_sha256 (string, 64, nullable) — sha256 of the installed binary
+- helper_installed_at (timestamp, nullable) — last successful install/update
+- helper_checked_at (timestamp, nullable) — last verified check
 - created_at (timestamp)
 - updated_at (timestamp)
 
@@ -493,7 +500,19 @@ full design.
 - decided_by_user_id/email/name, decided_at, token_id, token_expires_at,
   resume_run_id, consumed_at, error_code
 - context_excerpt (string, 4000) — original user message for the resume prompt
+- plan_id (CHAR(32), nullable), plan_sha256 (CHAR(64), nullable),
+  expected_sha256 (CHAR(64), nullable) — Issue #695: the reviewed file-change
+  plan the helper stored and the pre-image hash the write was based on
+- path (string 1024, nullable), operation (string 16, nullable —
+  `create`/`update`/`delete`), diff (text, nullable — encrypted diff preview),
+  diff_truncated (boolean, default false), additions/deletions (integer,
+  nullable) — the reviewed change shown in the approval card; file content is
+  never stored
 - expires_at, created_at, updated_at
+
+Migrations: `b7d1c4e2a9f0` (connections) → `c8d2e3f4a5b6` (approvals and the
+per-connection Ed25519 approval key) → `d9e3f4a5b6c7` (helper state columns) →
+`e9f0a1b2c3d4` (review mode and plan metadata).
 
 ## 3.3 Messages
 

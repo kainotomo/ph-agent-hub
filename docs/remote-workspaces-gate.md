@@ -77,6 +77,11 @@ docker exec \
   python -m pytest tests/test_workspace_e2e.py -m e2e -v
 ```
 
+The manual `docker cp` / `phub-remote install` steps above are optional now:
+the hub installs its pinned helper automatically on the first Test or workspace
+call (Issue #697). The gate keeps the explicit install/uninstall proof because
+the helper's own bootstrap is a must criterion.
+
 Expected: one workspace `MCPStdioTool`, `workspace_exec` in its functions,
 `pwd`/`write_file`/`read_file`/`git_status` calls succeed, and the temp key
 directory is removed after cleanup.

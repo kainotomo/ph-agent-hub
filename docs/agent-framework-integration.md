@@ -283,6 +283,15 @@ async def get_sales_order(order_id: str) -> dict:
     return await erpnext_client.get_doc("Sales Order", order_id)
 ```
 
+Remote workspaces are tools too: a session bound to a workspace connection gets
+one `MCPStdioTool` built over `ssh <host> -- phub-remote mcp`, and its
+`FunctionTool`s are wrapped by an approval gate that raises MAF's
+`UserInputRequiredException` when the helper reports `approval_required`. The
+runner turns that exception into a paused run plus a `chat_approval_required`
+event, and a later approval resumes execution with the stored exact arguments.
+See [backend-architecture.md](backend-architecture.md) §3.6.1 and
+[remote-workspaces.md](remote-workspaces.md) §11.
+
 ### 5.1 Tool-invocation context (`ctx.kwargs`)
 
 The runner seeds runtime data into MAF's `function_invocation_kwargs`, which

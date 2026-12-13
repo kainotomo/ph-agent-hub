@@ -131,6 +131,7 @@ See [docs/security-testing.md](docs/security-testing.md) for the full test suite
 - DeepSeek stabilizer layer (reasoning strip, JSON repair, retry orchestration)
 - Embeddable chat widget with anonymous guest flow and demo-mode support
 - Microsoft Agent Framework runtime integration for workflow-friendly agent execution
+- Remote coding workspaces over SSH: approval-gated commands, reviewed file diffs and an audited execution plane
 
 ## How It Compares
 
@@ -196,6 +197,8 @@ For deeper architecture detail, see [docs/architecture-overview.md](docs/archite
 - File uploads + RAG search support
 - Session branching, feedback, session search
 - Temporary sessions and finalization flow
+- Remote workspaces: attach a directory on another machine over SSH and let the agent run commands, read and edit files, search and use git there
+- Approval cards for destructive commands and for reviewed file diffs
 
 ### Admins And Managers
 - Tenant, user, and role management
@@ -203,12 +206,14 @@ For deeper architecture detail, see [docs/architecture-overview.md](docs/archite
 - Template and skill governance
 - Usage analytics and audit logs
 - Demo tenant and public try-it-now controls
+- Tenant-shared remote workspaces with an audit trail (commands and file writes) and helper install/update governance
 
 ### Platform
 - Multi-tenant authorization and data boundaries
 - Docker-native deployment for dev and production
 - Extensible tools, model adapters, and agent integrations
 - **A2A (Agent-to-Agent) Protocol** — Client: discover and use external A2A agents as tools. Server: expose ph-agent-hub agents to the A2A ecosystem via Agent Card and task execution endpoints.
+- Remote workspace execution plane over SSH with helper-side confinement, approvals and audit
 - Backend services that can be patched and extended safely
 
 ## Folder Structure
@@ -218,6 +223,7 @@ For deeper architecture detail, see [docs/architecture-overview.md](docs/archite
 ├── backend/          # FastAPI app, agent runtime integration, services, DB models
 ├── frontend/         # React app for Chat Area and Admin Area
 ├── docs/             # Architecture, guides, deployment and data model docs
+├── remote/           # phub-remote helper: SSH execution plane for remote workspaces
 └── infrastructure/   # Docker Compose, environment templates, reverse proxy config
 ```
 
@@ -238,6 +244,7 @@ Engineering references:
 - [docs/data-model.md](docs/data-model.md)
 - [docs/deployment.md](docs/deployment.md)
 - [docs/agent-framework-integration.md](docs/agent-framework-integration.md)
+- [docs/remote-workspaces.md](docs/remote-workspaces.md) — remote workspaces: connections, SSH execution plane, approvals, reviewed edits and helper updates
 - [docs/deepseek-stabilizer.md](docs/deepseek-stabilizer.md)
 
 ## 💼 Licensing

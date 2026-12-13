@@ -572,7 +572,7 @@ POST   /chat/session/:id/tools/:toolId
 DELETE /chat/session/:id/tools/:toolId
 ```
 
-### **3.6.1 Remote Workspaces (Issue #692)**
+### **3.6.1 Remote Workspaces (Issues #692–#697)**
 ```
 GET    /workspace/connections
 GET    /workspace/connections/:id
@@ -597,8 +597,12 @@ authenticates with the caller's key, checks the root directory and probes for
 `tools/workspace.py` builds one ssh-stdio `MCPStdioTool` per bound connection,
 and `tools/mcp.py` returns no callables when the flag is false. Auto-select force-retains the already-built
 workspace callable so the binding survives the shortlist. The hub image ships
-`openssh-client`; the helper itself is installed on the remote machine and is
-never bundled in the image.
+`openssh-client` and bakes the pinned `phub-remote` release into
+`/opt/phub-remote` (`PHUB_REMOTE_VERSION`, Issue #697);
+`services/workspace_helper.py` pushes that build over the connection's verified
+SSH session and keeps it current. Helper-side confinement, the destructive
+policy and the approval tokens are enforced on the remote machine, not by the
+hub.
 
 **Approvals and audit (Issue #694)** reuse the existing run lifecycle:
 `agents/workspace_gate.py` wraps the workspace MCP FunctionTools after
@@ -618,7 +622,20 @@ DELETE /chat/session/:id/stream                 (also cancels a pending approval
 ```
 
 SSE adds `chat_approval_required`; `run_terminal.outcome` can be `paused`.
-The helper protocol is `phub-remote/3` (older helpers are refused).
+
+**Reviewed file changes (Issue #695)** reuse the same durable row: the helper
+stores the exact operation in a short-lived `0600` plan and returns
+`approval_required` with the plan id, plan/pre-image hashes and a bounded diff.
+The hub persists only that metadata plus an encrypted diff preview; approving
+calls the hidden `apply_plan` tool with a token bound to `(run, connection,
+tool, plan_id, plan_sha256, expected_sha256)` and the helper re-checks the
+pre-image before writing. A per-connection `review_mode`
+(`off`/`destructive`/`always`) decides which mutations pause.
+
+The helper protocol is `phub-remote/3` (older helpers are refused and replaced
+by the automatic installer). Migrations: `b7d1c4e2a9f0` (connections),
+`c8d2e3f4a5b6` (approvals + approval key), `d9e3f4a5b6c7` (helper state) and
+`e9f0a1b2c3d4` (review mode + plan metadata).
 
 ### **3.7 Admin / Manager Users**
 ```

@@ -1,14 +1,14 @@
-# Remote Workspaces (Issue #692)
+# Remote Workspaces (Epic #688)
 
 Parent epic: [#688](https://github.com/kainotomo/ph-agent-hub/issues/688) —
 remote development workspaces. Design source: the decision record on
 [#691](https://github.com/kainotomo/ph-agent-hub/issues/691).
 
 This document describes the **connection object, credentials, CRUD/test API and
-session binding** shipped by #692, the `phub-remote` execution plane shipped by
-#693, the destructive-command approvals + audit shipped by #694, and the
-automatic helper install/update shipped by #697.  Diff review (#695) and
-Windows support remain follow-ups.
+session binding** shipped by #692; the `phub-remote` execution plane shipped by
+#693; the destructive-command approvals + audit shipped by #694; **reviewable
+file changes** shipped by #695; and the automatic helper install/update shipped
+by #697.  Windows/OpenSSH support remains a follow-up (see §8).
 
 ---
 
@@ -23,9 +23,10 @@ A workspace connection is one machine + one SSH user + one root directory:
 | `ssh_user` | Login user on the remote machine |
 | `root_path` | Absolute POSIX directory the agent will be confined to |
 | `host_key_fingerprint` | Pinned `SHA256:…` server host key (nullable until tested) |
-| `review_mode` | File-change review: `off`, `destructive` (default) or `always`; shared connections may not use `off` |
+| `review_mode` | File-change review: `off`, `destructive` (default) or `always`; shared connections may not use `off` (migration `e9f0a1b2c3d4`) |
 | `enabled` | Disabled connections cannot be used or newly bound |
 | `last_used_at`, `last_error` | Last successful test and last sanitized test failure |
+| `helper_version`, `helper_protocol`, `helper_sha256`, `helper_installed_at`, `helper_checked_at` | The `phub-remote` build the hub last verified/installed on the machine (Issue #697, migration `d9e3f4a5b6c7`) |
 
 A connection belongs to a tenant and is either:
 
@@ -98,9 +99,10 @@ The execution plane is **enabled by default**; set
 `ssh <host> -- phub-remote mcp`; when it is false the managed
 row yields no callables.  Auto-select force-retains the already-connected
 workspace callable so the bound workspace never disappears from the final
-tool pool.  Enabling the flag without the helper installed on the remote
-machine simply leaves the session without workspace tools; the connection
-test is the user-facing diagnostic.
+tool pool.  Before the first tool call the hub installs or updates the helper
+from its own pinned artifact (Issue #697, §10.1); only a *failed* install
+leaves the session without workspace tools, and the connection test is the
+user-facing diagnostic.
 
 ## 4. Host-key pinning
 
@@ -131,6 +133,12 @@ result. It never returns a stack trace.
 | `auth` — caller's key authenticates | yes |
 | `root` — root path exists and is a directory | yes |
 | `helper` — `phub-remote` is on the machine | **no (advisory)** |
+
+The helper check is advisory, and the Test action also installs/updates the
+helper from the hub's pinned artifact (Issue #697, §10.1), so a successful test
+normally reports the shipped `helper_version`.  `helper_missing` and
+`helper_protocol_mismatch` remain warnings when automatic install is disabled
+or the host refuses the write.
 
 Named codes: `connection_disabled`, `credential_missing`,
 `invalid_private_key`, `key_passphrase_required`, `invalid_passphrase`,
@@ -181,7 +189,8 @@ Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
 `workspace.connection_enabled`, `workspace.connection_disabled`,
 `workspace.connection_deleted`, `workspace.connection_tested`,
 `workspace.credential_set`, `workspace.credential_deleted`,
-`workspace.session_bound`, `workspace.session_unbound`.
+`workspace.session_bound`, `workspace.session_unbound`,
+`workspace.helper_installed`, `workspace.helper_install_failed`.
 
 ## 8. Deferred / limitations
 
@@ -189,12 +198,15 @@ Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
   extra so standard `ssh-keygen` OpenSSH keys can be imported. It is declared in
   `backend/requirements.txt` and pinned in `backend/requirements.lock`.
 - Execution plane is controlled by `WORKSPACE_REMOTE_EXECUTION_ENABLED`
-  (default true; set false to disable) and requires `phub-remote` on the target
-  plus `openssh-client` in the hub image.
-- `search`, `git status`/`git diff`, and the reviewed file tools are
-  implemented.  Approvals/audit are #694; CAS edits, reviewed diffs and the
-  optional pre-write gate are #695 (below).  A change journal / "revert run"
-  (shadow pre-images) remains a follow-up.
+  (default true; set false to disable) and requires `openssh-client` in the hub
+  image.  The helper is pushed automatically from the hub's baked artifact
+  (Issue #697), so a manual install is only needed when
+  `WORKSPACE_HELPER_AUTO_INSTALL=false` or the host refuses the upload.
+- `search`, `git status`/`git diff`, and the reviewed file tools
+  (`write_file`, `edit_file`, `delete_file`, `apply_plan`) are implemented.
+  Command approvals/audit shipped with #694; compare-and-swap edits, reviewed
+  diffs and the pre-write review gate shipped with #695 (below).  A change
+  journal / "revert run" (shadow pre-images) remains a follow-up.
 - Windows/OpenSSH is not implemented.
 - cgroup v2 delegation is not implemented; the helper applies best-effort
   RLIMITs and the remote OS remains the backstop.

@@ -967,27 +967,85 @@ directory into the backend container and point the setting at its in-container
 path (e.g. volume `./workspace:/data/workspace` and
 `WORKSPACE_ROOTS=/data/workspace`).
 
-### 11.3.1 Remote workspace command approvals and audit (Issue #694)
+### 11.3.1 Remote workspace command approvals and audit (Issues #694–#697)
 
-Remote commands are governed by the helper protocol `phub-remote/3`. Upgrade
-the helper on every target to `0.2.0` or newer; an older `/1` helper is
-refused and the session simply has no workspace tools (fail closed).
+Remote commands are governed by the helper protocol `phub-remote/3`. The hub
+requires `/3` and installs or replaces the helper automatically from the
+artifact baked into its image (Issue #697); an older `/1` or `/2` helper is
+refused and never run (fail closed). A helper install does not block a chat: a
+failure is recorded as `last_error` on the connection and audited as
+`workspace.helper_install_failed`, and the session runs without workspace
+tools until the helper is fixed.
 
-New audit actions appear in **Admin → Audit log** without a schema change:
+Audit actions appear in **Admin → Audit log** without a schema change:
 `workspace.exec` (one row per `exec`/`run_start`, including denied, cancelled,
-expired and failed outcomes) and `workspace.write` (one row per `write_file`).
-Payloads contain the command (capped at 4096 characters), cwd, workspace
-snapshot, exit code, duration, cancelled/timed-out flags, output byte count,
-approved-by and approval/token ids. They never contain the SSH key,
-environment values, file content or the command-output body. Audit rows are
-append-only and retained indefinitely by default; apply your own database
-retention/archival policy if required.
+expired and failed outcomes), `workspace.write` (one row per reviewed file
+mutation, including create/update/delete), `workspace.connection_created`,
+`workspace.connection_updated`, `workspace.connection_enabled`,
+`workspace.connection_disabled`, `workspace.connection_deleted`,
+`workspace.connection_tested`, `workspace.credential_set`,
+`workspace.credential_deleted`, `workspace.session_bound`,
+`workspace.session_unbound`, `workspace.helper_installed` and
+`workspace.helper_install_failed`. Command/write payloads contain the command
+(capped at 4096 characters), cwd, workspace snapshot, exit code, duration,
+cancelled/timed-out flags, output byte count, approved-by, approval/token ids
+and, for writes, the operation and before/after hashes. They never contain the
+SSH key, environment values, file content or the command-output body. Audit
+rows are append-only and retained indefinitely by default; apply your own
+database retention/archival policy if required.
 
 Tunables: `WORKSPACE_APPROVAL_TTL_SECONDS` (default 900),
 `WORKSPACE_APPROVAL_TOKEN_TTL_SECONDS` (300),
 `WORKSPACE_APPROVAL_SWEEP_SECONDS` (60),
-`WORKSPACE_AUDIT_COMMAND_MAX_CHARS` (4096) and
-`WORKSPACE_HELPER_PROTOCOL` (`phub-remote/3`).
+`WORKSPACE_AUDIT_COMMAND_MAX_CHARS` (4096),
+`WORKSPACE_HELPER_PROTOCOL` (`phub-remote/3`),
+`WORKSPACE_REMOTE_EXECUTION_ENABLED` (true),
+`WORKSPACE_HELPER_AUTO_INSTALL` (true),
+`WORKSPACE_HELPER_ARTIFACT_DIR` (`/opt/phub-remote`),
+`WORKSPACE_HELPER_CHECK_INTERVAL_SECONDS` (3600),
+`WORKSPACE_HELPER_RETRY_SECONDS` (300) and
+`WORKSPACE_HELPER_INSTALL_TIMEOUT_SECONDS` (120).
+
+### 11.3.2 Remote workspaces (administration)
+
+**Ownership and sharing.** A workspace connection is one machine + SSH user +
+root directory. A **personal** connection is owned by its creator and is
+invisible to everyone else (cross-user access returns 404, not 403). An
+administrator can create a **shared** connection with the **Share with everyone
+in this tenant** switch: every active user in the tenant sees and can bind it,
+while tenant administrators manage it. Sharing never shares keys — each user
+installs their own encrypted SSH key for the connection.
+
+**Lifecycle.** Disabling a connection cancels every live run bound to it,
+disables its managed tool row and audits the change; existing bindings survive
+so re-enabling restores access. Deleting it cancels runs, removes the
+credential rows, the active-tool rows, the managed tool row and the bindings.
+A session can use at most one workspace, and changing it while a run is live
+returns 409 `session_running`.
+
+**Review policy.** Each connection has a `review_mode`: `destructive` (default;
+overwrites/edits/deletes pause), `always` (every change pauses) or `off` (no
+pause; compare-and-swap, diffs and audit still apply). A shared connection may
+not select `off`.
+
+**Helper distribution.** The backend image bakes the pinned `phub-remote`
+release into `/opt/phub-remote` (the `PHUB_REMOTE_VERSION` build argument;
+`WORKSPACE_HELPER_ARTIFACT_DIR` selects the directory); the hub pushes the
+matching binary over the connection's verified SSH session on first use and on
+every Test. Set `WORKSPACE_HELPER_AUTO_INSTALL=false` to require manual
+installation (`remote/scripts/install.sh`). A missing artifact directory
+disables auto-install with `helper_artifact_missing` and never breaks a chat.
+
+**Network and security.** The backend needs outbound TCP to each target's SSH
+port; there is no egress allowlist, so an authenticated user can ask the hub to
+connect to any host/port (the Test endpoint is rate-limited and tenant-scoped).
+Apply network policy at the infrastructure level. Root confinement, the
+destructive-command policy and the approval tokens are enforced by the helper
+on the remote side (Landlock + rooted opens), not by the hub. Set
+`WORKSPACE_REMOTE_EXECUTION_ENABLED=false` to turn the whole execution plane
+off. This feature is unrelated to the host-file `read_file` /
+`WORKSPACE_ROOTS` setting above: that one lets the agent read files on the hub
+host, while a workspace connection executes on the remote machine.
 
 ### 11.4 MAF Target Keys
 

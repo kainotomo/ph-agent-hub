@@ -403,7 +403,7 @@ If you have a tenant-level GitHub token configured by your administrator, you ca
 
 ---
 
-## Remote Workspaces (Issue #692)
+## Remote Workspaces
 
 Remote workspaces let a chat target a directory on another machine over SSH.
 The connection is created in **Account Settings → Remote workspaces**.
@@ -415,10 +415,14 @@ The connection is created in **Account Settings → Remote workspaces**.
    shown once so you can add it to `~/.ssh/authorized_keys` on the machine.
 3. Click **Test**. The test checks the SSH handshake, host key, authentication
    and root directory. The first test reports the host-key fingerprint and asks
-   you to trust it explicitly; the pin is stored only after you confirm.
-4. Start a chat, open **Options → Workspace**, and choose the connection. A
-   workspace badge appears in the chat header. Each chat can use exactly one
-   workspace, and the choice is remembered across reloads.
+   you to trust it explicitly; the pin is stored only after you confirm. The
+   same action also installs the small `phub-remote` helper the agent uses on
+   the machine and keeps it up to date, so a fresh host needs no manual setup.
+4. Start a chat and pick the **Workspace** selector in the chat toolbar (under
+   **Chat Options** on small screens). A workspace badge appears in the chat
+   header. Each chat can use exactly one workspace, and the choice is
+   remembered across reloads. **Manage workspaces** in the selector opens the
+   same Account Settings section.
 5. Use **Disable** to remove access immediately. Live runs are cancelled and no
    new tool can be built until the connection is enabled again.
 
@@ -426,9 +430,10 @@ A shared workspace (created by an administrator with the **Share** switch) is
 visible to everyone in the tenant, but **every user still installs their own
 SSH key** — one user's key is never used for another user.
 
-> **This release creates and binds the connection only.** Command execution,
-> file editing and diff review arrive in a later release; the remote helper is
-> not required yet.
+> **The workspace is fully usable.** The agent can run commands, read and edit
+> files, search, and inspect git in the root, and the hub installs and updates
+> the helper automatically. Destructive commands and reviewed file changes
+> pause for your approval before anything runs (see below).
 
 ### Approving destructive commands
 
@@ -448,6 +453,52 @@ working directory.  The command has **not** run yet.
 
 Environment variables set by the model are listed by name only; their values
 are hidden.  Very long commands are refused rather than approved blindly.
+Autopilot, temporary chats and widget conversations cannot pause for an
+approval: a destructive command there is refused instead of executed.
+
+### Reviewing agent file edits
+
+Every file change is compare-and-swap: the agent must read a file before it
+overwrites, edits or deletes it, and a file that changed since that read is
+refused (`stale_patch`) instead of being clobbered.  The agent then re-reads the
+file and proposes the change again.
+
+Your workspace's **review mode** decides what pauses for approval (set it when
+you create or edit the workspace in Account Settings):
+
+| Mode | What pauses |
+|---|---|
+| Destructive (default) | Overwrites, edits and deletes show a diff first; new files apply directly |
+| Always | Every file change, including creating a file, shows a diff first |
+| Off | Nothing pauses; compare-and-swap, diffs and audit still apply. Not available for shared workspaces |
+
+The approval card ("File change approval required", or creation/deletion) shows
+the machine, the path, the operation, and the unified diff with its added and
+removed line counts; a very large preview is marked truncated — use `git diff`
+for the whole change.  Only that preview is kept (encrypted) in the hub
+database; the files themselves are never uploaded or stored by the hub.
+
+- **Apply change** writes exactly that content once and the agent continues.
+- **Reject change** writes nothing, and you can ask for a different approach.
+- **Cancel run** cancels the waiting run; the cancellation is audited.
+- The request expires after 15 minutes if you do not decide.
+
+Binary files and files that are too large to review are refused rather than
+applied blindly.  For multi-file work, git remains the recommended way to
+review and undo changes: the hub does not create commits, branches or
+worktrees.
+
+### Helper updates
+
+`phub-remote` is a small static binary that the hub installs in the target
+user's `~/.local/bin` over the verified SSH session and updates when the hub's
+own build changes.  Account Settings shows the installed **Helper** version and
+date, plus the last error if an install failed; a failed install never breaks
+the chat, it only leaves that workspace without tools until it is fixed.  Your
+administrator can turn automatic installation off
+(`WORKSPACE_HELPER_AUTO_INSTALL=false`), in which case the helper must be
+installed on the machine manually.
+
 See [remote-workspaces.md](remote-workspaces.md) for the full design and the
 named test errors.
 

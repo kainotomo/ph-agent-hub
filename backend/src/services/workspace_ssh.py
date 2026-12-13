@@ -406,7 +406,8 @@ async def probe_connection(
     2. Import the caller's private key and connect with the observed key in
        ``known_hosts`` so credentials are sent only after verification.
     3. Verify the configured root exists and is a directory (SFTP).
-    4. Probe for the helper binary.  Missing helper is a warning in this issue.
+    4. Probe for the helper binary.  The helper check is advisory; a missing or
+       stale build is installed later by the automatic installer (Issue #697).
     """
 
     checks = {name: False for name in CHECK_NAMES}

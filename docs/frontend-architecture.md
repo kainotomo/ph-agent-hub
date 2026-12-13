@@ -323,6 +323,8 @@ It does **not** include any admin functionality.
 | **Search** | Session search across user's own sessions and messages |
 | **Memory** | Paginated view, filter by session, delete, manually add entries, cross-session retrieval, automatic vs. manual entry markers |
 | **Tool Activation** | View tenant-enabled tools; activate/deactivate per session; state stored server-side |
+| **Remote Workspace** | Toolbar / Chat Options picker backed by the workspace API; pending sessions buffer the choice until the first message; an active workspace badge; a disabled or deleted binding stays visible as unavailable (Issue #692) |
+| **Workspace Approvals** | Command approval card and file-change card with a unified diff viewer (additions/deletions, truncation warning), Apply/Reject/Cancel; the pending request is re-read on mount/focus so a reload keeps the card (Issues #694, #695) |
 | **File Uploads** | Upload to backend; backend handles extraction and embedding |
 | **Temporary Sessions** | Redis-backed with TTL; auto-deleted on logout/expiry; memory disabled; visually marked in UI |
 

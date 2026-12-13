@@ -20,6 +20,7 @@ The platform is fully containerized using Docker and includes supporting service
 - FastAPI backend with Microsoft Agent Framework runtime for orchestration
 - Tenant isolation enforced through auth claims, RBAC, and backend data scoping
 - Compose-based deployment for both development and production footprints
+- Remote workspaces: a per-connection SSH execution plane with approvals, audit and automatic helper install
 
 ---
 
@@ -58,6 +59,7 @@ The backend is the core of the platform. It provides:
 - Agent execution using the [Microsoft Agent Framework (MAF)](agent-framework-integration.md) — Python, `pip install agent-framework`
 - Multi-model orchestration (DeepSeek, OpenAI, Anthropic, Ollama, etc.)
 - Tool calling and workflow coordination
+- Remote coding workspaces over SSH — a per-connection `phub-remote` execution plane with helper-side confinement, approvals and audit
 - MCP (Model Context Protocol) integration — connect external tool servers
 - **A2A (Agent-to-Agent) Protocol** — both Client (use remote agents as tools) and Server (expose agents to the A2A ecosystem)
 - MCP (Model Context Protocol) client support — connect any MCP-compliant server for dynamically discovered tools
@@ -124,6 +126,7 @@ The chat area is the end-user experience inside the frontend web app. It provide
 - file uploads
 - memory management (view, delete, manually add entries, cross-session retrieval)
 - session-level tool activation from tenant-approved tools
+- remote workspace binding (one per chat), command approval cards and reviewed file diffs
 - auto-sync of session tools when skill changes
 - message editing, deletion, and regeneration via non-destructive branching
 - message feedback (thumbs up / down) with confirmation before deletion
@@ -149,6 +152,7 @@ The admin area is the operational control surface inside the same frontend web a
 - template and skill management
 - usage analytics and logs
 - system configuration
+- remote workspace audit trail and tenant-shared workspace governance
 
 **Managers (manager)** have tenant-scoped access:
 - manage users within their tenant
@@ -168,6 +172,7 @@ The repository is organized as:
 ```
 /backend
 /frontend
+/remote
 /infrastructure
 /docs
 ```

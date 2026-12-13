@@ -27,10 +27,14 @@ All services run inside a shared `phagent-network` bridge network.
 
 ```
 /infrastructure
+  build.sh                    # Build & push images (resolves PHUB_REMOTE_VERSION)
   docker-compose.yml          # Development
   docker-compose.prod.yml     # Production (Traefik)
   nginx.conf                  # Dev reverse proxy
   env.example                 # Environment variable template
+/remote
+  cmd/phub-remote/            # phub-remote helper source (SSH execution plane)
+  dist/                       # Built + checksummed release artifacts (gitignored)
 ```
 
 Each application (`backend`, `frontend`) contains its own Dockerfile.
@@ -211,6 +215,10 @@ Key variables:
 | `AGENT_CONTEXT_PRESSURE_MULTIPLIER` | Cumulative-input multiple of the model window that emits a once-per-turn `context_pressure` event and warning; `0` disables (default: `20`, Issue #653) |
 | `STORAGE_TOOL_OUTPUT_MAX_CHARS` | Character budget for a tool result stored in a persisted message; `0` stores it in full (default: `64000`) |
 | `AUTO_SELECT_TOOLS_TOP_K` | Number of tools presented for auto-selection (default: `8`) |
+| `WORKSPACE_REMOTE_EXECUTION_ENABLED` | Enable the remote workspace execution plane over SSH (default: `true`) |
+| `WORKSPACE_HELPER_AUTO_INSTALL` | Install/update `phub-remote` on the target from the image's baked artifact (default: `true`) |
+| `WORKSPACE_HELPER_ARTIFACT_DIR` | Directory holding the pinned helper artifacts (default: `/opt/phub-remote`) |
+| `WORKSPACE_HELPER_PROTOCOL` | Hub/helper protocol required by the hub (default: `phub-remote/3`) |
 | `SCHEDULER_POLL_INTERVAL_SECONDS` | How often scheduler polls for due tasks in seconds (default: `30`) |
 | `A2A_TASK_TTL_SECONDS` | Default TTL for completed/canceled A2A task records (default: `86400`) |
 | `A2A_DEFAULT_RETRY_MAX_ATTEMPTS` | Default max retry attempts for A2A transient errors (default: `3`) |
@@ -221,6 +229,18 @@ Key variables:
 | `MS_CLIENT_SECRET` | Microsoft OAuth client secret |
 | `API_BASE_URL` | Public-facing API base URL for OAuth callbacks (default: `http://localhost:8000`) |
 | `FRONTEND_URL` | Public-facing frontend URL for OAuth redirects (default: `http://localhost:3000`) |
+
+**Remote workspaces (SSH).** The published backend image bakes the pinned
+`phub-remote` release (built by `infrastructure/build.sh`, which resolves
+`PHUB_REMOTE_VERSION` from the image tag); the hub pushes that binary to each
+workspace host over the connection's verified SSH session, so the backend must
+have outbound TCP access to the target's SSH port. There is no egress
+allowlist — apply network policy yourself. The development stack mounts
+`remote/dist` into `/opt/phub-remote` instead (run `make dist` in `remote/`;
+a missing directory only disables auto-install). Set
+`WORKSPACE_REMOTE_EXECUTION_ENABLED=false` to disable the execution plane.
+`infrastructure/workspace-test.sh` is a dev-only SSH fixture and must never be
+added to `docker-compose.prod.yml`.
 
 **Important:** `infrastructure/env` is in `.gitignore` — keep secrets out of version control.
 

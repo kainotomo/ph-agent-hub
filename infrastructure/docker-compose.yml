@@ -46,7 +46,13 @@ services:
 
   # ── MinIO ────────────────────────────────────────────────────────────────
   minio:
-    image: minio/minio:latest
+    # minio/minio was removed from Docker Hub. Source: elestio/minio (Docker
+    # Hub), a third-party republish, not the official MinIO image. Digest:
+    # sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
+    # (pinned below). MinIO release: RELEASE.2025-09-07T16-13-09Z. Do not
+    # replace with a mutable tag; keep in sync with docker-compose.prod.yml
+    # and .github/workflows/ci.yml (Issue #699; see docs/deployment.md §4.3).
+    image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}

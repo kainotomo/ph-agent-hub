@@ -71,8 +71,10 @@ jobs:
           --health-retries 5
 
       minio:
-        # minio/minio was removed from Docker Hub; this digest is a drop-in
-        # MinIO build serving the same S3 API and credentials.
+        # minio/minio was removed from Docker Hub. Digest-pinned elestio
+        # republish (third-party) of MinIO RELEASE.2025-09-07T16-13-09Z, the
+        # same release and binary as the previously cached image. Keep in sync
+        # with infrastructure/docker-compose*.yml (Issue #699; docs/deployment.md §4.3).
         image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
         command: server /data
         env:
@@ -184,8 +186,10 @@ jobs:
           --health-retries 5
 
       minio:
-        # minio/minio was removed from Docker Hub; this digest is a drop-in
-        # MinIO build serving the same S3 API and credentials.
+        # minio/minio was removed from Docker Hub. Digest-pinned elestio
+        # republish (third-party) of MinIO RELEASE.2025-09-07T16-13-09Z, the
+        # same release and binary as the previously cached image. Keep in sync
+        # with infrastructure/docker-compose*.yml (Issue #699; docs/deployment.md §4.3).
         image: elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd
         command: server /data
         env:

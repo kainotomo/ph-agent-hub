@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **MinIO image source (Issue #699)** — `minio/minio` is no longer available on
+  Docker Hub. Both compose files now pin the third-party `elestio/minio` by
+  digest (the same MinIO release and binary as the previously cached image),
+  and CI uses the same digest. `docs/deployment.md` records the source, digest,
+  release and a backup/restore/cutover/rollback runbook, and a regression test
+  keeps CI and compose from drifting.
+
 ## [4.0.0] — 2026-12-12
 
 This release completes the remote-workspace epic (#688): remote execution is

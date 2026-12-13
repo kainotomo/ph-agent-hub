@@ -166,6 +166,250 @@ docker compose -f docker-compose.prod.yml up -d
 | Frontend   | `APP_DOMAIN`       | `app.phagent.example.com`        |
 | phpMyAdmin | `PMA_DOMAIN`       | `pma.phagent.example.com`        |
 
+## 4.3 MinIO image source and migration (Issue #699)
+
+### Pinned image
+
+| Item | Value |
+|------|-------|
+| Source | `elestio/minio` (Docker Hub) — third-party republish, **not** the official MinIO image |
+| Image reference | `elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd` |
+| MinIO release | `RELEASE.2025-09-07T16-13-09Z` |
+| MinIO binary commit | `07c3a429bfed433e49018cb0f78a52145d4bedeb` (from `minio --version`; the OCI label `org.opencontainers.image.revision` is the Elestio build revision `da2e68be8d27b8fc647e4849048e9b39990407c6`, not the MinIO source commit) |
+| Platforms | `linux/amd64`, `linux/arm64` (the pinned digest is a multi-arch index) |
+| Used by | `infrastructure/docker-compose.yml`, `infrastructure/docker-compose.prod.yml`, and `.github/workflows/ci.yml` (`backend-tests` and `security-tests` MinIO service blocks) |
+
+`elestio/minio` is a third-party republish. At migration time it ran the same MinIO release/commit as the previously cached `minio/minio:latest`, and `/usr/bin/minio` had the same SHA-256; the entrypoint/CMD, `curl` and `mc` binaries, environment names, and `/data` layout were unchanged. Keep all four references on the same digest and never use a mutable tag. If the pin changes, update this section and `backend/tests/test_minio_image_pin.py`.
+
+### Why not the official image?
+
+The official image is not anonymously pullable any more (verified 2026-12-13):
+
+| Registry reference | Result |
+|--------------------|--------|
+| Docker Hub `minio/minio` | 404 |
+| Quay `quay.io/minio/minio` | 401 even after anonymous token exchange; the token grants no pull action |
+| `ghcr.io/minio/minio`, `registry.min.io` | 401 |
+
+Using the official image would require MinIO/Quay subscription credentials on every development machine and CI job, which breaks the clean-machine `docker compose up` requirement. If those credentials become available, the official image is the preferred provenance fallback: pin its digest and run the restore test below. Elestio is still a third-party supply chain; the digest pin makes the reference immutable. Chainguard (`cgr.dev/chainguard/minio`) is public but runs as non-root UID 65532 and needs compose/volume/healthcheck changes; Bitnami legacy changes environment/user names; migrating off MinIO is a separate decision.
+
+### Verify the pin
+
+```bash
+docker image inspect elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd --format '{{json .RepoDigests}}'
+docker run --rm --entrypoint minio elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd --version
+# minio version RELEASE.2025-09-07T16-13-09Z (commit-id=07c3a429bfed433e49018cb0f78a52145d4bedeb)
+```
+
+### Production migration runbook
+
+Record the old image, archive the volume while MinIO is stopped, restore the archive on a non-production host and verify objects/presigned access, then cut the production MinIO container over to the pinned digest. Postpone `docker compose pull` on production until the archive exists.
+
+#### 1. Pre-flight
+
+```bash
+cd infrastructure
+MINIO_CONTAINER=$(docker compose -f docker-compose.prod.yml ps -q minio)
+docker compose -f docker-compose.prod.yml ps minio
+docker exec "$MINIO_CONTAINER" minio --version
+OLD_IMAGE=$(docker inspect --format '{{.Image}}' "$MINIO_CONTAINER")
+docker tag "$OLD_IMAGE" "minio/minio:rollback-$(date -u +%Y%m%d)"
+docker volume inspect phagent_minio_data --format '{{.Mountpoint}}'
+du -sh "$(docker volume inspect phagent_minio_data --format '{{.Mountpoint}}')"
+df -h /var/lib/docker
+```
+
+- Record the old image ID/tag and keep it until a full deploy cycle passes.
+- Ensure the archive destination has roughly twice the used volume size.
+- Keep `infrastructure/env` (it contains the root credentials) secure.
+- Do **not** run `docker compose pull` yet.
+
+#### 2. Back up the production volume
+
+```bash
+cd infrastructure
+mkdir -p backups
+docker compose -f docker-compose.prod.yml stop minio
+docker run --rm \
+  -v phagent_minio_data:/data:ro \
+  -v "$PWD/backups":/backup \
+  alpine:3.20 \
+  tar czf "/backup/phagent_minio_data-$(date -u +%Y%m%dT%H%M%SZ).tgz" -C /data .
+sha256sum backups/phagent_minio_data-*.tgz
+docker run --rm -v "$PWD/backups":/backup:ro alpine:3.20 \
+  tar tzf /backup/phagent_minio_data-<timestamp>.tgz | head
+docker compose -f docker-compose.prod.yml start minio
+```
+
+- This causes brief MinIO downtime. If the host supports it, take a filesystem/disk snapshot and archive that instead.
+- Copy the archive to the non-production host with `scp`/`rsync` and verify its SHA-256 there.
+- Use the archive filename from this step wherever `<timestamp>` appears below.
+
+#### 3. Prove the restore on a non-production host
+
+Use the **same** `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` as production. Changing root credentials on an existing volume can make IAM/object metadata unreadable.
+
+```bash
+cd infrastructure
+docker volume create phagent_minio_restore_test
+docker run --rm \
+  -v phagent_minio_restore_test:/data \
+  -v /path/to/backups:/backup:ro \
+  alpine:3.20 \
+  tar xzpf /backup/phagent_minio_data-<timestamp>.tgz -C /data
+```
+
+Compare the restored volume with the archive (the diff must be empty):
+
+```bash
+mkdir -p /tmp/minio-archive
+tar xzpf /path/to/backups/phagent_minio_data-<timestamp>.tgz -C /tmp/minio-archive
+( cd /tmp/minio-archive && find . -type f -exec sha256sum {} + ) | sort > /tmp/minio-archive.sha256
+docker run --rm -v phagent_minio_restore_test:/data:ro alpine:3.20 \
+  sh -c 'cd /data && find . -type f -exec sha256sum {} +' | sort > /tmp/minio-restore.sha256
+diff -u /tmp/minio-archive.sha256 /tmp/minio-restore.sha256
+```
+
+If the source volume is also on this host, additionally compare user objects with `find ... ! -path "./.minio.sys/*"`; the production archive should show an empty full diff because MinIO was stopped for the backup.
+
+Start the pinned image against the restored volume:
+
+```bash
+docker run -d --name minio-restore-test \
+  --env-file ./env \
+  -p 19010:9000 -p 19011:9001 \
+  -v phagent_minio_restore_test:/data \
+  --health-cmd 'curl -f http://localhost:9000/minio/health/live' \
+  --health-interval 10s --health-timeout 5s --health-retries 5 \
+  elestio/minio@sha256:25348a257f1ece1b192f25f6cd9854618fa86422ac87b494b5d4e629c556d4bd \
+  server /data --console-address ":9001"
+curl -fsS http://127.0.0.1:19010/minio/health/live
+```
+
+List and read existing objects (`mc` is in the image):
+
+```bash
+docker exec minio-restore-test sh -c \
+  'mc alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"'
+docker exec minio-restore-test sh -c 'mc ls --recursive local | head'
+docker exec minio-restore-test sh -c 'mc stat local/<bucket>/<key>'
+docker exec minio-restore-test sh -c 'mc cat local/<bucket>/<key>' | sha256sum
+```
+
+Verify presigned download and upload with boto3 from the repository root (the URLs are signed for the test port, so request them from this host):
+
+```bash
+TEST_BUCKET=<bucket> TEST_KEY=<key> backend/.venv/bin/python - <<'PY'
+import hashlib
+import os
+import urllib.request
+
+import boto3
+from botocore.client import Config
+from dotenv import load_dotenv
+
+load_dotenv("infrastructure/env")
+bucket = os.environ["TEST_BUCKET"]
+key = os.environ["TEST_KEY"]
+s3 = boto3.client(
+    "s3",
+    endpoint_url="http://127.0.0.1:19010",
+    aws_access_key_id=os.environ["MINIO_ROOT_USER"],
+    aws_secret_access_key=os.environ["MINIO_ROOT_PASSWORD"],
+    config=Config(signature_version="s3v4"),
+    region_name="us-east-1",
+)
+get_url = s3.generate_presigned_url(
+    "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=600
+)
+put_url = s3.generate_presigned_url(
+    "put_object",
+    Params={"Bucket": bucket, "Key": "issue699-presigned-check.txt"},
+    ExpiresIn=600,
+)
+
+with urllib.request.urlopen(get_url) as response:
+    downloaded = response.read()
+print("presigned GET sha256:", hashlib.sha256(downloaded).hexdigest())
+
+payload = b"issue699-presigned-check\n"
+request = urllib.request.Request(put_url, data=payload, method="PUT")
+with urllib.request.urlopen(request) as response:
+    print("presigned PUT status:", response.status)
+assert s3.get_object(Bucket=bucket, Key="issue699-presigned-check.txt")["Body"].read() == payload
+print("presigned PUT read-back OK")
+PY
+```
+
+Run the upload/RAG suites against the restored copy:
+
+```bash
+cd backend
+source .venv/bin/activate
+DATABASE_URL="mysql+aiomysql://<user>:<password>@127.0.0.1:3306/phagent_hub?charset=utf8mb4" \
+REDIS_URL="redis://127.0.0.1:6379/0" \
+MINIO_ENDPOINT="http://127.0.0.1:19010" MINIO_PUBLIC_ENDPOINT="" \
+python -m pytest tests/test_upload_flow.py tests/test_upload_auth.py \
+  tests/test_upload_rag_cleanup.py tests/test_rag_service.py -q -m "not e2e and not slow"
+```
+
+Use the test host's database and Redis, never production. Then clean up:
+
+```bash
+docker rm -f minio-restore-test
+docker volume rm phagent_minio_restore_test
+rm -rf /tmp/minio-archive /tmp/minio-archive.sha256 /tmp/minio-restore.sha256
+```
+
+#### 4. Cut over
+
+```bash
+cd infrastructure
+docker compose -f docker-compose.prod.yml up -d minio
+docker compose -f docker-compose.prod.yml ps minio
+docker inspect --format '{{.State.Health.Status}}' "$(docker compose -f docker-compose.prod.yml ps -q minio)"
+docker compose -f docker-compose.prod.yml logs --tail=50 minio
+```
+
+Verify an existing object reads and a new upload succeeds. Keep the old tagged image until the full deploy cycle passes.
+
+#### 5. Rollback
+
+Create an untracked override file:
+
+```yaml
+# /tmp/minio-rollback.yml
+services:
+  minio:
+    image: minio/minio:rollback-<date>
+```
+
+```bash
+cd infrastructure
+docker compose -f docker-compose.prod.yml -f /tmp/minio-rollback.yml up -d minio
+```
+
+The old image must still exist locally; do not prune it. If the volume is damaged:
+
+```bash
+cd infrastructure
+docker compose -f docker-compose.prod.yml stop minio
+docker run --rm -v phagent_minio_data:/data alpine:3.20 sh -c 'find /data -mindepth 1 -delete'
+docker run --rm -v phagent_minio_data:/data -v "$PWD/backups":/backup:ro alpine:3.20 \
+  tar xzpf /backup/phagent_minio_data-<timestamp>.tgz -C /data
+docker compose -f docker-compose.prod.yml -f /tmp/minio-rollback.yml up -d minio
+```
+
+Remove the override and the rollback tag after a full deploy cycle passes.
+
+#### 6. Guardrails
+
+- Use the same root credentials on the restore host.
+- Never run `docker compose pull` on production before the archive exists.
+- Never run `docker compose down -v` in production.
+- Do not prune the rollback image while it is needed.
+- CI and compose must keep the same digest; `backend/tests/test_minio_image_pin.py` enforces it.
+
 ---
 
 # 5. Environment Variables
@@ -463,6 +707,10 @@ Recommended setup:
 ### **Redis**
 - Snapshotting (RDB)
 - AOF persistence (optional)
+
+### **MinIO**
+- Archive the `phagent_minio_data` volume before image or version changes
+- Restore and verify on a non-production host before cutover; see §4.3 for the archive, restore and rollback procedure
 
 ### **Configuration**
 - Backup `/infrastructure/env`

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **"Generate a new key" now generates a key (Issue #701)** — the button only
+  re-selected the "generate" mode the SSH-key dialog already opened in, so the
+  click sent no request and nothing changed. The dialog now performs the action
+  it advertises: **Generate a new key** creates the Ed25519 key immediately and
+  shows the public half, **Import a key** reveals the private-key field with
+  **Install key**, and a failed request is reported inside the dialog while it
+  stays open for a retry.
+
 ## [4.1.0] — 2026-12-14
 
 ### Added

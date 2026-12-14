@@ -24,6 +24,7 @@ A workspace connection is one machine + one SSH user + one root directory:
 | `root_path` | Absolute POSIX directory the agent will be confined to |
 | `host_key_fingerprint` | Pinned `SHA256:…` server host key (nullable until tested) |
 | `review_mode` | File-change review: `off`, `destructive` (default) or `always`; shared connections may not use `off` (migration `e9f0a1b2c3d4`) |
+| `max_session_access` | Highest level a session on this connection may pick: `read_only`, `workspace` (default) or `full` |
 | `enabled` | Disabled connections cannot be used or newly bound |
 | `last_used_at`, `last_error` | Last successful test and last sanitized test failure |
 | `helper_version`, `helper_protocol`, `helper_sha256`, `helper_installed_at`, `helper_checked_at` | The `phub-remote` build the hub last verified/installed on the machine (Issue #697, migration `d9e3f4a5b6c7`) |
@@ -92,6 +93,51 @@ Binding:
 Rebinding replaces the previous connection's activation; clearing the binding
 removes it. Temporary (Redis) chats support the same binding in their session
 blob and carry it through finalization to a permanent session.
+
+### 3.1 Session access levels (Issue #711)
+
+The access level and optional folder belong to the **session**, not the
+connection (`sessions.workspace_access`, `sessions.workspace_path`). A
+connection sets the ceiling (`workspace_connections.max_session_access`,
+default `workspace`). The effective level is resolved from the freshly loaded
+connection on every run, so lowering the ceiling immediately downgrades live
+sessions; only an explicit choice above the ceiling is refused with
+`access_exceeds_connection`.
+
+| Session level | Helper `--root` | Landlock | `--read-only` | `--workspace` | Gate on `approval_required` |
+|---|---|---|---|---|---|
+| `ask` (default) | root + folder if set | RW | no | no (the root is already the folder) | pause — pre-#711 behaviour |
+| `read_only` | connection root | RO | yes | folder when set (starting cwd) | refuse `session_read_only`, never pause |
+| `workspace` | root + folder | RW | no | no (the root is the folder) | auto-approve every gated tool |
+| `full` | connection root | RW | no | folder when set (starting cwd) | auto-approve every gated tool |
+
+`workspace` and `full` differ only in the sandbox root: `workspace` shrinks
+the helper root to the session folder, so safefs (file tools), Landlock
+(shell) and `git_status`/`git_diff`/`search` agree on the same boundary.
+`full` keeps the connection root and uses `--workspace` only for the starting
+cwd and the default path of the repo-oriented tools. A missing or escaping
+folder makes the helper exit with `workspace_not_found`; the hub does not
+silently fall back to the connection root.
+
+`workspace`/`full` sessions resolve approvals through the same machinery as a
+delegated grant (a real `chat_run_approvals` row, single-use token, one
+execution, one audit row). Their approval policy is
+`{"rule": "session_access", "match": "<level>"}`. A read-only session never
+pauses: file mutations are refused by the gate with `session_read_only` and a
+shell write is denied at the kernel (Landlock).
+
+A delegated child is capped by its parent session's effective level:
+`read_only` → grant `off`; `workspace` → at most `write`; `ask`/`full` keep
+the persona's grant as configured.
+
+The helper state key now includes the session id
+(`connection_id:user_id:session_id`), so two sessions of one user no longer
+share cwd/env, the local audit file or the token-replay store. This is a
+one-time reset: every pre-#711 session starts with a fresh helper state
+(connection root cwd and an empty env). The `PUT /chat/session/{id}/workspace`
+body is partial; omitting `workspace_connection_id` updates only the level
+and/or folder of the existing binding. A level/folder with no binding is
+`no_workspace_bound`.
 
 The execution plane is **enabled by default**; set
 `WORKSPACE_REMOTE_EXECUTION_ENABLED=false` to disable it.  When enabled, the runner builds one
@@ -183,13 +229,14 @@ All routes are under `/api` and require a normal user session.
 | `GET` | `/workspace/connections/{id}/credential` | Public key/fingerprint only |
 | `DELETE` | `/workspace/connections/{id}/credential` | Remove caller's key |
 | `POST` | `/workspace/connections/{id}/test` | Structured probe, rate-limited |
-| `PUT` | `/chat/session/{id}/workspace` | Bind/clear one workspace |
+| `PUT` | `/chat/session/{id}/workspace` | Bind/clear one workspace, or update only its access level/folder |
 
 Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
 `workspace.connection_enabled`, `workspace.connection_disabled`,
 `workspace.connection_deleted`, `workspace.connection_tested`,
 `workspace.credential_set`, `workspace.credential_deleted`,
 `workspace.session_bound`, `workspace.session_unbound`,
+`workspace.session_access_updated`,
 `workspace.helper_installed`, `workspace.helper_install_failed`.
 
 ## 8. Deferred / limitations
@@ -471,8 +518,8 @@ One row per command invocation:
 
 | Action | Target | Payload |
 |---|---|---|
-| `workspace.exec` | `workspace_connection` | run, session, connection snapshot, tool, command (capped), cwd, result (`executed`/`failed`/`denied`/`cancelled`/`expired`/`token_rejected`/`unavailable`), exit code, duration, cancelled/timed-out, output bytes/truncated, approved-by, approval id, token id, command hash, `command_truncated` |
-| `workspace.write` | `workspace_connection` | run, session, connection snapshot, tool, operation (`create`/`update`/`delete`), path, bytes, mode, before/after sha256, additions/deletions, result (`executed`/`rejected`/`denied`/`cancelled`/`expired`/`stale`/`token_rejected`/`failed`), approved-by, approval id, token id |
+| `workspace.exec` | `workspace_connection` | run, session, connection snapshot (including `access` and `workspace_path`), tool, command (capped), cwd, result (`executed`/`failed`/`denied`/`cancelled`/`expired`/`token_rejected`/`unavailable`), exit code, duration, cancelled/timed-out, output bytes/truncated, approved-by, approval id, token id, command hash, `command_truncated` |
+| `workspace.write` | `workspace_connection` | run, session, connection snapshot (including `access` and `workspace_path`), tool, operation (`create`/`update`/`delete`), path, bytes, mode, before/after sha256, additions/deletions, result (`executed`/`rejected`/`denied`/`cancelled`/`expired`/`stale`/`token_rejected`/`failed`), approved-by, approval id, token id |
 
 The payload **never** contains the SSH key/passphrase, environment values,
 file content or the command-output body.  The command is capped at
@@ -517,6 +564,10 @@ install leaves the workspace without tools rather than running an old binary.
 - Old `/1` helper / missing approval key: no workspace tools (fail closed).
 - Pending-row write failure: the command is refused, audited as unavailable;
   no pause and no execution.
+- The same failure after the helper asked for approval (including a
+  session-level auto-approval) returns the explicit named tool result
+  `approval_state_error`; the run continues, and the failed audit row records
+  the error code.
 - Token mismatch/expiry/replay: the helper refuses; the hub audits
   `token_rejected`/`failed` and the model receives an error tool result.
 - A reviewed file changed between plan and apply: `stale_patch`, no write,

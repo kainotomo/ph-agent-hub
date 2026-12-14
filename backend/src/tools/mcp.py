@@ -71,6 +71,7 @@ async def build_mcp_tool_callables(
             tool,
             tenant_id,
             user_id=user_id,
+            session_id=session_id,
             cleanup_clients=cleanup_clients,
         )
 

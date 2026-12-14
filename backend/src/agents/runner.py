@@ -4855,6 +4855,18 @@ async def run_agent_stream(
     accumulated_text = ""
 
     try:
+        # Issue #711 — the session's effective workspace access level and
+        # directory.  The ceiling is resolved from the freshly loaded
+        # connection; the workspace tool builder applies it again per launch so
+        # a stale session value can never widen one.
+        from ..services import workspace_service as _workspace_svc
+
+        _workspace_access = session_data.get("workspace_effective_access") or (
+            _workspace_svc.effective_session_access(
+                session_data.get("workspace_access"),
+                session_data.get("workspace_max_access"),
+            )
+        )
         _gate_token = workspace_gate.set_run_context(
             run_id=run_id,
             session_id=session_id,
@@ -4862,6 +4874,8 @@ async def run_agent_stream(
             tenant_id=tenant_id,
             is_temporary=bool(is_temporary),
             user_message=user_message,
+            access=_workspace_access,
+            workspace_path=session_data.get("workspace_path"),
         )
         # ---- 1-6. Resolve session config --------------------------------
         cfg = await _resolve_session_config(db, session_data, tenant_id, current_user, file_ids=file_ids, user_message=user_message)

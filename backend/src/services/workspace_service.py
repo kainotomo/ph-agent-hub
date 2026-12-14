@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import posixpath
 import re
 import uuid
 from datetime import datetime, timezone
@@ -53,6 +54,8 @@ MAX_PRIVATE_KEY_BYTES = 32 * 1024
 MAX_PASSPHRASE_BYTES = 1024
 TEMP_SESSION_PREFIX = "session:tmp:"
 TEMP_SCAN_LIMIT = 5000
+#: Distinguishes "argument omitted" from an explicit ``None`` (clear folder).
+_UNSET: Any = object()
 
 _SSH_USER_RE = re.compile(r"^[A-Za-z0-9._@\\-]+$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]+$")
@@ -128,6 +131,165 @@ def _clean_review_mode(value: str | None, *, shared: bool) -> str:
             "A shared workspace cannot turn change review off"
         )
     return mode
+
+
+# ---------------------------------------------------------------------------
+# Issue #711 — session-scoped access level
+# ---------------------------------------------------------------------------
+# The access level belongs to the session, not the connection.  A session
+# picks ``ask`` (default, pre-#711 behaviour: pause per state-changing action),
+# ``read_only``, ``workspace`` (write inside the session workspace) or ``full``
+# (write anywhere inside the connection root).  The connection carries a
+# ceiling (``max_session_access``) that a session can never exceed, so a
+# shared connection cannot be widened beyond what its owner granted.
+
+SESSION_ACCESS_ASK = "ask"
+SESSION_ACCESS_READ_ONLY = "read_only"
+SESSION_ACCESS_WORKSPACE = "workspace"
+SESSION_ACCESS_FULL = "full"
+
+#: Levels ordered from most to least restrictive.
+_SESSION_ACCESS_ORDER = (
+    SESSION_ACCESS_READ_ONLY,
+    SESSION_ACCESS_WORKSPACE,
+    SESSION_ACCESS_FULL,
+)
+_SESSION_ACCESS_ALL = (SESSION_ACCESS_ASK, *_SESSION_ACCESS_ORDER)
+_ACCESS_LEVELS = set(_SESSION_ACCESS_ALL)
+_MAX_LEVELS = set(_SESSION_ACCESS_ORDER)
+
+
+def normalise_session_access(value: str | None) -> str:
+    """Return a known session access value, defaulting to ``ask``."""
+
+    text = (value or SESSION_ACCESS_ASK).strip().lower()
+    return text if text in _SESSION_ACCESS_ALL else SESSION_ACCESS_ASK
+
+
+def clean_session_access(value: str | None) -> str:
+    """Validate a session access level picked by a user."""
+
+    text = (value or SESSION_ACCESS_ASK).strip().lower()
+    if text not in _SESSION_ACCESS_ALL:
+        raise ValidationError(
+            "workspace_access must be ask, read_only, workspace, or full"
+        )
+    return text
+
+
+def _clean_max_session_access(value: str | None) -> str:
+    """Validate the ceiling a connection allows its sessions."""
+
+    text = (value or SESSION_ACCESS_WORKSPACE).strip().lower()
+    if text not in _SESSION_ACCESS_ORDER:
+        raise ValidationError(
+            "max_session_access must be read_only, workspace, or full"
+        )
+    return text
+
+
+def effective_session_access(
+    chosen: str | None, connection_max: str | None
+) -> str:
+    """Resolve the access level a session actually runs under.
+
+    ``ask`` (and any unknown value) keeps the pre-#711 pause-per-action
+    behaviour, so nothing is silently loosened.  A concrete level is capped by
+    the connection ceiling: the effective level is the lower of the two.
+    """
+
+    requested = normalise_session_access(chosen)
+    if requested == SESSION_ACCESS_ASK:
+        return SESSION_ACCESS_ASK
+    ceiling = normalise_ceiling(connection_max)
+    requested_rank = _SESSION_ACCESS_ORDER.index(requested)
+    ceiling_rank = _SESSION_ACCESS_ORDER.index(ceiling)
+    return _SESSION_ACCESS_ORDER[min(requested_rank, ceiling_rank)]
+
+
+def normalise_ceiling(value: str | None) -> str:
+    """Return a known connection ceiling, defaulting to ``workspace``."""
+
+    text = (value or SESSION_ACCESS_WORKSPACE).strip().lower()
+    return text if text in _SESSION_ACCESS_ORDER else SESSION_ACCESS_WORKSPACE
+
+
+def clean_workspace_path(value: str | None) -> str | None:
+    """Validate the session directory inside the connection root.
+
+    The path is relative to the connection root: absolute paths, ``..``
+    components and control characters are refused.  An empty value clears the
+    selection (the session works in the connection root itself).
+    """
+
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text == ".":
+        return None
+    if len(text) > 1024:
+        raise ValidationError("workspace_path must be at most 1024 characters")
+    if any(ch in text for ch in ("\x00", "\n", "\r")):
+        raise ValidationError("The workspace path contains invalid characters")
+    if text.startswith("/"):
+        raise ValidationError(
+            "workspace_path must be relative to the connection root"
+        )
+    # Refuse traversal even when it would normalise back inside the root:
+    # the stored value is passed to the helper and the audit log verbatim.
+    if any(part == ".." for part in text.split("/")):
+        raise ValidationError("workspace_path must stay inside the connection root")
+    normalised = posixpath.normpath(text)
+    if normalised == ".":
+        return None
+    if normalised == ".." or normalised.startswith("../"):
+        raise ValidationError("workspace_path must stay inside the connection root")
+    return normalised
+
+
+def assert_access_within_cap(
+    session_access: str | None, connection: WorkspaceConnection
+) -> None:
+    """Refuse a session level above the connection's ceiling.
+
+    ``ask`` is not a level (it keeps the pause-per-action behaviour), so it
+    is always allowed.  A stored level above a lowered ceiling is allowed and
+    clamped by :func:`effective_session_access`; only an explicit choice above
+    the ceiling is a client error.
+    """
+
+    chosen = normalise_session_access(session_access)
+    if chosen == SESSION_ACCESS_ASK:
+        return
+    ceiling = normalise_ceiling(
+        getattr(connection, "max_session_access", None)
+    )
+    if chosen != effective_session_access(chosen, ceiling):
+        raise ValidationError(
+            "This workspace does not allow that session access level",
+            extra={
+                "code": "access_exceeds_connection",
+                "max_session_access": ceiling,
+            },
+            status_code=400,
+        )
+
+
+#: Names used by the #711 design document; kept as aliases for callers/tests.
+_clean_session_access = clean_session_access
+_clean_workspace_path = clean_workspace_path
+
+
+def effective_access(session_access: str | None, connection: Any) -> str:
+    """Resolve a session level against a connection (or its ceiling string)."""
+
+    if isinstance(connection, dict):
+        ceiling = connection.get("max_session_access")
+    elif isinstance(connection, str) or connection is None:
+        ceiling = connection
+    else:
+        ceiling = getattr(connection, "max_session_access", None)
+    return effective_session_access(session_access, ceiling)
 
 
 # ---------------------------------------------------------------------------
@@ -316,10 +478,12 @@ async def create_connection(
     host_key_fingerprint: str | None = None,
     review_mode: str = "destructive",
     shared: bool = False,
+    max_session_access: str = SESSION_ACCESS_WORKSPACE,
 ) -> WorkspaceConnection:
     if shared and user.role != "admin":
         raise ForbiddenError("Only administrators can create shared workspaces")
     review_mode = _clean_review_mode(review_mode, shared=shared)
+    max_session_access = _clean_max_session_access(max_session_access)
 
     connection_id = str(uuid.uuid4())
     approval_private_key, approval_public_key = generate_ed25519_keypair()
@@ -345,6 +509,7 @@ async def create_connection(
         root_path=_clean_root_path(root_path),
         host_key_fingerprint=_clean_fingerprint(host_key_fingerprint),
         review_mode=review_mode,
+        max_session_access=max_session_access,
         approval_private_key=approval_private_key,
         approval_public_key=approval_public_key,
         tool_id=tool.id,
@@ -375,6 +540,7 @@ async def update_connection(
         "root_path",
         "host_key_fingerprint",
         "review_mode",
+        "max_session_access",
     }
     updates = {key: value for key, value in fields.items() if key in allowed}
     if not updates:
@@ -400,6 +566,10 @@ async def update_connection(
     if "review_mode" in updates:
         updates["review_mode"] = _clean_review_mode(
             updates["review_mode"], shared=is_shared(connection)
+        )
+    if "max_session_access" in updates:
+        updates["max_session_access"] = _clean_max_session_access(
+            updates["max_session_access"]
         )
 
     # A different machine must never silently keep the old pin.
@@ -511,6 +681,8 @@ async def _clear_temp_bindings_for_connection(
             session_id = data.get("id") or key[len(TEMP_SESSION_PREFIX):]
             data["workspace_connection_id"] = None
             data["workspace_name"] = None
+            data["workspace_path"] = None
+            data["workspace_access"] = SESSION_ACCESS_ASK
             if tool_id:
                 data["active_tool_ids"] = [
                     tid
@@ -927,8 +1099,17 @@ async def bind_session_workspace(
     user: User,
     session_id: str,
     connection: WorkspaceConnection,
+    *,
+    workspace_path: str | None | Any = _UNSET,
+    workspace_access: str | None | Any = _UNSET,
 ) -> Session:
-    """Bind exactly one connection to a permanent session and activate its tool."""
+    """Bind one connection to a permanent session and apply its access level.
+
+    Issue #711 — the access level and directory belong to the session.  A
+    switch to a different connection starts from ``ask`` / no directory before
+    the supplied values are applied, so a path from the old root or a level
+    above the new ceiling cannot carry over.
+    """
 
     result = await db.execute(
         select(Session).where(
@@ -955,13 +1136,33 @@ async def bind_session_workspace(
     if await get_credential(db, user, connection) is None:
         raise ValidationError("Add your SSH key for this workspace before using it")
 
-    if session.workspace_connection_id and session.workspace_connection_id != connection.id:
+    access = None
+    if workspace_access is not _UNSET:
+        access = clean_session_access(workspace_access)
+        assert_access_within_cap(access, connection)
+    path = None
+    if workspace_path is not _UNSET:
+        path = clean_workspace_path(workspace_path)
+
+    switching = bool(
+        session.workspace_connection_id
+        and session.workspace_connection_id != connection.id
+    )
+    if switching:
         await _remove_tool_activation(
             db, session.id, session.workspace_connection_id
         )
 
     tool = await ensure_connection_tool(db, connection)
     session.workspace_connection_id = connection.id
+    if workspace_path is not _UNSET:
+        session.workspace_path = path
+    elif switching:
+        session.workspace_path = None
+    if workspace_access is not _UNSET:
+        session.workspace_access = access
+    elif switching:
+        session.workspace_access = SESSION_ACCESS_ASK
 
     existing = await db.execute(
         select(SessionActiveTool).where(
@@ -1005,6 +1206,10 @@ async def unbind_session_workspace(
             db, session.id, session.workspace_connection_id
         )
     session.workspace_connection_id = None
+    # Issue #711 — the directory was relative to the root that just went away
+    # and the level was chosen for that connection.
+    session.workspace_path = None
+    session.workspace_access = SESSION_ACCESS_ASK
     await db.commit()
     await db.refresh(session)
     return session
@@ -1034,6 +1239,9 @@ async def unbind_user_sessions_for_connection(
                 session.id,
             )
         session.workspace_connection_id = None
+        # Issue #711 — the directory and level belonged to the connection.
+        session.workspace_path = None
+        session.workspace_access = SESSION_ACCESS_ASK
         if tool_id:
             await db.execute(
                 delete(SessionActiveTool).where(
@@ -1067,6 +1275,8 @@ async def unbind_user_sessions_for_connection(
                 await run_registry.request_run_cancel(session_id)
                 data["workspace_connection_id"] = None
                 data["workspace_name"] = None
+                data["workspace_path"] = None
+                data["workspace_access"] = SESSION_ACCESS_ASK
                 if tool_id:
                     data["active_tool_ids"] = [
                         tid

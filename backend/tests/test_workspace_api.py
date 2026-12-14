@@ -136,6 +136,35 @@ class TestConnectionApi:
         )
         assert forbidden.status_code == 422, forbidden.text
 
+    async def test_max_session_access_crud(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        created = await _create_connection(
+            async_client, headers, max_session_access="full"
+        )
+        assert created["max_session_access"] == "full"
+
+        updated = await async_client.patch(
+            f"/api/workspace/connections/{created['id']}",
+            json={"max_session_access": "read_only"},
+            headers=headers,
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["max_session_access"] == "read_only"
+
+        listing = await async_client.get(
+            "/api/workspace/connections", headers=headers
+        )
+        assert listing.json()["items"][0]["max_session_access"] == "read_only"
+
+        invalid = await async_client.patch(
+            f"/api/workspace/connections/{created['id']}",
+            json={"max_session_access": "bogus"},
+            headers=headers,
+        )
+        assert invalid.status_code == 422
+
     async def test_generate_key_only_returns_public_material(
         self, async_client, auth_headers, test_user
     ):
@@ -781,5 +810,163 @@ class TestSessionBindingApi:
                 f"/api/chat/session/{temp_id}", headers=headers
             )
             assert read.json()["workspace_connection_id"] is None
+        finally:
+            await delete_temp_session(temp_id)
+
+    async def test_session_access_and_folder_partial_update(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(
+            async_client, headers, max_session_access="full"
+        )
+        await _add_generated_key(async_client, headers, connection["id"])
+        session = await _create_permanent_session(async_client, headers)
+
+        bound = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={
+                "workspace_connection_id": connection["id"],
+                "workspace_path": "projects/repo",
+                "workspace_access": "workspace",
+            },
+            headers=headers,
+        )
+        assert bound.status_code == 200, bound.text
+        body = bound.json()
+        assert body["workspace_path"] == "projects/repo"
+        assert body["workspace_access"] == "workspace"
+        assert body["workspace_effective_access"] == "workspace"
+        assert body["workspace_max_access"] == "full"
+
+        only_path = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_path": "apps/other"},
+            headers=headers,
+        )
+        assert only_path.status_code == 200, only_path.text
+        assert only_path.json()["workspace_path"] == "apps/other"
+        assert only_path.json()["workspace_access"] == "workspace"
+
+        only_access = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_access": "full"},
+            headers=headers,
+        )
+        assert only_access.status_code == 200, only_access.text
+        assert only_access.json()["workspace_effective_access"] == "full"
+
+        # Lowering the connection ceiling clamps the stored level at read time,
+        # but does not reject a folder-only update.
+        lowered = await async_client.patch(
+            f"/api/workspace/connections/{connection['id']}",
+            json={"max_session_access": "read_only"},
+            headers=headers,
+        )
+        assert lowered.status_code == 200, lowered.text
+
+        folder_after_cap = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_path": "apps/after-cap"},
+            headers=headers,
+        )
+        assert folder_after_cap.status_code == 200, folder_after_cap.text
+        assert folder_after_cap.json()["workspace_access"] == "full"
+        assert (
+            folder_after_cap.json()["workspace_effective_access"] == "read_only"
+        )
+
+        explicit_above_cap = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_access": "workspace"},
+            headers=headers,
+        )
+        assert explicit_above_cap.status_code == 400, explicit_above_cap.text
+        assert (
+            explicit_above_cap.json()["code"] == "access_exceeds_connection"
+        )
+
+    async def test_workspace_access_requires_a_binding(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        session = await _create_permanent_session(async_client, headers)
+        response = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={"workspace_access": "read_only"},
+            headers=headers,
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["code"] == "no_workspace_bound"
+
+    async def test_session_creation_cannot_exceed_the_connection_cap(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+        response = await async_client.post(
+            "/api/chat/session",
+            json={
+                "title": "Too wide",
+                "workspace_connection_id": connection["id"],
+                "workspace_access": "full",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["code"] == "access_exceeds_connection"
+
+    async def test_temporary_session_access_is_stored_and_clamped(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(
+            async_client, headers, max_session_access="workspace"
+        )
+        await _add_generated_key(async_client, headers, connection["id"])
+        created = await async_client.post(
+            "/api/chat/session",
+            json={
+                "title": "Temp",
+                "is_temporary": True,
+                "workspace_connection_id": connection["id"],
+                "workspace_access": "workspace",
+                "workspace_path": "projects/repo",
+            },
+            headers=headers,
+        )
+        assert created.status_code == 201, created.text
+        body = created.json()
+        assert body["workspace_access"] == "workspace"
+        assert body["workspace_path"] == "projects/repo"
+        assert body["workspace_effective_access"] == "workspace"
+        assert body["workspace_max_access"] == "workspace"
+
+        temp_id = body["id"]
+        try:
+            read = await async_client.get(
+                f"/api/chat/session/{temp_id}", headers=headers
+            )
+            assert read.json()["workspace_access"] == "workspace"
+            assert read.json()["workspace_path"] == "projects/repo"
+            assert read.json()["workspace_max_access"] == "workspace"
+
+            updated = await async_client.put(
+                f"/api/chat/session/{temp_id}/workspace",
+                json={"workspace_path": "apps/new"},
+                headers=headers,
+            )
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["workspace_path"] == "apps/new"
+            assert updated.json()["workspace_access"] == "workspace"
+
+            too_high = await async_client.put(
+                f"/api/chat/session/{temp_id}/workspace",
+                json={"workspace_access": "full"},
+                headers=headers,
+            )
+            assert too_high.status_code == 400, too_high.text
+            assert too_high.json()["code"] == "access_exceeds_connection"
         finally:
             await delete_temp_session(temp_id)

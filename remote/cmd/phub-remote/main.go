@@ -57,7 +57,7 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  phub-remote mcp --root <abs> --connection-id <id> [--run-id <id>] [--approval-pubkey <b64>] [--review-mode off|destructive|always] [flags]
+  phub-remote mcp --root <abs> --connection-id <id> [--read-only] [--workspace <rel>] [--run-id <id>] [--approval-pubkey <b64>] [--review-mode off|destructive|always] [flags]
   phub-remote install [--prefix ~/.local/bin] [--add-to-path]
   phub-remote uninstall [--purge-state] [--force]
   phub-remote --version
@@ -89,6 +89,8 @@ func runMCP(args []string) int {
 	runID := fs.String("run-id", "", "authoritative chat run id (binds approval tokens)")
 	approvalPubkey := fs.String("approval-pubkey", "", "base64 Ed25519 public key for approval tokens")
 	reviewMode := fs.String("review-mode", "destructive", "file review mode: off, destructive, or always")
+	readOnly := fs.Bool("read-only", false, "make the workspace root read-only")
+	workspaceFlag := fs.String("workspace", "", "session workspace relative to --root (default: the root)")
 	allowNetwork := fs.Bool("allow-network", false, "do not deny network access")
 	debug := fs.Bool("debug", false, "debug logging")
 	defaults := execx.DefaultLimits()
@@ -138,6 +140,21 @@ func runMCP(args []string) int {
 	}
 	defer root.Close()
 
+	// Issue #711 — the session's workspace inside the connection root.  It is
+	// the directory a reset state starts in and the default path of search and
+	// git.  A missing, escaping or non-directory path is a hard failure: the
+	// hub then runs the session without workspace tools rather than silently
+	// widening it to the connection root.
+	workspaceAbs := ""
+	if *workspaceFlag != "" {
+		abs, absErr := root.Abs(*workspaceFlag)
+		if absErr != nil {
+			fmt.Fprintf(os.Stderr, "mcp: workspace_not_found: %v\n", absErr)
+			return 2
+		}
+		workspaceAbs = abs
+	}
+
 	dir := *stateDir
 	if dir == "" {
 		dir, err = state.DefaultDir()
@@ -163,6 +180,7 @@ func runMCP(args []string) int {
 		logger.Error("invalid state store", "error", err)
 		return 2
 	}
+	store.DefaultCwd = workspaceAbs
 
 	plans := plan.New(
 		filepath.Join(dir, "plans-"+*stateKey),
@@ -197,18 +215,21 @@ func runMCP(args []string) int {
 	}
 
 	info := sandbox.Apply(sandbox.Options{
-		Root:        root.Path(),
-		StateDir:    dir,
-		StateTmp:    stateTmp,
-		Home:        sandbox.HomeDir(),
-		DenyNetwork: !*allowNetwork,
+		Root:         root.Path(),
+		StateDir:     dir,
+		StateTmp:     stateTmp,
+		ReadOnlyRoot: *readOnly,
+		Home:         sandbox.HomeDir(),
+		DenyNetwork:  !*allowNetwork,
 	})
 	sandboxErr := ""
 	if !info.Available {
 		sandboxErr = info.ErrCode
 		logger.Warn("landlock unavailable; tool calls will be refused", "code", info.ErrCode, "detail", info.Detail)
 	} else {
-		logger.Info("landlock applied", "abi", info.ABI, "network_denied", info.NetworkDenied, "network_note", info.NetworkNote)
+		logger.Info("landlock applied", "abi", info.ABI, "read_only", info.ReadOnly,
+			"workspace", workspaceAbs, "network_denied", info.NetworkDenied,
+			"network_note", info.NetworkNote)
 	}
 
 	limits := execx.Limits{
@@ -240,6 +261,7 @@ func runMCP(args []string) int {
 		ConnectionID: *connectionID,
 		RunID:        *runID,
 		ReviewMode:   *reviewMode,
+		Workspace:    workspaceAbs,
 		Approval:     verifier,
 		Audit:        auditWriter,
 		Logger:       logger,

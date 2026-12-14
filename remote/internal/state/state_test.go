@@ -116,3 +116,38 @@ func TestValidateKey(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultCwdIsTheSessionWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "root")
+	ws := filepath.Join(root, "projects", "app")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewStore(filepath.Join(dir, "state"), "k", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.DefaultCwd = ws
+
+	// A missing state file starts in the session workspace, not the root.
+	if got := st.Load().Cwd; got != ws {
+		t.Fatalf("fresh load cwd = %q, want %q", got, ws)
+	}
+
+	// A cwd outside the root falls back to the session workspace.
+	bad := NewState(root)
+	bad.Cwd = filepath.Join(dir, "outside")
+	if err := st.Save(bad); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Load().Cwd; got != ws {
+		t.Fatalf("outside-root cwd = %q, want %q", got, ws)
+	}
+
+	// A DefaultCwd outside the root is ignored: the root is the fallback.
+	st.DefaultCwd = filepath.Join(dir, "outside")
+	if got := st.defaultCwd(); got != root {
+		t.Fatalf("defaultCwd = %q, want root %q", got, root)
+	}
+}

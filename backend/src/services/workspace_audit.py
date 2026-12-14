@@ -50,12 +50,17 @@ def _connection_snapshot(connection: dict[str, Any] | None) -> dict[str, Any] | 
 
     if not connection:
         return None
-    return {
+    snapshot: dict[str, Any] = {
         "id": str(connection.get("id") or ""),
         "name": connection.get("name"),
         "host": connection.get("host"),
         "root_path": connection.get("root_path"),
     }
+    # Issue #711 — the session-level authority that allowed the action and the
+    # directory it was confined to.
+    snapshot["access"] = connection.get("access")
+    snapshot["workspace_path"] = connection.get("workspace_path")
+    return snapshot
 
 
 def _cap_command(command: str | None) -> tuple[str | None, bool, str | None]:

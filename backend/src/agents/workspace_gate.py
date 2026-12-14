@@ -64,6 +64,32 @@ GRANT_WRITE = "write"
 GRANT_FULL = "full"
 GRANT_VALUES = (GRANT_OFF, GRANT_WRITE, GRANT_FULL)
 
+#: Issue #711 — the access level chosen for the session itself.  ``ask`` is
+#: the pre-#711 behaviour (every state-changing action pauses for a human);
+#: the concrete levels run the session's actions without asking, and the
+#: helper's Landlock ruleset confines them to the matching tree:
+#:
+#:   read_only  — nothing inside the connection root may be written
+#:   workspace  — only the session workspace may be written
+#:   full       — the whole connection root may be written
+SESSION_ACCESS_ASK = "ask"
+SESSION_ACCESS_READ_ONLY = "read_only"
+SESSION_ACCESS_WORKSPACE = "workspace"
+SESSION_ACCESS_FULL = "full"
+SESSION_ACCESS_VALUES = (
+    SESSION_ACCESS_ASK,
+    SESSION_ACCESS_READ_ONLY,
+    SESSION_ACCESS_WORKSPACE,
+    SESSION_ACCESS_FULL,
+)
+#: Levels that resolve an approval without a human pause.
+SESSION_ACCESS_AUTO = (SESSION_ACCESS_WORKSPACE, SESSION_ACCESS_FULL)
+#: Short aliases used by the #711 design document.
+ACCESS_ASK = SESSION_ACCESS_ASK
+ACCESS_READ_ONLY = SESSION_ACCESS_READ_ONLY
+ACCESS_WORKSPACE = SESSION_ACCESS_WORKSPACE
+ACCESS_FULL = SESSION_ACCESS_FULL
+
 _APPROVAL_STATE_KEY = "phub_approval_id"
 
 _EXEC_HEADER_RE = re.compile(
@@ -101,12 +127,69 @@ class WorkspaceRunContext:
     pauses_allowed: bool = True
     #: Issue #706 — standing grant carried by a delegated child run.
     grant: str = GRANT_OFF
+    #: Issue #711 — the access level the session runs under.
+    access: str = SESSION_ACCESS_ASK
+    #: Issue #711 — the session workspace relative to the connection root.
+    workspace_path: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _current_context: contextvars.ContextVar[WorkspaceRunContext | None] = (
     contextvars.ContextVar("workspace_run_context", default=None)
 )
+
+
+def normalise_session_access(value: Any) -> str:
+    """Return a known session access level, defaulting to ``ask``."""
+
+    text = str(value or SESSION_ACCESS_ASK).strip().lower()
+    return text if text in SESSION_ACCESS_VALUES else SESSION_ACCESS_ASK
+
+
+#: Public alias used by the launch/gate contract (§6.3).
+normalise_access = normalise_session_access
+
+
+def effective_access(requested: Any, connection_meta: Any) -> str:
+    """Resolve a session level against a connection's ceiling (§2.2).
+
+    Pure and unit-testable; the same table is used by the service layer and
+    the workspace tool builder.
+    """
+
+    chosen = normalise_session_access(requested)
+    if chosen == SESSION_ACCESS_ASK:
+        return SESSION_ACCESS_ASK
+    if isinstance(connection_meta, dict):
+        ceiling_value = connection_meta.get("max_session_access")
+    else:
+        ceiling_value = getattr(connection_meta, "max_session_access", None)
+    ceiling = str(ceiling_value or "workspace").strip().lower()
+    if ceiling not in SESSION_ACCESS_AUTO and ceiling != SESSION_ACCESS_READ_ONLY:
+        ceiling = "workspace"
+    order = (
+        SESSION_ACCESS_READ_ONLY,
+        SESSION_ACCESS_WORKSPACE,
+        SESSION_ACCESS_FULL,
+    )
+    return order[min(order.index(chosen), order.index(ceiling))]
+
+
+def access_covers_tools(access: Any) -> bool:
+    """Whether the level auto-approves every approval-gated workspace tool."""
+
+    return normalise_session_access(access) in SESSION_ACCESS_AUTO
+
+
+def _effective_connection_access(
+    connection: dict[str, Any], context: WorkspaceRunContext | None
+) -> str:
+    """The level the helper was launched under, or the context fallback."""
+
+    return normalise_session_access(
+        connection.get("access")
+        or (context.access if context is not None else SESSION_ACCESS_ASK)
+    )
 
 
 def set_run_context(
@@ -117,6 +200,8 @@ def set_run_context(
     tenant_id: str,
     is_temporary: bool,
     user_message: str,
+    access: str = SESSION_ACCESS_ASK,
+    workspace_path: str | None = None,
 ) -> contextvars.Token:
     context = WorkspaceRunContext(
         run_id=run_id,
@@ -125,6 +210,8 @@ def set_run_context(
         tenant_id=str(tenant_id or ""),
         is_temporary=bool(is_temporary),
         user_message=str(user_message or ""),
+        access=normalise_session_access(access),
+        workspace_path=workspace_path or None,
     )
     return _current_context.set(context)
 
@@ -157,9 +244,24 @@ def begin_child_run(grant: str = GRANT_OFF) -> contextvars.Token | None:
         is_temporary=parent.is_temporary,
         user_message=parent.user_message,
         pauses_allowed=False,
-        grant=normalise_grant(grant),
+        grant=_clamp_child_grant(parent.access, grant),
+        access=parent.access,
+        workspace_path=parent.workspace_path,
     )
     return _current_context.set(child)
+
+
+def _clamp_child_grant(parent_access: str, grant: str) -> str:
+    """Issue #711 — a child may never exceed its parent session's level."""
+
+    access = normalise_session_access(parent_access)
+    persona = normalise_grant(grant)
+    if access == SESSION_ACCESS_READ_ONLY:
+        return GRANT_OFF
+    if access == SESSION_ACCESS_WORKSPACE:
+        return GRANT_OFF if persona == GRANT_OFF else GRANT_WRITE
+    # ask keeps today's persona grant; full allows the persona grant as-is.
+    return persona
 
 
 def end_child_run(token: contextvars.Token | None) -> None:
@@ -425,12 +527,27 @@ def install_workspace_gate(mcp_tool: Any) -> int:
 def _context_for_audit(context: WorkspaceRunContext | None, connection: dict[str, Any]) -> dict[str, Any]:
     """Connection identity for the audit payload."""
 
-    return {
+    snapshot: dict[str, Any] = {
         "id": connection.get("id"),
         "name": connection.get("name"),
         "host": connection.get("host"),
         "root_path": connection.get("root_path"),
     }
+    # Issue #711 — which session-level authority allowed the action, and the
+    # session workspace it was confined to.  The tool builder reports the
+    # effective level (after the connection ceiling); fall back to the run
+    # context for gates built before #711.
+    access = connection.get("access") or (
+        context.access if context is not None else None
+    )
+    if access:
+        snapshot["access"] = access
+    workspace_path = connection.get("workspace_path") or (
+        context.workspace_path if context is not None else None
+    )
+    if workspace_path:
+        snapshot["workspace_path"] = workspace_path
+    return snapshot
 
 
 async def _audit_failure(
@@ -496,6 +613,7 @@ async def _create_pending(
     request_id: str,
     tool_call_id: str,
     grant: str | None = None,
+    access: str | None = None,
 ) -> dict[str, Any]:
     if error_data.get("kind") == "write" or remote_tool in WRITE_TOOLS:
         return await _create_pending_write(
@@ -507,11 +625,14 @@ async def _create_pending(
             request_id=request_id,
             tool_call_id=tool_call_id,
             grant=grant,
+            access=access,
         )
     findings = error_data.get("findings")
     policy = findings if isinstance(findings, list) else []
-    if grant:
+    if grant and normalise_grant(grant) != GRANT_OFF:
         policy = [*policy, {"rule": "delegation_grant", "match": str(grant)}]
+    if access:
+        policy = [*policy, {"rule": "session_access", "match": str(access)}]
     command_hash = error_data.get("command_hash")
     if not isinstance(command_hash, str) or not re.match(r"^[0-9a-f]{64}$", command_hash):
         raise ValueError("approval_required without a valid command hash")
@@ -563,6 +684,7 @@ async def _create_pending_write(
     request_id: str,
     tool_call_id: str,
     grant: str | None = None,
+    access: str | None = None,
 ) -> dict[str, Any]:
     """Persist a reviewed file change from the helper's plan metadata.
 
@@ -611,8 +733,10 @@ async def _create_pending_write(
             "match": str(error_data.get("review_mode") or "destructive"),
         }
     ]
-    if grant:
+    if grant and normalise_grant(grant) != GRANT_OFF:
         policy = [*policy, {"rule": "delegation_grant", "match": str(grant)}]
+    if access:
+        policy = [*policy, {"rule": "session_access", "match": str(access)}]
 
     from ..db.base import AsyncSessionLocal
 
@@ -715,7 +839,14 @@ async def _approve_as_grant(
             token_id=minted.token_id,
             token_expires_at=minted.expires_at,
         )
-        return workspace_approvals.to_resume_grant(decided, token=minted.token)
+        grant = workspace_approvals.to_resume_grant(decided, token=minted.token)
+        if "access" in connection or "workspace_path" in connection:
+            grant["connection"] = {
+                **(grant.get("connection") or {}),
+                "access": connection.get("access"),
+                "workspace_path": connection.get("workspace_path"),
+            }
+        return grant
 
 
 async def _auto_approve_granted(
@@ -727,6 +858,9 @@ async def _auto_approve_granted(
     remote_tool: str,
     arguments: dict[str, Any],
     error_data: dict[str, Any],
+    access: str | None = None,
+    grant: str | None = None,
+    policy_rule: str = "delegation_grant",
 ) -> str:
     """Resolve a covered approval requirement for a delegated child run.
 
@@ -735,6 +869,10 @@ async def _auto_approve_granted(
     single-use token bound to this run and executes the action exactly once
     through the same core as a human-approved resume.  Any failure becomes a
     named tool result for the child; it never raises into the child stream.
+
+    Issue #711 — the same path resolves an approval for a session whose own
+    access level is ``workspace`` or ``full``; *access* labels the approval
+    row's policy so the audit trail shows which authority authorised it.
     """
 
     if not context.run_id or not context.user_id:
@@ -766,6 +904,13 @@ async def _auto_approve_granted(
 
     request_id = str(uuid.uuid4())
     tool_call_id = "phub" + request_id.replace("-", "")
+    effective_grant = grant if grant is not None else context.grant
+    pending_grant = (
+        None if policy_rule == "session_access" else effective_grant
+    )
+    pending_access = (
+        access or context.access if policy_rule == "session_access" else None
+    )
     try:
         async with context.lock:
             await _create_pending(
@@ -777,7 +922,8 @@ async def _auto_approve_granted(
                 error_data=error_data,
                 request_id=request_id,
                 tool_call_id=tool_call_id,
-                grant=context.grant,
+                grant=pending_grant,
+                access=pending_access,
             )
     except ValueError:
         await _audit_failure(
@@ -868,6 +1014,33 @@ async def _invoke(
     if remote_tool not in EXEC_TOOLS and remote_tool not in WRITE_TOOLS:
         return await _call()
 
+    # Issue #711 — the helper was launched with the effective level (the
+    # session's choice after the connection ceiling).  A read-only session
+    # never sends a file mutation to the helper: it is refused here and
+    # audited as unavailable, so no approval card can appear.
+    access = _effective_connection_access(connection, context)
+    if (
+        context is not None
+        and access == SESSION_ACCESS_READ_ONLY
+        and remote_tool in WRITE_TOOLS
+    ):
+        await _audit_failure(
+            context=context,
+            connection=connection,
+            remote_tool=remote_tool,
+            arguments=arguments,
+            error_code="session_read_only",
+            result="unavailable",
+        )
+        logger.warning(
+            "Refusing file mutation in a read-only session "
+            "(session=%s run=%s tool=%s)",
+            context.session_id,
+            context.run_id,
+            remote_tool,
+        )
+        return "Error: session_read_only - this session is read-only."
+
     started = time.monotonic()
     try:
         result = await _call()
@@ -925,6 +1098,51 @@ async def _invoke(
                 return (
                     "Error: approval_outside_grant - the delegated agent's "
                     "workspace grant does not allow this tool."
+                )
+            # Issue #711 — a read-only session answers any remaining
+            # approval_required refusal itself and never pauses.  Shell writes
+            # are already refused by the kernel; file mutations were refused
+            # before the helper was called.
+            if context is not None and access == SESSION_ACCESS_READ_ONLY:
+                await _audit_failure(
+                    context=context,
+                    connection=connection,
+                    remote_tool=remote_tool,
+                    arguments=arguments,
+                    error_code="session_read_only",
+                    result="unavailable",
+                )
+                logger.warning(
+                    "Refusing approval-gated action in a read-only session "
+                    "(session=%s run=%s tool=%s)",
+                    context.session_id,
+                    context.run_id,
+                    remote_tool,
+                )
+                return "Error: session_read_only - this session is read-only."
+            # Issue #711 — a session that chose workspace-write or full access
+            # resolves the approval without a human pause.  This reuses the
+            # delegated-grant path: a real approval row is created, approved as
+            # the session user, a single-use token is minted and the action
+            # executes exactly once, audited under the session user.  A
+            # delegated child is never pausable, so it cannot reach this branch
+            # on its persona grant's behalf.
+            if (
+                context is not None
+                and context.pauses_allowed
+                and access_covers_tools(access)
+            ):
+                return await _auto_approve_granted(
+                    context=context,
+                    connection=connection,
+                    container=container,
+                    function_tool=function_tool,
+                    remote_tool=remote_tool,
+                    arguments=arguments,
+                    error_data=parsed[2],
+                    access=access,
+                    grant=GRANT_FULL,
+                    policy_rule="session_access",
                 )
             if context is None or not context.run_id or context.is_temporary or not context.pauses_allowed:
                 await _audit_failure(

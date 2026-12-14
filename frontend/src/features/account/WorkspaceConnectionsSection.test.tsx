@@ -207,6 +207,40 @@ describe("WorkspaceConnectionsSection", () => {
     ).toBeInTheDocument();
   });
 
+  it("submits the maximum session access ceiling", async () => {
+    const user = userEvent.setup();
+    mocks.createWorkspace.mockResolvedValue(
+      connection({ id: "conn-new", max_session_access: "full" }),
+    );
+    mocks.setWorkspaceCredential.mockResolvedValue(credential());
+
+    renderSection();
+    await user.click(
+      (await screen.findAllByRole("button", { name: /Add workspace/i }))[0],
+    );
+
+    await user.type(
+      screen.getByPlaceholderText("e.g. Staging server"),
+      "Limits box",
+    );
+    await user.type(
+      screen.getByPlaceholderText("dev.example.com or 10.0.0.5"),
+      "limits.example.com",
+    );
+    await user.type(screen.getByPlaceholderText("dev"), "dev");
+    await user.type(screen.getByPlaceholderText("/srv/project"), "/srv/limits");
+
+    await user.click(screen.getByLabelText("Maximum session access"));
+    await user.click(await screen.findByTitle("Full access"));
+    await user.click(screen.getByRole("button", { name: "Create workspace" }));
+
+    await waitFor(() =>
+      expect(mocks.createWorkspace).toHaveBeenCalledWith(
+        expect.objectContaining({ max_session_access: "full" }),
+      ),
+    );
+  });
+
   it("generates a key in one click from Add key", async () => {
     const user = userEvent.setup();
     mocks.listWorkspaces.mockResolvedValue({
@@ -287,9 +321,13 @@ describe("WorkspaceConnectionsSection", () => {
       await screen.findByText("The SSH key could not be generated"),
     ).toBeInTheDocument();
     expect(screen.getByText("SSH key — Dev box")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Generate a new key" }),
-    ).toBeEnabled();
+    // The loading icon's leave animation can keep it in the accessible name
+    // for a tick, so match the label rather than the exact accessible name.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /Generate a new key/ }),
+      ).toBeEnabled(),
+    );
     expect(screen.queryByDisplayValue(credential().public_key)).toBeNull();
   });
 

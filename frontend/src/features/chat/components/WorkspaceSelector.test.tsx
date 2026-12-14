@@ -116,6 +116,10 @@ describe("WorkspaceSelector", () => {
     mocks.setSessionWorkspace.mockResolvedValue({
       workspace_connection_id: "conn-1",
       workspace_name: "Dev box",
+      workspace_access: "ask",
+      workspace_path: null,
+      workspace_effective_access: "ask",
+      workspace_max_access: "workspace",
     });
     const onBound = vi.fn();
 
@@ -128,9 +132,103 @@ describe("WorkspaceSelector", () => {
     await waitFor(() =>
       expect(mocks.setSessionWorkspace).toHaveBeenCalledWith(
         "session-1",
-        "conn-1",
+        { workspace_connection_id: "conn-1" },
       ),
     );
     expect(onBound).toHaveBeenCalledWith("conn-1", "Dev box");
+  });
+
+  it("disables access levels above the connection ceiling", async () => {
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection({ max_session_access: "workspace" })],
+      total: 1,
+    });
+
+    renderSelector({
+      workspaceConnectionId: "conn-1",
+      workspaceName: "Dev box",
+      workspaceAccess: "ask",
+      workspaceMaxAccess: "workspace",
+    });
+
+    expect(
+      await screen.findByRole("radio", { name: "Workspace write" }),
+    ).toBeEnabled();
+    expect(screen.getByRole("radio", { name: "Full access" })).toBeDisabled();
+  });
+
+  it("confirms full access once and then saves the session level", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection({ max_session_access: "full" })],
+      total: 1,
+    });
+    mocks.setSessionWorkspace.mockResolvedValue({
+      workspace_connection_id: "conn-1",
+      workspace_name: "Dev box",
+      workspace_access: "full",
+      workspace_path: null,
+      workspace_effective_access: "full",
+      workspace_max_access: "full",
+    });
+
+    renderSelector({
+      workspaceConnectionId: "conn-1",
+      workspaceName: "Dev box",
+      workspaceAccess: "ask",
+      workspaceMaxAccess: "full",
+    });
+
+    await user.click(
+      await screen.findByRole("radio", { name: "Full access" }),
+    );
+    expect(mocks.setSessionWorkspace).not.toHaveBeenCalled();
+    expect(
+      (await screen.findAllByText("Give this session full access?")).length,
+    ).toBeGreaterThan(0);
+    expect(screen.getByText(/dev\.example\.com/)).toBeInTheDocument();
+    expect(screen.getByText("/srv/app")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Allow full access" }),
+    );
+    await waitFor(() =>
+      expect(mocks.setSessionWorkspace).toHaveBeenCalledWith("session-1", {
+        workspace_access: "full",
+      }),
+    );
+  });
+
+  it("persists the session folder", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.setSessionWorkspace.mockResolvedValue({
+      workspace_connection_id: "conn-1",
+      workspace_name: "Dev box",
+      workspace_path: "projects/repo",
+      workspace_access: "ask",
+      workspace_effective_access: "ask",
+      workspace_max_access: "workspace",
+    });
+
+    renderSelector({
+      workspaceConnectionId: "conn-1",
+      workspaceName: "Dev box",
+      workspaceAccess: "ask",
+      workspacePath: null,
+    });
+
+    const folder = await screen.findByLabelText("Session workspace folder");
+    await user.type(folder, "projects/repo");
+    await user.tab();
+
+    await waitFor(() =>
+      expect(mocks.setSessionWorkspace).toHaveBeenCalledWith("session-1", {
+        workspace_path: "projects/repo",
+      }),
+    );
   });
 });

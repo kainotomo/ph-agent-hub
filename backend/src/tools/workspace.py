@@ -21,6 +21,7 @@ import hashlib
 import logging
 import math
 import os
+import posixpath
 import shlex
 import shutil
 import tempfile
@@ -99,14 +100,22 @@ def _write_private_file(path: str, data: bytes) -> None:
         os.close(fd)
 
 
-def state_key(connection_id: str, user_id: str) -> str:
-    """Per-connection *and* per-hub-user state key.
+def state_key(
+    connection_id: str, user_id: str, session_id: str | None = None
+) -> str:
+    """Per-connection, per-hub-user (and, since #711, per-session) state key.
 
     Shared connections use the same remote SSH account, so keying state only
-    by connection id would leak one user's cwd/env to another.
+    by connection id would leak one user's cwd/env to another.  Issue #711
+    adds the session: two sessions of one user can hold a different workspace
+    and a different access level, so they must not share the cwd, the audit
+    log or the replay store.
     """
 
-    return hashlib.sha256(f"{connection_id}:{user_id}".encode("utf-8")).hexdigest()[:16]
+    seed = f"{connection_id}:{user_id}"
+    if session_id:
+        seed = f"{seed}:{session_id}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
 
 
 def build_remote_command(
@@ -119,6 +128,8 @@ def build_remote_command(
     run_id: str | None = None,
     approval_pubkey: str | None = None,
     review_mode: str = "destructive",
+    read_only: bool = False,
+    workspace: str | None = None,
 ) -> str:
     """Build the trusted remote command string (never model input)."""
 
@@ -132,11 +143,39 @@ def build_remote_command(
         f"--hub-protocol {shlex.quote(protocol)} "
         f"--review-mode {shlex.quote(str(review_mode))}"
     )
+    # Issue #711 — additive flags only; the default command line is unchanged.
+    if read_only:
+        command += " --read-only"
+    # Issue #711 — the session directory inside the connection root: the cwd a
+    # reset state starts in and the default path of search and git.
+    if workspace:
+        command += f" --workspace {shlex.quote(str(workspace))}"
     if run_id:
         command += f" --run-id {shlex.quote(str(run_id))}"
     if approval_pubkey:
         command += f" --approval-pubkey {shlex.quote(str(approval_pubkey))}"
     return command
+
+
+def workspace_launch_spec(
+    root_path: str, access: str, workspace_path: str | None
+) -> tuple[str, str | None, bool]:
+    """Return ``(helper_root, helper_workspace, read_only)`` for a launch.
+
+    Issue #711 §2.1 — ``workspace`` (and ``ask`` with a folder) shrinks the
+    helper root to the folder, so safefs, Landlock and the repo-oriented tools
+    all use the same boundary.  ``full`` and ``read_only`` keep the connection
+    root and pass the folder as the starting cwd/default path.
+    """
+
+    helper_root = root_path
+    helper_workspace = None
+    if workspace_path:
+        if access in ("ask", "workspace"):
+            helper_root = posixpath.join(root_path, workspace_path)
+        else:
+            helper_workspace = workspace_path
+    return helper_root, helper_workspace, access == "read_only"
 
 
 def build_ssh_args(
@@ -277,6 +316,7 @@ async def build_workspace_mcp_tool(
     tenant_id: str,
     *,
     user_id: str,
+    session_id: str = "",
     cleanup_clients: list | None = None,
 ) -> list:
     """Build the workspace MCP tool, or return ``[]`` with a logged reason."""
@@ -370,19 +410,45 @@ async def build_workspace_mcp_tool(
             _write_private_file(key_path, key_bytes)
             _write_private_file(known_path, known_hosts.encode("utf-8"))
 
+            run_context = workspace_gate.current_context()
+            # Issue #711 — the access level and session workspace come from the
+            # run context (the runner resolved them for this turn).  The
+            # connection ceiling is applied again here so a stale context can
+            # never widen a connection beyond what its owner granted.
+            from ..services import workspace_service
+
+            requested_access = (
+                run_context.access if run_context is not None else "ask"
+            )
+            access = workspace_service.effective_session_access(
+                requested_access,
+                getattr(connection, "max_session_access", None),
+            )
+            workspace_path = workspace_service.clean_workspace_path(
+                run_context.workspace_path if run_context is not None else None
+            )
+            helper_root, helper_workspace, read_only = workspace_launch_spec(
+                connection.root_path, access, workspace_path
+            )
+            state_session_id = session_id or (
+                run_context.session_id if run_context is not None else None
+            )
+
             remote = build_remote_command(
                 helper_binary,
-                connection.root_path,
+                helper_root,
                 connection.id,
                 protocol,
-                state_key(connection.id, user_id),
-                run_id=(
-                    workspace_gate.current_context().run_id
-                    if workspace_gate.current_context() is not None
-                    else None
+                state_key(
+                    connection.id,
+                    user_id,
+                    state_session_id,
                 ),
+                run_id=(run_context.run_id if run_context is not None else None),
                 approval_pubkey=approval_public,
                 review_mode=review_mode,
+                read_only=read_only,
+                workspace=helper_workspace,
             )
             args = build_ssh_args(
                 key_path=key_path,
@@ -425,6 +491,15 @@ async def build_workspace_mcp_tool(
                 # whether its tools can ever require approval (and therefore
                 # whether a delegated child may hold them).
                 "review_mode": review_mode,
+                # Issue #711 — the session access level the helper was
+                # launched under, and the session workspace it was given.
+                "access": access,
+                "workspace_path": workspace_path,
+                "max_session_access": getattr(
+                    connection, "max_session_access", None
+                ),
+                "shared": workspace_service.is_shared(connection),
+                "helper_root": helper_root,
             }
             mcp_tool._phub_cleanup = cleanup  # type: ignore[attr-defined]
             return [mcp_tool]

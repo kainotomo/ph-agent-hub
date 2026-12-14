@@ -9,7 +9,7 @@ const (
 )
 
 // Version is replaced at build time with -ldflags "-X .../internal/version.Version=…".
-var Version = "0.3.0"
+var Version = "0.4.0"
 
 // String is the first line of --version and of the MCP serverInfo.
 func String() string {

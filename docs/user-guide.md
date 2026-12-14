@@ -427,6 +427,15 @@ The connection is created in **Account Settings → Remote workspaces**.
 5. Use **Disable** to remove access immediately. Live runs are cancelled and no
    new tool can be built until the connection is enabled again.
 
+Each chat also chooses how much of the workspace it may change: **Ask every
+change** (the default, one approval card per gated action), **Read-only**
+(reads and read-only commands work; every write is refused), **Workspace
+write** (writes only inside the optional folder you set relative to the
+workspace root) or **Full access** (writes anywhere inside the workspace
+root, after one confirmation naming the host and root). The chat's access
+level never exceeds the **Maximum session access** the connection owner sets;
+lowering that ceiling downgrades live chats on their next run.
+
 A shared workspace (created by an administrator with the **Share** switch) is
 visible to everyone in the tenant, but **every user still installs their own
 SSH key** — one user's key is never used for another user.

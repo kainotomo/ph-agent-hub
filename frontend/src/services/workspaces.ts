@@ -20,6 +20,8 @@ export interface WorkspaceConnectionData {
   host_key_fingerprint: string | null;
   enabled: boolean;
   review_mode?: "off" | "destructive" | "always";
+  /** Issue #711 — the ceiling this connection puts on a session's access. */
+  max_session_access?: "read_only" | "workspace" | "full";
   shared: boolean;
   can_manage: boolean;
   has_credential: boolean;
@@ -49,6 +51,7 @@ export interface CreateWorkspaceRequest {
   root_path: string;
   host_key_fingerprint?: string | null;
   review_mode?: "off" | "destructive" | "always";
+  max_session_access?: "read_only" | "workspace" | "full";
   shared?: boolean;
 }
 
@@ -62,6 +65,7 @@ export type UpdateWorkspaceRequest = Partial<
     | "root_path"
     | "host_key_fingerprint"
     | "review_mode"
+    | "max_session_access"
   >
 >;
 
@@ -197,17 +201,28 @@ export function deleteWorkspaceCredential(id: string): Promise<void> {
 export interface SessionWorkspaceBinding {
   workspace_connection_id: string | null;
   workspace_name: string | null;
+  // Issue #711 — the session's access level, folder and ceiling.
+  workspace_path?: string | null;
+  workspace_access?: "ask" | "read_only" | "workspace" | "full";
+  workspace_effective_access?: "ask" | "read_only" | "workspace" | "full";
+  workspace_max_access?: "read_only" | "workspace" | "full" | null;
+}
+
+export interface SessionWorkspaceUpdate {
+  workspace_connection_id?: string | null;
+  workspace_path?: string | null;
+  workspace_access?: "ask" | "read_only" | "workspace" | "full";
 }
 
 export function setSessionWorkspace(
   sessionId: string,
-  workspaceConnectionId: string | null,
+  body: SessionWorkspaceUpdate,
 ): Promise<SessionWorkspaceBinding> {
   return api<SessionWorkspaceBinding>(
     `/chat/session/${encodeURIComponent(sessionId)}/workspace`,
     {
       method: "PUT",
-      body: { workspace_connection_id: workspaceConnectionId },
+      body,
     },
   );
 }

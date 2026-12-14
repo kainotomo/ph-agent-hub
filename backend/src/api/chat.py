@@ -130,6 +130,11 @@ class SessionCreate(BaseModel):
     # Issue #692 — optional remote workspace binding selected before the
     # session exists (pending/lazy sessions).
     workspace_connection_id: str | None = None
+    # Issue #711 — the session's workspace access level (ask, read_only,
+    # workspace, full) and the directory inside the connection root it works
+    # in.  Both are optional: omitting them keeps ``ask`` and the root.
+    workspace_access: str | None = None
+    workspace_path: str | None = None
 
 
 class SessionUpdate(BaseModel):
@@ -145,6 +150,9 @@ class SessionUpdate(BaseModel):
     auto_route_enabled: bool | None = None
     auto_select_tools: bool | None = None
     folder_id: str | None = None
+    # Issue #711 — the session's workspace access level and directory.
+    workspace_access: str | None = None
+    workspace_path: str | None = None
 
 
 class BatchDeleteSessionsRequest(BaseModel):
@@ -225,6 +233,12 @@ class SessionResponse(BaseModel):
     # Issue #692 — active remote workspace, if the session is bound to one.
     workspace_connection_id: str | None = None
     workspace_name: str | None = None
+    # Issue #711 — the session's workspace access level and directory, plus
+    # the ceiling the connection puts on them (read-only for the client).
+    workspace_access: str = "ask"
+    workspace_path: str | None = None
+    workspace_max_access: str | None = None
+    workspace_effective_access: str = "ask"
     tags: list[TagResponse] = []
     running: bool = False
     """True when an agent run currently holds a live lease for this session
@@ -538,6 +552,11 @@ async def _lazy_create_session(
     # Issue #526 — validate the target folder before creating the session.
     folder_id = await _resolve_folder_id(db, session_data.folder_id, current_user)
 
+    # Issue #711 — validate the pending session's workspace access level and
+    # directory before the row is created.
+    workspace_access = workspace_service.clean_session_access(session_data.workspace_access)
+    workspace_path = workspace_service.clean_workspace_path(session_data.workspace_path)
+
     # Issue #692 — resolve the pending workspace selection before creation so
     # an inaccessible/disabled/keyless connection fails the first send clearly.
     workspace_connection = None
@@ -549,6 +568,9 @@ async def _lazy_create_session(
             require_enabled=True,
             require_credential=True,
         )
+    _validate_workspace_selection(
+        workspace_access, workspace_path, workspace_connection
+    )
 
     # Resolve active tool IDs (mirrors create_session endpoint logic)
     active_tool_ids = session_data.active_tool_ids
@@ -600,6 +622,9 @@ async def _lazy_create_session(
         workspace_connection_id=(
             workspace_connection.id if workspace_connection is not None else None
         ),
+        # Issue #711 — the session's workspace access level and directory.
+        workspace_access=workspace_access,
+        workspace_path=workspace_path,
     )
 
     # Activate tools for the new session
@@ -617,7 +642,12 @@ async def _lazy_create_session(
     # Issue #692 — bind the workspace and activate its managed tool row.
     if workspace_connection is not None:
         session = await workspace_service.bind_session_workspace(
-            db, current_user, session.id, workspace_connection
+            db,
+            current_user,
+            session.id,
+            workspace_connection,
+            workspace_path=workspace_path,
+            workspace_access=workspace_access,
         )
         workspace_tool_id = await workspace_service.workspace_tool_id(
             db, workspace_connection.id
@@ -677,6 +707,13 @@ def _session_to_dict(
         "folder_id": session.folder_id,
         "workspace_connection_id": session.workspace_connection_id,
         "workspace_name": session.workspace_name,
+        # Issue #711 — the session's workspace access level, directory and the
+        # ceiling the connection applies (resolved again per run by the tool
+        # builder, so a stale value can never widen a connection).
+        "workspace_access": getattr(session, "workspace_access", None) or "ask",
+        "workspace_path": getattr(session, "workspace_path", None),
+        "workspace_max_access": session.workspace_max_access,
+        "workspace_effective_access": session.workspace_effective_access,
         "created_at": session.created_at.isoformat(),
         "updated_at": session.updated_at.isoformat(),
     }
@@ -722,9 +759,55 @@ async def _load_session(
     # Try Redis
     temp = await get_temp_session(session_id)
     if temp is not None:
+        temp.update(await _temp_workspace_access_fields(db, temp))
         return temp
 
     raise NotFoundError("Session not found")
+
+
+async def _temp_workspace_access_fields(
+    db: AsyncSession, data: dict[str, Any]
+) -> dict[str, Any]:
+    """Resolve a temporary session's workspace ceiling at read time."""
+
+    access = workspace_service.normalise_session_access(
+        data.get("workspace_access")
+    )
+    connection_id = data.get("workspace_connection_id")
+    connection = (
+        await db.get(WorkspaceConnection, connection_id)
+        if connection_id
+        else None
+    )
+    max_access = connection.max_session_access if connection is not None else None
+    return {
+        "workspace_access": access,
+        "workspace_path": data.get("workspace_path"),
+        "workspace_max_access": max_access,
+        "workspace_effective_access": (
+            workspace_service.effective_session_access(access, max_access)
+            if connection is not None
+            else "ask"
+        ),
+    }
+
+
+def _validate_workspace_selection(
+    workspace_access: str,
+    workspace_path: str | None,
+    connection: WorkspaceConnection | None,
+) -> None:
+    """Issue #711 — a level or folder requires a workspace inside its ceiling."""
+
+    if connection is None:
+        if workspace_access != "ask" or workspace_path is not None:
+            raise ValidationError(
+                "Bind a workspace before choosing its access level or folder",
+                extra={"code": "no_workspace_bound"},
+                status_code=400,
+            )
+        return
+    workspace_service.assert_access_within_cap(workspace_access, connection)
 
 
 async def _valid_pending_tool_accounts(
@@ -1050,6 +1133,11 @@ async def create_session(
             "Folders are not supported for temporary sessions"
         )
 
+    # Issue #711 — validate the session's workspace access level and directory
+    # before anything is created.  Omitted values keep ``ask`` and the root.
+    workspace_access = workspace_service.clean_session_access(body.workspace_access)
+    workspace_path = workspace_service.clean_workspace_path(body.workspace_path)
+
     # Issue #692 — resolve the selected workspace before creating the session.
     workspace_connection = None
     if body.workspace_connection_id:
@@ -1060,6 +1148,9 @@ async def create_session(
             require_enabled=True,
             require_credential=True,
         )
+    _validate_workspace_selection(
+        workspace_access, workspace_path, workspace_connection
+    )
 
     # Resolve active tool IDs: explicit list > always-on + skill tools > empty
     active_tool_ids = body.active_tool_ids
@@ -1124,6 +1215,10 @@ async def create_session(
             "workspace_name": (
                 workspace_connection.name if workspace_connection is not None else None
             ),
+            # Issue #711 — the session's own workspace access level and the
+            # directory inside the connection root it works in.
+            "workspace_access": workspace_access,
+            "workspace_path": workspace_path,
             # Issue #687 — account bindings for personal tools (email,
             # calendar, tasks) buffered by the drawer before creation.
             "tool_accounts": await _valid_pending_tool_accounts(
@@ -1158,6 +1253,21 @@ async def create_session(
             "workspace_name": (
                 workspace_connection.name if workspace_connection is not None else None
             ),
+            # Issue #711 — the session's workspace access level and directory.
+            "workspace_access": workspace_access,
+            "workspace_path": workspace_path,
+            "workspace_max_access": (
+                workspace_connection.max_session_access
+                if workspace_connection is not None
+                else None
+            ),
+            "workspace_effective_access": (
+                workspace_service.effective_session_access(
+                    workspace_access, workspace_connection.max_session_access
+                )
+                if workspace_connection is not None
+                else "ask"
+            ),
             "created_at": datetime.now(timezone.utc),
             "updated_at": datetime.now(timezone.utc),
         }
@@ -1182,6 +1292,9 @@ async def create_session(
             workspace_connection_id=(
                 workspace_connection.id if workspace_connection is not None else None
             ),
+            # Issue #711 — the session's workspace access level and directory.
+            workspace_access=workspace_access,
+            workspace_path=workspace_path,
         )
 
         # Auto-activate always-on tools for permanent session
@@ -1203,7 +1316,12 @@ async def create_session(
         # Issue #692 — bind the workspace and activate its managed tool row.
         if workspace_connection is not None:
             session = await workspace_service.bind_session_workspace(
-                db, current_user, session.id, workspace_connection
+                db,
+                current_user,
+                session.id,
+                workspace_connection,
+                workspace_path=workspace_path,
+                workspace_access=workspace_access,
             )
             # Keep the loaded relationship so the response can expose the name
             # without an async lazy load.
@@ -1388,6 +1506,11 @@ async def get_session(
         "folder_id": data.get("folder_id"),
         "workspace_connection_id": data.get("workspace_connection_id"),
         "workspace_name": data.get("workspace_name"),
+        # Issue #711 — the session's own workspace access level and directory.
+        "workspace_access": data.get("workspace_access") or "ask",
+        "workspace_path": data.get("workspace_path"),
+        "workspace_max_access": data.get("workspace_max_access"),
+        "workspace_effective_access": data.get("workspace_effective_access") or "ask",
         "running": lease is not None,
         "run_id": lease.run_id if lease is not None else None,
         "created_at": _parse_datetime(data.get("created_at")),
@@ -1423,6 +1546,59 @@ async def update_session(
     old_skill_id = data.get("selected_skill_id")
     skill_changed = "selected_skill_id" in update_fields
     new_skill_id = update_fields.get("selected_skill_id") if skill_changed else None
+
+    # Issue #711 — the session's workspace access level and directory.  A
+    # change is security-relevant, so the validated fields are audited once the
+    # row is actually written.
+    if "workspace_access" in update_fields:
+        update_fields["workspace_access"] = workspace_service.clean_session_access(
+            update_fields["workspace_access"]
+        )
+    if "workspace_path" in update_fields:
+        update_fields["workspace_path"] = workspace_service.clean_workspace_path(
+            update_fields["workspace_path"]
+        )
+    if "workspace_access" in update_fields or "workspace_path" in update_fields:
+        connection_id = data.get("workspace_connection_id")
+        connection = (
+            await db.get(WorkspaceConnection, connection_id)
+            if connection_id
+            else None
+        )
+        if connection is None:
+            raise ValidationError(
+                "Bind a workspace before choosing its access level or folder",
+                extra={"code": "no_workspace_bound"},
+                status_code=400,
+            )
+        if "workspace_access" in update_fields:
+            workspace_service.assert_access_within_cap(
+                update_fields["workspace_access"], connection
+            )
+
+    async def _audit_workspace_access_change() -> None:
+        changes = {
+            field: {
+                "old_value": data.get(field),
+                "new_value": update_fields[field],
+            }
+            for field in ("workspace_access", "workspace_path")
+            if field in update_fields and update_fields[field] != data.get(field)
+        }
+        if not changes:
+            return
+        try:
+            await audit_service.write_audit_log(
+                db=db,
+                actor=current_user,
+                action="session.workspace_access_changed",
+                target_type="session",
+                target_id=session_id,
+                payload=changes,
+                tenant_id=current_user.tenant_id,
+            )
+        except Exception:
+            logger.warning("Failed to write audit log for workspace access change")
 
     if is_temp:
         # Capture old values before mutation (for audit)
@@ -1474,6 +1650,7 @@ async def update_session(
             data["active_tool_ids"] = list((current_active - to_remove) | to_add)
 
         await store_temp_session(session_id, data)
+        await _audit_workspace_access_change()
 
         # Audit: auto_select_tools change
         if "auto_select_tools" in update_fields:
@@ -1496,6 +1673,7 @@ async def update_session(
                 except Exception:
                     logger.warning("Failed to write audit log for auto_select_tools change")
 
+        workspace_fields = await _temp_workspace_access_fields(db, data)
         return {
             "id": data["id"],
             "tenant_id": data["tenant_id"],
@@ -1515,6 +1693,14 @@ async def update_session(
             "folder_id": data.get("folder_id"),
             "workspace_connection_id": data.get("workspace_connection_id"),
             "workspace_name": data.get("workspace_name"),
+            # Issue #711 — the session's own workspace access level and the
+            # directory inside the connection root it works in.
+            "workspace_access": workspace_fields["workspace_access"],
+            "workspace_path": workspace_fields["workspace_path"],
+            "workspace_max_access": workspace_fields["workspace_max_access"],
+            "workspace_effective_access": workspace_fields[
+                "workspace_effective_access"
+            ],
             "created_at": _parse_datetime(data.get("created_at")),
             "updated_at": datetime.now(timezone.utc),
         }
@@ -1524,6 +1710,7 @@ async def update_session(
             session_id=session_id,
             **update_fields,
         )
+        await _audit_workspace_access_change()
 
         if skill_changed:
             always_on_ids: list[str] = []
@@ -2496,6 +2683,15 @@ async def decide_session_approval(
             token_expires_at=minted.expires_at,
         )
         grant = workspace_approvals.to_resume_grant(decided, token=minted.token)
+        grant["connection"] = {
+            **(grant.get("connection") or {}),
+            "access": data.get("workspace_effective_access")
+            or workspace_service.effective_session_access(
+                data.get("workspace_access"),
+                connection.max_session_access,
+            ),
+            "workspace_path": data.get("workspace_path"),
+        }
 
         message_id = str(uuid.uuid4())
         bridge = StreamBridge(session_id=session_id, run_id=lease.run_id)
@@ -6281,12 +6477,18 @@ async def remove_session_tool(
 
 
 class SessionWorkspaceUpdate(BaseModel):
-    workspace_connection_id: str | None
+    workspace_connection_id: str | None = None
+    workspace_path: str | None = None
+    workspace_access: str | None = None
 
 
 class SessionWorkspaceResponse(BaseModel):
     workspace_connection_id: str | None
     workspace_name: str | None
+    workspace_path: str | None = None
+    workspace_access: str = "ask"
+    workspace_effective_access: str = "ask"
+    workspace_max_access: str | None = None
 
 
 async def _audit_session_workspace(
@@ -6296,6 +6498,8 @@ async def _audit_session_workspace(
     action: str,
     connection_id: str | None,
     connection_name: str | None,
+    workspace_path: str | None = None,
+    workspace_access: str | None = None,
     request: Request | None = None,
 ) -> None:
     try:
@@ -6309,6 +6513,8 @@ async def _audit_session_workspace(
             payload={
                 "workspace_connection_id": connection_id,
                 "workspace_name": connection_name,
+                "workspace_path": workspace_path,
+                "workspace_access": workspace_access,
             },
             ip_address=(
                 request.client.host
@@ -6335,23 +6541,34 @@ async def set_session_workspace(
 
     ``{"workspace_connection_id": null}`` clears the binding.  A live run
     blocks the change (409); the user must stop the run first.  Temporary
-    sessions keep the binding in their Redis blob.
+    sessions keep the binding in their Redis blob.  The body is partial:
+    omitting ``workspace_connection_id`` updates only the access level and/or
+    folder of the existing binding.
     """
     data = await _load_session(db, session_id)
     await _require_session_owner(data, current_user)
     is_temp = data.get("is_temporary", False)
+    fields = body.model_fields_set
+    if not fields:
+        raise ValidationError("No workspace change was supplied")
+    old_id = data.get("workspace_connection_id")
+    old_name = data.get("workspace_name")
+    old_path = data.get("workspace_path")
+    old_access = data.get("workspace_access") or "ask"
+
+    lease = await get_run(session_id)
+    if lease is not None:
+        raise ConflictError(
+            "Cannot change the workspace while this conversation is running",
+            extra={"code": "session_running", "run_id": lease.run_id},
+        )
 
     # ---- Clear the binding ------------------------------------------------
-    if body.workspace_connection_id is None:
+    if (
+        "workspace_connection_id" in fields
+        and body.workspace_connection_id is None
+    ):
         if is_temp:
-            lease = await get_run(session_id)
-            if lease is not None:
-                raise ConflictError(
-                    "Cannot change the workspace while this conversation is running",
-                    extra={"code": "session_running", "run_id": lease.run_id},
-                )
-            old_id = data.get("workspace_connection_id")
-            old_name = data.get("workspace_name")
             old_tool_id = (
                 await workspace_service.workspace_tool_id(db, old_id)
                 if old_id
@@ -6359,6 +6576,8 @@ async def set_session_workspace(
             )
             data["workspace_connection_id"] = None
             data["workspace_name"] = None
+            data["workspace_path"] = None
+            data["workspace_access"] = "ask"
             if old_tool_id:
                 data["active_tool_ids"] = [
                     tid
@@ -6367,8 +6586,6 @@ async def set_session_workspace(
                 ]
             await store_temp_session(session_id, data)
         else:
-            old_id = data.get("workspace_connection_id")
-            old_name = data.get("workspace_name")
             await workspace_service.unbind_session_workspace(
                 db, current_user, session_id
             )
@@ -6379,31 +6596,67 @@ async def set_session_workspace(
             "workspace.session_unbound",
             old_id,
             old_name,
-            request,
+            workspace_path=None,
+            workspace_access="ask",
+            request=request,
         )
         return SessionWorkspaceResponse(
-            workspace_connection_id=None, workspace_name=None
+            workspace_connection_id=None,
+            workspace_name=None,
+            workspace_path=None,
+            workspace_access="ask",
+            workspace_effective_access="ask",
+            workspace_max_access=None,
         )
 
-    # ---- Set/replace the binding -----------------------------------------
-    connection = await workspace_service.get_accessible_connection(
-        db,
-        current_user,
-        body.workspace_connection_id,
-        require_enabled=True,
-        require_credential=True,
-    )
+    # ---- Set/replace the binding, or update the existing one --------------
+    if "workspace_connection_id" in fields:
+        connection = await workspace_service.get_accessible_connection(
+            db,
+            current_user,
+            body.workspace_connection_id,
+            require_enabled=True,
+            require_credential=True,
+        )
+        same_connection = old_id == connection.id
+        base_path = old_path if same_connection else None
+        base_access = old_access if same_connection else "ask"
+        final_path = (
+            body.workspace_path if "workspace_path" in fields else base_path
+        )
+        final_access = (
+            body.workspace_access if "workspace_access" in fields else base_access
+        )
+        action = "workspace.session_bound"
+    else:
+        if not old_id:
+            raise ValidationError(
+                "Bind a workspace before choosing its access level or folder",
+                extra={"code": "no_workspace_bound"},
+                status_code=400,
+            )
+        connection = await workspace_service.get_accessible_connection(
+            db, current_user, old_id
+        )
+        final_path = (
+            body.workspace_path if "workspace_path" in fields else old_path
+        )
+        final_access = (
+            body.workspace_access if "workspace_access" in fields else old_access
+        )
+        action = "workspace.session_access_updated"
+
+    access = workspace_service.clean_session_access(final_access)
+    path = workspace_service.clean_workspace_path(final_path)
+    if "workspace_access" in fields:
+        workspace_service.assert_access_within_cap(access, connection)
 
     if is_temp:
-        lease = await get_run(session_id)
-        if lease is not None:
-            raise ConflictError(
-                "Cannot change the workspace while this conversation is running",
-                extra={"code": "session_running", "run_id": lease.run_id},
+        old_id_now = data.get("workspace_connection_id")
+        if old_id_now and old_id_now != connection.id:
+            old_tool_id = await workspace_service.workspace_tool_id(
+                db, old_id_now
             )
-        old_id = data.get("workspace_connection_id")
-        if old_id and old_id != connection.id:
-            old_tool_id = await workspace_service.workspace_tool_id(db, old_id)
             if old_tool_id:
                 data["active_tool_ids"] = [
                     tid
@@ -6417,25 +6670,44 @@ async def set_session_workspace(
         data["active_tool_ids"] = active_tool_ids
         data["workspace_connection_id"] = connection.id
         data["workspace_name"] = connection.name
+        data["workspace_path"] = path
+        data["workspace_access"] = access
         await store_temp_session(session_id, data)
         await db.commit()
     else:
+        bind_kwargs: dict[str, Any] = {}
+        if "workspace_path" in fields:
+            bind_kwargs["workspace_path"] = path
+        if "workspace_access" in fields:
+            bind_kwargs["workspace_access"] = access
         await workspace_service.bind_session_workspace(
-            db, current_user, session_id, connection
+            db,
+            current_user,
+            session_id,
+            connection,
+            **bind_kwargs,
         )
 
     await _audit_session_workspace(
         db,
         current_user,
         session_id,
-        "workspace.session_bound",
+        action,
         connection.id,
         connection.name,
-        request,
+        workspace_path=path,
+        workspace_access=access,
+        request=request,
     )
     return SessionWorkspaceResponse(
         workspace_connection_id=connection.id,
         workspace_name=connection.name,
+        workspace_path=path,
+        workspace_access=access,
+        workspace_effective_access=workspace_service.effective_session_access(
+            access, connection.max_session_access
+        ),
+        workspace_max_access=connection.max_session_access,
     )
 
 
@@ -6715,4 +6987,3 @@ def _parse_datetime(val: Any) -> datetime:
     except (ValueError, TypeError):
         logger.warning("_parse_datetime failed to parse '%s', using current time", val)
         return datetime.now(timezone.utc)
-

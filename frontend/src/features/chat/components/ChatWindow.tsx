@@ -75,6 +75,20 @@ const { useBreakpoint } = Grid;
 // Draft persistence helpers
 // ---------------------------------------------------------------------------
 
+// Issue #711 — short labels for the session workspace access level shown in
+// the header chip.  ``ask`` is the default behaviour and shows no chip.
+const WORKSPACE_ACCESS_LABELS: Record<string, string> = {
+  read_only: "read only",
+  workspace: "write in workspace",
+  full: "write in root",
+};
+
+const WORKSPACE_ACCESS_COLORS: Record<string, string> = {
+  read_only: "default",
+  workspace: "geekblue",
+  full: "volcano",
+};
+
 const DRAFT_PREFIX = "chat-draft:";
 const FILES_PREFIX = "chat-files:";
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -194,6 +208,12 @@ interface ChatWindowProps {
   /** Issue #692 — active remote workspace of a persisted session. */
   workspaceConnectionId?: string | null;
   workspaceName?: string | null;
+  /** Issue #711 — the session's workspace access level, its directory inside
+   * the connection root, and the ceiling the connection allows. */
+  workspaceAccess?: string | null;
+  workspacePath?: string | null;
+  workspaceMaxAccess?: string | null;
+  workspaceEffectiveAccess?: string | null;
   onSessionUpdate?: (data: Record<string, unknown>) => void;
   /** Issue #573 — controlled chat-options drawer.  ChatPage owns the state so
    * the mobile trigger can live in the page header row. */
@@ -223,6 +243,10 @@ export const ChatWindow = React.memo(function ChatWindow({
   folderId,
   workspaceConnectionId = null,
   workspaceName = null,
+  workspaceAccess = null,
+  workspacePath = null,
+  workspaceMaxAccess = null,
+  workspaceEffectiveAccess = null,
   onSessionUpdate,
   settingsOpen: settingsOpenProp,
   onSettingsOpenChange,
@@ -335,10 +359,27 @@ export const ChatWindow = React.memo(function ChatWindow({
   const [pendWorkspaceName, setPendWorkspaceName] = useState<string | null>(
     null,
   );
+  // Issue #711 — the session access level and directory chosen before the
+  // session exists.  ``null`` means the defaults (``ask``, the root).
+  const [pendWorkspaceAccess, setPendWorkspaceAccess] = useState<string | null>(
+    null,
+  );
+  const [pendWorkspacePath, setPendWorkspacePath] = useState<string | null>(
+    null,
+  );
   const [pendingFlag, setPendingFlag] = useState(isPending);
   // Issue #692 — the badge reflects the buffered pick for a pending session
   // and the persisted session payload otherwise.
   const activeWorkspaceName = pendingFlag ? pendWorkspaceName : workspaceName;
+  // Issue #711 — the access level shown in the toolbar chip.
+  const activeWorkspaceAccess = pendingFlag
+    ? (pendWorkspaceAccess ?? "ask")
+    : (workspaceEffectiveAccess ?? workspaceAccess ?? "ask");
+  const activeWorkspaceAccessLabel =
+    activeWorkspaceAccess === "ask"
+      ? null
+      : (WORKSPACE_ACCESS_LABELS[activeWorkspaceAccess] ??
+        activeWorkspaceAccess);
 
   // Sync pendingFlag with isPending on every change.
   // When navigating from an existing session to a new one (React Router
@@ -1802,6 +1843,9 @@ export const ChatWindow = React.memo(function ChatWindow({
             Object.keys(pendToolAccounts).length > 0 ? pendToolAccounts : null,
           // Issue #692 — workspace picked before the session exists.
           workspace_connection_id: pendWorkspaceId,
+          // Issue #711 — the session's workspace access level and directory.
+          workspace_access: pendWorkspaceAccess,
+          workspace_path: pendWorkspacePath,
           // Issue #526 — file the lazily-created session into the folder the
           // user started it from.  undefined (no folder pick) becomes null,
           // which means "Unfiled".
@@ -1930,7 +1974,7 @@ export const ChatWindow = React.memo(function ChatWindow({
         },
       );
     }
-  }, [inputValue, streaming, sessionId, startStream, queryClient, pendingFiles, editingMsgId, pendingFlag, folderId, pendModelId, pendTemplateId, pendSkillId, pendAutoRoute, pendAutoSelectTools, pendActiveToolIds, pendToolAccounts, pendWorkspaceId, thinkingEnabled, reasoningEffort, sessionTemperature, isAutopilotMode, setAutopilotState, beginRun, dispatchRunState, addStreamingSession]);
+  }, [inputValue, streaming, sessionId, startStream, queryClient, pendingFiles, editingMsgId, pendingFlag, folderId, pendModelId, pendTemplateId, pendSkillId, pendAutoRoute, pendAutoSelectTools, pendActiveToolIds, pendToolAccounts, pendWorkspaceId, pendWorkspaceAccess, pendWorkspacePath, thinkingEnabled, reasoningEffort, sessionTemperature, isAutopilotMode, setAutopilotState, beginRun, dispatchRunState, addStreamingSession]);
 
   /**
    * Issue #609 — retry the last submitted turn after a failed/lost run.
@@ -2580,6 +2624,11 @@ export const ChatWindow = React.memo(function ChatWindow({
                 {activeWorkspaceName}
               </Tag>
             )}
+            {activeWorkspaceName && activeWorkspaceAccessLabel && (
+              <Tag color={WORKSPACE_ACCESS_COLORS[activeWorkspaceAccess] ?? "default"}>
+                {activeWorkspaceAccessLabel}
+              </Tag>
+            )}
           </div>
         ) : null
       ) : (
@@ -2603,6 +2652,11 @@ export const ChatWindow = React.memo(function ChatWindow({
           {activeWorkspaceName && (
             <Tag color="geekblue" icon={<CloudServerOutlined />}>
               {activeWorkspaceName}
+            </Tag>
+          )}
+          {activeWorkspaceName && activeWorkspaceAccessLabel && (
+            <Tag color={WORKSPACE_ACCESS_COLORS[activeWorkspaceAccess] ?? "default"}>
+              {activeWorkspaceAccessLabel}
             </Tag>
           )}
           <ModelSelector
@@ -2636,8 +2690,23 @@ export const ChatWindow = React.memo(function ChatWindow({
             isPending={pendingFlag}
             workspaceConnectionId={workspaceConnectionId}
             workspaceName={workspaceName}
+            workspaceAccess={workspaceAccess}
+            workspacePath={workspacePath}
+            workspaceMaxAccess={workspaceMaxAccess}
             pendingWorkspaceId={pendWorkspaceId}
+            pendingWorkspaceAccess={pendWorkspaceAccess}
+            pendingWorkspacePath={pendWorkspacePath}
+            onPendingWorkspaceAccessChange={(access) =>
+              setPendWorkspaceAccess(access)
+            }
+            onPendingWorkspacePathChange={(path) =>
+              setPendWorkspacePath(path)
+            }
             onPendingWorkspaceChange={(id, name) => {
+              if (id !== pendWorkspaceId) {
+                setPendWorkspaceAccess(null);
+                setPendWorkspacePath(null);
+              }
               setPendWorkspaceId(id);
               setPendWorkspaceName(name);
             }}
@@ -2729,8 +2798,23 @@ export const ChatWindow = React.memo(function ChatWindow({
             isPending={pendingFlag}
             workspaceConnectionId={workspaceConnectionId}
             workspaceName={workspaceName}
+            workspaceAccess={workspaceAccess}
+            workspacePath={workspacePath}
+            workspaceMaxAccess={workspaceMaxAccess}
             pendingWorkspaceId={pendWorkspaceId}
+            pendingWorkspaceAccess={pendWorkspaceAccess}
+            pendingWorkspacePath={pendWorkspacePath}
+            onPendingWorkspaceAccessChange={(access) =>
+              setPendWorkspaceAccess(access)
+            }
+            onPendingWorkspacePathChange={(path) =>
+              setPendWorkspacePath(path)
+            }
             onPendingWorkspaceChange={(id, name) => {
+              if (id !== pendWorkspaceId) {
+                setPendWorkspaceAccess(null);
+                setPendWorkspacePath(null);
+              }
               setPendWorkspaceId(id);
               setPendWorkspaceName(name);
             }}

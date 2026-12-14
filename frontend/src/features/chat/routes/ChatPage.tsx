@@ -213,6 +213,12 @@ export function ChatPage() {
             autoSelectTools={session?.auto_select_tools ?? true}
             workspaceConnectionId={session?.workspace_connection_id ?? undefined}
             workspaceName={session?.workspace_name ?? undefined}
+            workspaceAccess={session?.workspace_access ?? null}
+            workspacePath={session?.workspace_path ?? null}
+            workspaceMaxAccess={session?.workspace_max_access ?? null}
+            workspaceEffectiveAccess={
+              session?.workspace_effective_access ?? null
+            }
             onSessionUpdate={handleSessionUpdate}
             settingsOpen={settingsOpen}
             onSettingsOpenChange={setSettingsOpen}

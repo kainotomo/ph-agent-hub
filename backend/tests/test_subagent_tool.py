@@ -72,25 +72,129 @@ def test_child_pool_excludes_delegate_denied_and_approval():
         _member("needs_approval", approval_mode="always_require"),
         _member("keep_b"),
     ]
-    child, omitted = _build_child_pool(pool, ["denied_one"])
-    assert [t.name for t in child] == ["keep_a", "keep_b"]
-    assert omitted == ["denied_one", "needs_approval"]
+    selection = _build_child_pool(pool, ["denied_one"])
+    assert [t.name for t in selection.tools] == ["keep_a", "keep_b"]
+    assert selection.omitted == ["denied_one", "needs_approval"]
+    assert selection.approval_withheld == ["needs_approval"]
 
 
 def test_child_pool_unknown_deny_is_noop():
-    child, omitted = _build_child_pool([_member("keep_a")], ["not_present"])
-    assert [t.name for t in child] == ["keep_a"]
-    assert omitted == []
+    selection = _build_child_pool([_member("keep_a")], ["not_present"])
+    assert [t.name for t in selection.tools] == ["keep_a"]
+    assert selection.omitted == []
 
 
 def test_child_pool_ignores_non_string_deny():
-    child, omitted = _build_child_pool([_member("keep_a")], [123, None, "keep_a"])
-    assert child == []
-    assert omitted == ["keep_a"]
+    selection = _build_child_pool([_member("keep_a")], [123, None, "keep_a"])
+    assert selection.tools == []
+    assert selection.omitted == ["keep_a"]
 
 
 def test_child_pool_empty_pool():
-    assert _build_child_pool([], None) == ([], [])
+    selection = _build_child_pool([], None)
+    assert selection.tools == []
+    assert selection.omitted == []
+
+
+def _workspace_container(functions, name="workspace_conn1"):
+    return SimpleNamespace(
+        name=name,
+        _phub_workspace_connection_id="conn-1",
+        _phub_workspace_meta={"id": "conn-1", "review_mode": "destructive"},
+        _functions=list(functions),
+    )
+
+
+def _remote_fn(remote, *, capable=True, approval_mode="never_require"):
+    fn = SimpleNamespace(
+        name=f"workspace_{remote}",
+        approval_mode=approval_mode,
+        additional_properties={"_mcp_remote_name": remote},
+    )
+    if capable:
+        fn._phub_workspace_gate = True
+        fn._phub_approval_capable = True
+    return fn
+
+
+def _workspace_pool():
+    return [
+        _workspace_container(
+            [
+                _remote_fn("read_file", capable=False),
+                _remote_fn("write_file"),
+                _remote_fn("exec"),
+            ]
+        )
+    ]
+
+
+def test_workspace_container_is_expanded_and_gated_tools_withheld_for_grant_off():
+    selection = _build_child_pool(_workspace_pool(), None, "off")
+    assert [t.name for t in selection.tools] == ["workspace_read_file"]
+    assert selection.omitted == ["workspace_write_file", "workspace_exec"]
+    assert selection.approval_withheld == ["workspace_write_file", "workspace_exec"]
+
+
+def test_workspace_grant_write_keeps_writes_withholds_shell():
+    selection = _build_child_pool(_workspace_pool(), None, "write")
+    assert [t.name for t in selection.tools] == [
+        "workspace_read_file",
+        "workspace_write_file",
+    ]
+    assert selection.approval_withheld == ["workspace_exec"]
+
+
+def test_workspace_grant_full_keeps_every_gated_tool():
+    selection = _build_child_pool(_workspace_pool(), None, "full")
+    assert [t.name for t in selection.tools] == [
+        "workspace_read_file",
+        "workspace_write_file",
+        "workspace_exec",
+    ]
+    assert selection.approval_withheld == []
+
+
+def test_workspace_review_off_keeps_tools_even_with_grant_off():
+    pool = [
+        _workspace_container(
+            [
+                _remote_fn("read_file", capable=False),
+                _remote_fn("write_file", capable=False),
+                _remote_fn("exec", capable=False),
+            ]
+        )
+    ]
+    selection = _build_child_pool(pool, None, "off")
+    assert [t.name for t in selection.tools] == [
+        "workspace_read_file",
+        "workspace_write_file",
+        "workspace_exec",
+    ]
+    assert selection.approval_withheld == []
+
+
+def test_workspace_container_deny_removes_whole_connection():
+    selection = _build_child_pool(_workspace_pool(), ["workspace_conn1"], "full")
+    assert selection.tools == []
+    assert selection.omitted == ["workspace_conn1"]
+
+
+def test_workspace_function_deny_is_honoured():
+    selection = _build_child_pool(_workspace_pool(), ["workspace_write_file"], "full")
+    assert [t.name for t in selection.tools] == ["workspace_read_file", "workspace_exec"]
+    assert "workspace_write_file" in selection.omitted
+    assert "workspace_write_file" not in selection.approval_withheld
+
+
+def test_unconnected_workspace_container_passes_through():
+    container = SimpleNamespace(
+        name="workspace_conn1",
+        _phub_workspace_connection_id="conn-1",
+        _functions=[],
+    )
+    selection = _build_child_pool([container], None, "off")
+    assert selection.tools == [container]
 
 
 def test_build_delegate_returns_marked_function_tool():

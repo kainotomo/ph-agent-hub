@@ -54,6 +54,16 @@ WRITE_TOOLS = frozenset({"write_file", "edit_file", "delete_file"})
 #: Helper tools the model must never see.  The hub calls apply_plan itself.
 INTERNAL_WORKSPACE_TOOLS = frozenset({"apply_plan"})
 
+#: Issue #706 — a delegated sub-agent may run under a standing ``grant``
+#: configured on its persona.  The grant decides which approval-gated
+#: workspace tools it may execute; covered calls are resolved by the hub
+#: (an approved ``chat_run_approvals`` row + audit) instead of pausing the
+#: run, which a child stream can never do.
+GRANT_OFF = "off"
+GRANT_WRITE = "write"
+GRANT_FULL = "full"
+GRANT_VALUES = (GRANT_OFF, GRANT_WRITE, GRANT_FULL)
+
 _APPROVAL_STATE_KEY = "phub_approval_id"
 
 _EXEC_HEADER_RE = re.compile(
@@ -89,6 +99,8 @@ class WorkspaceRunContext:
     user_message: str
     pending: dict[str, Any] | None = None
     pauses_allowed: bool = True
+    #: Issue #706 — standing grant carried by a delegated child run.
+    grant: str = GRANT_OFF
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -123,6 +135,38 @@ def reset_run_context(token: contextvars.Token) -> None:
     except (ValueError, RuntimeError):
         # A reset in a different context is harmless for a finished run.
         pass
+
+
+def begin_child_run(grant: str = GRANT_OFF) -> contextvars.Token | None:
+    """Give a delegated child run its own non-pausable workspace context.
+
+    The child inherits the parent's run/session/actor identity so audit rows
+    and approval tokens stay attributed to the same run, but it can never
+    pause and it carries its persona's standing ``grant``.  Returns ``None``
+    when no parent context exists (tool used outside a run, unit tests).
+    """
+
+    parent = _current_context.get()
+    if parent is None:
+        return None
+    child = WorkspaceRunContext(
+        run_id=parent.run_id,
+        session_id=parent.session_id,
+        user_id=parent.user_id,
+        tenant_id=parent.tenant_id,
+        is_temporary=parent.is_temporary,
+        user_message=parent.user_message,
+        pauses_allowed=False,
+        grant=normalise_grant(grant),
+    )
+    return _current_context.set(child)
+
+
+def end_child_run(token: contextvars.Token | None) -> None:
+    """Restore the parent's workspace context after a child run."""
+
+    if token is not None:
+        reset_run_context(token)
 
 
 def current_context() -> WorkspaceRunContext | None:
@@ -214,13 +258,35 @@ def _connection_meta(mcp_tool: Any) -> dict[str, Any]:
     return {"id": connection_id, "name": getattr(mcp_tool, "name", None)}
 
 
-def _remote_tool_name(function_tool: Any) -> str:
+def remote_tool_name(function_tool: Any) -> str:
     properties = getattr(function_tool, "additional_properties", None) or {}
     remote = properties.get("_mcp_remote_name")
     if isinstance(remote, str) and remote:
         return remote
     name = str(getattr(function_tool, "name", "") or "")
     return name[len("workspace_"):] if name.startswith("workspace_") else name
+
+
+def normalise_grant(value: Any) -> str:
+    """Return a known grant value, defaulting to ``off``."""
+
+    text = str(value or GRANT_OFF)
+    return text if text in GRANT_VALUES else GRANT_OFF
+
+
+def grant_covers(remote_tool: str, grant: str | None) -> bool:
+    """Return whether *grant* permits *remote_tool* without a human pause.
+
+    ``write`` covers the file-mutation tools; ``full`` additionally covers the
+    shell tools.  Tools the gate does not govern are always allowed.
+    """
+
+    value = normalise_grant(grant)
+    if remote_tool in WRITE_TOOLS:
+        return value in (GRANT_WRITE, GRANT_FULL)
+    if remote_tool in EXEC_TOOLS:
+        return value == GRANT_FULL
+    return True
 
 
 def _header_metadata(remote_tool: str, text: str) -> dict[str, Any]:
@@ -286,7 +352,7 @@ def install_workspace_gate(mcp_tool: Any) -> int:
         hidden = [
             fn
             for fn in functions
-            if _remote_tool_name(fn) in INTERNAL_WORKSPACE_TOOLS
+            if remote_tool_name(fn) in INTERNAL_WORKSPACE_TOOLS
         ]
         for fn in hidden:
             functions.remove(fn)
@@ -300,7 +366,7 @@ def install_workspace_gate(mcp_tool: Any) -> int:
     wrapped = 0
     connection = _connection_meta(mcp_tool)
     for function_tool in list(getattr(mcp_tool, "_functions", None) or []):
-        remote_tool = _remote_tool_name(function_tool)
+        remote_tool = remote_tool_name(function_tool)
         if remote_tool not in GATED_REMOTE_TOOLS:
             continue
         if getattr(function_tool, "_phub_workspace_gate", False):
@@ -315,6 +381,7 @@ def install_workspace_gate(mcp_tool: Any) -> int:
             _function_tool: Any = function_tool,
             _remote_tool: str = remote_tool,
             _connection: dict[str, Any] = connection,
+            _container: Any = mcp_tool,
             **kwargs: Any,
         ) -> Any:
             return await _invoke(
@@ -322,6 +389,7 @@ def install_workspace_gate(mcp_tool: Any) -> int:
                 function_tool=_function_tool,
                 connection=_connection,
                 remote_tool=_remote_tool,
+                container=_container,
                 args=args,
                 kwargs=kwargs,
             )
@@ -332,6 +400,12 @@ def install_workspace_gate(mcp_tool: Any) -> int:
         gated.__qualname__ = getattr(original, "__qualname__", gated.__name__)
         function_tool.func = gated
         function_tool._phub_workspace_gate = True
+        #: Issue #706 — the tool can request approval at runtime iff review
+        #: mode is not ``off``.  The subagent pool filter reads this marker;
+        #: a missing review mode is treated as ``destructive`` (fail safe).
+        function_tool._phub_approval_capable = (
+            str(connection.get("review_mode") or "destructive") != "off"
+        )
         wrapped += 1
 
     if wrapped:
@@ -421,6 +495,7 @@ async def _create_pending(
     error_data: dict[str, Any],
     request_id: str,
     tool_call_id: str,
+    grant: str | None = None,
 ) -> dict[str, Any]:
     if error_data.get("kind") == "write" or remote_tool in WRITE_TOOLS:
         return await _create_pending_write(
@@ -431,9 +506,12 @@ async def _create_pending(
             error_data=error_data,
             request_id=request_id,
             tool_call_id=tool_call_id,
+            grant=grant,
         )
     findings = error_data.get("findings")
     policy = findings if isinstance(findings, list) else []
+    if grant:
+        policy = [*policy, {"rule": "delegation_grant", "match": str(grant)}]
     command_hash = error_data.get("command_hash")
     if not isinstance(command_hash, str) or not re.match(r"^[0-9a-f]{64}$", command_hash):
         raise ValueError("approval_required without a valid command hash")
@@ -484,6 +562,7 @@ async def _create_pending_write(
     error_data: dict[str, Any],
     request_id: str,
     tool_call_id: str,
+    grant: str | None = None,
 ) -> dict[str, Any]:
     """Persist a reviewed file change from the helper's plan metadata.
 
@@ -532,6 +611,8 @@ async def _create_pending_write(
             "match": str(error_data.get("review_mode") or "destructive"),
         }
     ]
+    if grant:
+        policy = [*policy, {"rule": "delegation_grant", "match": str(grant)}]
 
     from ..db.base import AsyncSessionLocal
 
@@ -567,12 +648,208 @@ async def _create_pending_write(
     return workspace_approvals.display_payload(approval)
 
 
+async def _mark_failed(request_id: str, error_code: str) -> None:
+    """Best-effort: settle an approval row that could not be approved."""
+
+    from ..db.base import AsyncSessionLocal
+
+    try:
+        async with AsyncSessionLocal() as db:
+            await workspace_approvals.mark_failed(
+                db, request_id=request_id, error_code=error_code
+            )
+    except Exception:
+        logger.debug(
+            "Failed to mark approval %s failed", request_id, exc_info=True
+        )
+
+
+async def _approve_as_grant(
+    context: WorkspaceRunContext,
+    connection: dict[str, Any],
+    request_id: str,
+) -> dict[str, Any]:
+    """Approve a pending row as the session user under the delegation grant.
+
+    Mirrors the human approve endpoint (API chat.py): load the connection and
+    actor, mint a single-use token bound to this run and command hash, mark
+    the row approved and return the resume grant the execution core consumes.
+    """
+
+    from ..db.base import AsyncSessionLocal
+    from ..db.orm.users import User as UserORM
+    from ..db.orm.workspace_connections import WorkspaceConnection
+
+    async with AsyncSessionLocal() as db:
+        workspace_connection = await db.get(
+            WorkspaceConnection, connection.get("id")
+        )
+        if workspace_connection is None:
+            raise LookupError("workspace connection not found")
+        user = await db.get(UserORM, context.user_id)
+        if user is None:
+            raise LookupError("approval actor not found")
+        approval = await workspace_approvals.get_by_request_id(db, request_id)
+        if approval is None:
+            raise LookupError("approval request not found")
+        private_key, _public = await workspace_tokens.get_or_create_approval_keypair(
+            workspace_connection
+        )
+        try:
+            approval_arguments = json.loads(approval.arguments_encrypted or "{}")
+        except (TypeError, ValueError):
+            raise ValueError("the approval request arguments are unreadable")
+        minted = workspace_tokens.mint_approval_token(
+            workspace_connection,
+            private_key=private_key,
+            run_id=str(context.run_id),
+            tool="apply_plan" if approval.plan_id else approval.remote_tool,
+            args=approval_arguments,
+            command_hash=approval.command_hash,
+        )
+        decided = await workspace_approvals.approve(
+            db,
+            request_id=request_id,
+            user=user,
+            resume_run_id=str(context.run_id),
+            token_id=minted.token_id,
+            token_expires_at=minted.expires_at,
+        )
+        return workspace_approvals.to_resume_grant(decided, token=minted.token)
+
+
+async def _auto_approve_granted(
+    *,
+    context: WorkspaceRunContext,
+    connection: dict[str, Any],
+    container: Any,
+    function_tool: Any,
+    remote_tool: str,
+    arguments: dict[str, Any],
+    error_data: dict[str, Any],
+) -> str:
+    """Resolve a covered approval requirement for a delegated child run.
+
+    Issue #706 — the persona's standing grant replaces the pause: the hub
+    records a pending request, approves it as the session user, mints a
+    single-use token bound to this run and executes the action exactly once
+    through the same core as a human-approved resume.  Any failure becomes a
+    named tool result for the child; it never raises into the child stream.
+    """
+
+    if not context.run_id or not context.user_id:
+        await _audit_failure(
+            context=context,
+            connection=connection,
+            remote_tool=remote_tool,
+            arguments=arguments,
+            error_code="approval_unavailable",
+            result="unavailable",
+        )
+        return (
+            "Error: approval_unavailable - the delegated workspace action was "
+            "refused because this run has no auditable run/actor."
+        )
+    if container is None:
+        await _audit_failure(
+            context=context,
+            connection=connection,
+            remote_tool=remote_tool,
+            arguments=arguments,
+            error_code="workspace_unavailable",
+            result="failed",
+        )
+        return (
+            "Error: workspace_unavailable - the delegated workspace action was "
+            "refused because the workspace connection is unavailable."
+        )
+
+    request_id = str(uuid.uuid4())
+    tool_call_id = "phub" + request_id.replace("-", "")
+    try:
+        async with context.lock:
+            await _create_pending(
+                context=context,
+                connection=connection,
+                function_tool=function_tool,
+                remote_tool=remote_tool,
+                arguments=arguments,
+                error_data=error_data,
+                request_id=request_id,
+                tool_call_id=tool_call_id,
+                grant=context.grant,
+            )
+    except ValueError:
+        await _audit_failure(
+            context=context,
+            connection=connection,
+            remote_tool=remote_tool,
+            arguments=arguments,
+            error_code="approval_state_invalid",
+            result="failed",
+        )
+        return (
+            "Error: approval_state_invalid - the delegated action was not "
+            "executed because its approval request was invalid."
+        )
+    except Exception:
+        await _audit_failure(
+            context=context,
+            connection=connection,
+            remote_tool=remote_tool,
+            arguments=arguments,
+            error_code="approval_state_error",
+            result="failed",
+        )
+        logger.exception(
+            "Failed to persist delegated approval request "
+            "(session=%s run=%s tool=%s)",
+            context.session_id,
+            context.run_id,
+            remote_tool,
+        )
+        return (
+            "Error: approval_state_error - the delegated action was not "
+            "executed because its approval request could not be saved."
+        )
+
+    try:
+        grant = await _approve_as_grant(context, connection, request_id)
+    except Exception:
+        await _audit_failure(
+            context=context,
+            connection=connection,
+            remote_tool=remote_tool,
+            arguments=arguments,
+            error_code="approval_state_error",
+            result="failed",
+        )
+        logger.exception(
+            "Failed to auto-approve delegated workspace action "
+            "(session=%s run=%s tool=%s)",
+            context.session_id,
+            context.run_id,
+            remote_tool,
+        )
+        await _mark_failed(request_id, "approval_state_error")
+        return (
+            "Error: approval_state_error - the delegated action was not "
+            "executed because its grant could not be approved."
+        )
+
+    result_text, _outcome = await _execute_grant(
+        grant, mcp_tool=container, cap_chars=None
+    )
+    return result_text
+
+
 async def _invoke(
     *,
     original: Any,
     function_tool: Any,
     connection: dict[str, Any],
     remote_tool: str,
+    container: Any = None,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Any:
@@ -614,6 +891,41 @@ async def _invoke(
                 (context.run_id if context else None),
                 remote_tool,
             )
+            if context is not None and grant_covers(remote_tool, context.grant):
+                return await _auto_approve_granted(
+                    context=context,
+                    connection=connection,
+                    container=container,
+                    function_tool=function_tool,
+                    remote_tool=remote_tool,
+                    arguments=arguments,
+                    error_data=parsed[2],
+                )
+            if (
+                context is not None
+                and normalise_grant(context.grant) != GRANT_OFF
+                and not grant_covers(remote_tool, context.grant)
+            ):
+                await _audit_failure(
+                    context=context,
+                    connection=connection,
+                    remote_tool=remote_tool,
+                    arguments=arguments,
+                    error_code="approval_outside_grant",
+                    result="unavailable",
+                )
+                logger.warning(
+                    "Refusing delegated workspace action outside grant "
+                    "(session=%s run=%s tool=%s grant=%s)",
+                    context.session_id,
+                    context.run_id,
+                    remote_tool,
+                    context.grant,
+                )
+                return (
+                    "Error: approval_outside_grant - the delegated agent's "
+                    "workspace grant does not allow this tool."
+                )
             if context is None or not context.run_id or context.is_temporary or not context.pauses_allowed:
                 await _audit_failure(
                     context=context,
@@ -881,46 +1193,31 @@ def _resume_instruction(grant: dict[str, Any], outcome: str) -> str:
     )
 
 
-async def prepare_resume(
+async def _execute_grant(
     grant: dict[str, Any],
     *,
-    active_tool_callables: list,
-    cap_chars: int,
-) -> tuple[list[Any], list[dict[str, Any]]]:
-    """Execute the approved command once and build the resume messages/events.
+    mcp_tool: Any,
+    cap_chars: int | None,
+) -> tuple[str, str]:
+    """Execute one approved or grant-resolved action once and record it.
 
-    Returns ``(messages, events)``.  Never raises for a command failure: the
-    model receives the named error as a tool result so it can explain it.
+    Returns ``(result_text, outcome)`` where ``outcome`` is ``"executed"`` or
+    ``"failed"``.  Never raises for a command failure: the model receives the
+    named error as a tool result so it can explain it.  Issue #706 — shared
+    by the parent's human-approved resume and the delegated child's
+    grant-resolved execution so both audit and settle the row identically.
     """
-
-    from agent_framework import Message
 
     from ..db.base import AsyncSessionLocal
 
     connection = grant.get("connection") or {}
-    connection_id = connection.get("id")
     remote_tool = grant.get("remote_tool") or "exec"
     resume_tool = grant.get("resume_tool") or remote_tool
     is_write = remote_tool in WRITE_TOOLS
     tool_name = grant.get("tool_name") or f"workspace_{remote_tool}"
-    tool_call_id = grant.get("tool_call_id") or "phubresume"
     arguments = dict(grant.get("arguments") or {})
     token = grant.get("token") or ""
     approved_by = grant.get("approved_by") or {}
-    display_args = (
-        {
-            "path": grant.get("path"),
-            "operation": grant.get("operation"),
-        }
-        if is_write
-        else _display_arguments(arguments)
-    )
-
-    mcp_tool = None
-    for candidate in active_tool_callables or []:
-        if getattr(candidate, "_phub_workspace_connection_id", None) == connection_id:
-            mcp_tool = candidate
-            break
 
     result_text = ""
     outcome = "failed"
@@ -986,13 +1283,17 @@ async def prepare_resume(
                 exc_info=True,
             )
 
-    # Cap what enters the model context; never cap the audit.
-    try:
-        from .runner import _normalise_tool_result
+    # Cap what enters the model context; never cap the audit.  A delegated
+    # child's result is capped by the outer MCP output wrapper instead.
+    if cap_chars is not None:
+        try:
+            from .runner import _normalise_tool_result
 
-        result_text = _normalise_tool_result(result_text, max_chars=max(cap_chars, 1000))
-    except Exception:  # pragma: no cover - defensive
-        pass
+            result_text = _normalise_tool_result(
+                result_text, max_chars=max(cap_chars, 1000)
+            )
+        except Exception:  # pragma: no cover - defensive
+            pass
 
     audit_result = outcome if outcome == "executed" else "failed"
     if is_write:
@@ -1067,6 +1368,48 @@ async def prepare_resume(
                 error_code=error_code or "resume_failed",
             )
 
+    return result_text, outcome
+
+
+async def prepare_resume(
+    grant: dict[str, Any],
+    *,
+    active_tool_callables: list,
+    cap_chars: int,
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Execute the approved command once and build the resume messages/events.
+
+    Returns ``(messages, events)``.  Never raises for a command failure: the
+    model receives the named error as a tool result so it can explain it.
+    """
+
+    from agent_framework import Message
+
+    connection = grant.get("connection") or {}
+    connection_id = connection.get("id")
+    remote_tool = grant.get("remote_tool") or "exec"
+    is_write = remote_tool in WRITE_TOOLS
+    tool_name = grant.get("tool_name") or f"workspace_{remote_tool}"
+    tool_call_id = grant.get("tool_call_id") or "phubresume"
+    arguments = dict(grant.get("arguments") or {})
+    display_args = (
+        {
+            "path": grant.get("path"),
+            "operation": grant.get("operation"),
+        }
+        if is_write
+        else _display_arguments(arguments)
+    )
+
+    mcp_tool = None
+    for candidate in active_tool_callables or []:
+        if getattr(candidate, "_phub_workspace_connection_id", None) == connection_id:
+            mcp_tool = candidate
+            break
+
+    result_text, outcome = await _execute_grant(
+        grant, mcp_tool=mcp_tool, cap_chars=cap_chars
+    )
     instruction = _resume_instruction(
         grant, "executed" if outcome == "executed" else "failed"
     )

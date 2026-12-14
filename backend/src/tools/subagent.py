@@ -8,8 +8,13 @@
 #
 # Issue #574.  One level of nesting only: every delegate callable is removed
 # from the child pool, so a child can never delegate further.
+# Issue #706.  A persona's standing ``workspace_grant`` decides which
+# approval-gated workspace tools a delegated child receives; the child runs
+# in a non-pausable workspace context and failure paths return its partial
+# work instead of discarding the whole delegation.
 # =============================================================================
 
+from dataclasses import dataclass
 import json
 import logging
 from typing import Any
@@ -78,28 +83,86 @@ def build_delegate_tool_name(
     return f"{candidate}_{n}"
 
 
-def _build_child_pool(pool: list, deny: Any) -> tuple[list, list]:
-    """Split *pool* into the child's tool list and the omitted tool names.
+@dataclass(frozen=True)
+class ChildPoolSelection:
+    """The child's resolved tool list and the names withheld from it.
+
+    ``omitted`` is the flat name list for the transcript; ``approval_withheld``
+    is the subset withheld because a human approval would be required (either
+    statically or through the workspace gate) and the persona grant does not
+    cover it (Issue #706).
+    """
+
+    tools: list
+    omitted: list[str]
+    approval_withheld: list[str]
+
+
+def _build_child_pool(
+    pool: list, deny: Any, grant: str = "off"
+) -> ChildPoolSelection:
+    """Split *pool* into the child's tool list and the withheld tool names.
 
     Delegated tools are dropped silently (nesting is capped at one level).
-    Operator-denied and approval-gated tools are dropped and recorded so the
-    transcript can explain what the child did not receive.
+    A workspace MCP container is expanded into its model-visible
+    ``FunctionTool``s: the container carries every workspace tool, so passing
+    it whole would hand the child approval-gated tools it can never use.
+    Operator-denied tools, statically approval-gated tools and workspace-gate
+    tools not covered by *grant* are dropped and recorded so the transcript
+    and the child's instructions can explain what the child did not receive.
     """
+
+    from ..agents.workspace_gate import (
+        grant_covers,
+        normalise_grant,
+        remote_tool_name,
+    )
+
     deny_set = {d for d in (deny or []) if isinstance(d, str) and d}
+    grant_value = normalise_grant(grant)
     child: list = []
-    omitted: list = []
-    for t in pool:
-        name = getattr(t, "name", "") or ""
-        if getattr(t, "_delegate_tool", False):
-            continue
+    omitted: list[str] = []
+    approval_withheld: list[str] = []
+
+    def withhold(name: str, *, approval: bool) -> None:
+        if name and name not in omitted:
+            omitted.append(name)
+        if approval and name and name not in approval_withheld:
+            approval_withheld.append(name)
+
+    def consider(item: Any) -> None:
+        name = getattr(item, "name", "") or ""
+        if getattr(item, "_delegate_tool", False):
+            return
         if name in deny_set:
-            omitted.append(name)
+            withhold(name, approval=False)
+            return
+        if getattr(item, "approval_mode", "never_require") == "always_require":
+            withhold(name, approval=True)
+            return
+        if getattr(item, "_phub_approval_capable", False):
+            if not grant_covers(remote_tool_name(item), grant_value):
+                withhold(name, approval=True)
+                return
+        child.append(item)
+
+    for t in pool:
+        if getattr(t, "_phub_workspace_connection_id", None):
+            container_name = getattr(t, "name", "") or ""
+            if container_name in deny_set:
+                withhold(container_name, approval=False)
+                continue
+            functions = getattr(t, "_functions", None)
+            if isinstance(functions, list) and functions:
+                for fn in list(functions):
+                    consider(fn)
+            else:
+                consider(t)
             continue
-        if getattr(t, "approval_mode", "never_require") == "always_require":
-            omitted.append(name)
-            continue
-        child.append(t)
-    return child, omitted
+        consider(t)
+    return ChildPoolSelection(
+        tools=child, omitted=omitted, approval_withheld=approval_withheld
+    )
 
 
 def _emit(bus: Any, event_name: str, payload: dict) -> None:
@@ -138,6 +201,168 @@ def _is_telemetry_context_error(exc: BaseException) -> bool:
     return "inner_response_telemetry_captured_fields" in str(exc)
 
 
+def _capability_block(
+    grant: str,
+    approval_withheld: list[str],
+    tool_deny: Any,
+    child_pool: list,
+) -> str:
+    """Instructions describing what this delegated child may do (Issue #706)."""
+
+    from ..agents.workspace_gate import (
+        GRANT_FULL,
+        GRANT_WRITE,
+        normalise_grant,
+    )
+
+    value = normalise_grant(grant)
+    denied = [d for d in (tool_deny or []) if isinstance(d, str) and d]
+    has_capable_tools = any(
+        getattr(t, "_phub_approval_capable", False) for t in child_pool
+    )
+    lines: list[str] = []
+
+    if value == GRANT_FULL and (has_capable_tools or approval_withheld):
+        lines.append(
+            "You may modify the workspace and run commands. Every granted "
+            "action is recorded under the session user in the audit log."
+        )
+        if approval_withheld:
+            lines.append(
+                "These tools are withheld from this delegation: "
+                + ", ".join(approval_withheld)
+                + "."
+            )
+    elif value == GRANT_WRITE and (has_capable_tools or approval_withheld):
+        lines.append(
+            "You may edit files inside the workspace root; your edits are "
+            "applied and recorded under the session user. Shell commands are "
+            "not available to you: return any command you need as text for the "
+            "parent agent to run."
+        )
+        if approval_withheld:
+            lines.append(
+                "These tools are withheld from this delegation: "
+                + ", ".join(approval_withheld)
+                + "."
+            )
+    elif approval_withheld:
+        lines.append(
+            "You have read-only access to the remote workspace. These tools are "
+            "withheld because each call would need a human approval this "
+            "delegated run cannot request: "
+            + ", ".join(approval_withheld)
+            + "."
+        )
+        lines.append(
+            "Do not attempt file changes or shell commands, and do not retry a "
+            "withheld tool. Return the exact change for the parent agent to "
+            "apply, using this block for every file:\n"
+            "FILE: <path relative to the workspace root>\n"
+            "EXPECTED_SHA256: <sha256 returned by read_file for the file as you "
+            "read it>\n"
+            "OPERATION: edit | create | delete\n"
+            "OLD_STRING: <exact literal text to replace, edit only>\n"
+            "NEW_STRING: <replacement text, edit only>\n"
+            "---\n"
+            "(for OPERATION create, write the full UTF-8 content after "
+            "CONTENT:)"
+        )
+        lines.append(
+            "You may propose shell commands as text for the parent to run; "
+            "they have not run."
+        )
+
+    if denied:
+        lines.append(
+            "These tools are unavailable to you for this delegation: "
+            + ", ".join(denied)
+            + "."
+        )
+    if not lines:
+        return ""
+    return "## What you can do in this session\n" + "\n".join(
+        f"- {line}" for line in lines
+    )
+
+
+def _failure_guidance(
+    reason: str,
+    *,
+    max_steps: int,
+    withheld: list[str],
+) -> str:
+    """Return the parent-facing instruction for a child failure reason."""
+
+    if reason == "step_limit":
+        return (
+            f"The sub-agent reached its {max_steps} tool-round limit before "
+            "finishing. Its partial work is in `partial_output`. Apply what "
+            "is usable and re-delegate only the remainder, or raise "
+            "`max_steps` on this persona."
+        )
+    if reason == "approval_required":
+        withheld_text = (
+            " Withheld tools: " + ", ".join(withheld) + "."
+            if withheld
+            else ""
+        )
+        return (
+            "The sub-agent tried to use a tool that requires a human approval "
+            "this delegated run cannot request."
+            + withheld_text
+            + " Its partial work is in `partial_output`. Apply the change "
+            "yourself with your workspace tools (the user approves the diff)."
+        )
+    if reason == "approval_outside_grant":
+        return (
+            "The sub-agent's workspace grant does not cover the tool it tried "
+            "to use. Its partial work is in `partial_output`. Set "
+            "`workspace_grant` to `full` on the persona, or do the action "
+            "yourself."
+        )
+    if reason == "timeout":
+        return (
+            "The sub-agent exceeded its time limit. Its partial work is in "
+            "`partial_output`; re-delegate a narrower task or raise `timeout_s`."
+        )
+    if reason == "cancelled":
+        return "The sub-agent was cancelled with the session."
+    if reason == "model_role_unbound":
+        return "Bind the persona's model role under Admin -> Model Roles."
+    return (
+        "The sub-agent failed unexpectedly. Its partial work is in "
+        "`partial_output` when present."
+    )
+
+
+def _failure_payload(
+    *,
+    reason: str,
+    error: str,
+    partial: str,
+    steps: int,
+    used_tools: list[str],
+    withheld: list[str],
+    max_steps: int,
+) -> str:
+    """Render a structured child failure the parent model can act on."""
+
+    return json.dumps(
+        {
+            "error": error,
+            "reason": reason,
+            "partial_output": partial,
+            "steps_completed": steps,
+            "tools_used": list(used_tools),
+            "withheld_tools": list(withheld),
+            "guidance": _failure_guidance(
+                reason, max_steps=max_steps, withheld=withheld
+            ),
+        }
+    )
+
+
 async def _run_child(
     *,
     tool: Tool,
@@ -152,20 +377,26 @@ async def _run_child(
     parent_call_id: str,
     bus: Any,
     parent_temperature: float,
+    grant: str = "off",
+    approval_withheld: list | None = None,
+    partial_sink: list[str] | None = None,
 ) -> tuple[str, dict]:
     """Run the delegated child agent, streaming ``subagent_*`` events onto *bus*.
 
     Returns ``(child_text, usage)`` where ``usage`` is a dict with
     ``tokens_in`` and ``tokens_out`` keys.  A failure that the child itself
-    can report (unbound model role, timeout, cancellation, step cap) is
-    returned as a JSON error *string* rather than raised, so the parent LLM
-    can relay it to the user.
+    can report (unbound model role, timeout, cancellation, step cap, a
+    refused approval request) is returned as a structured JSON error string
+    carrying the child's partial work, the tools it used and the tools that
+    were withheld (Issue #706), so the parent LLM can act on it rather than
+    re-run the whole delegation.
     """
     import asyncio
     import time
 
-    from agent_framework import Agent
+    from agent_framework import Agent, UserInputRequiredException
 
+    from ..agents import workspace_gate
     from ..agents.runner import (
         _build_compaction_strategy,
         _build_session_context_block,
@@ -181,6 +412,18 @@ async def _run_child(
 
     role = config.get("model_role") or _DEFAULT_MODEL_ROLE
     persona = getattr(tool, "name", "") or "sub-agent"
+    withheld = [str(name) for name in (approval_withheld or []) if name]
+
+    configured_steps = config.get("max_steps")
+    if configured_steps is None or isinstance(configured_steps, bool):
+        max_steps = int(settings.SUBAGENT_MAX_STEPS)
+    else:
+        try:
+            max_steps = int(configured_steps)
+        except (TypeError, ValueError):
+            max_steps = int(settings.SUBAGENT_MAX_STEPS)
+    if max_steps <= 0:
+        max_steps = int(settings.SUBAGENT_MAX_STEPS)
 
     # Resolve the role on a short-lived session: the caller's session is live
     # inside ``agent.run()`` and async sessions are not concurrency-safe.
@@ -196,9 +439,24 @@ async def _run_child(
         _emit(
             bus,
             "subagent_error",
-            {"parent_call_id": parent_call_id, "message": message},
+            {
+                "parent_call_id": parent_call_id,
+                "message": message,
+                "reason": "model_role_unbound",
+            },
         )
-        return json.dumps({"error": message}), {"tokens_in": 0, "tokens_out": 0}
+        return (
+            _failure_payload(
+                reason="model_role_unbound",
+                error=message,
+                partial="",
+                steps=0,
+                used_tools=[],
+                withheld=withheld,
+                max_steps=max_steps,
+            ),
+            {"tokens_in": 0, "tokens_out": 0},
+        )
 
     client = get_chat_client(model, thinking_enabled=False, reasoning_effort=None)
 
@@ -215,6 +473,11 @@ async def _run_child(
             block = None
         if block:
             parts.append(block)
+    capabilities = _capability_block(
+        grant, withheld, config.get("tool_deny"), child_pool
+    )
+    if capabilities:
+        parts.append(capabilities)
     parts.append(f"## Task\n{task}")
     full_instructions = "\n\n".join(parts)
 
@@ -248,7 +511,6 @@ async def _run_child(
         if configured_timeout is not None
         else int(settings.SUBAGENT_TIMEOUT)
     )
-    max_steps = int(settings.SUBAGENT_MAX_STEPS)
 
     _emit(
         bus,
@@ -274,20 +536,26 @@ async def _run_child(
     text_parts: list[str] = []
     pending_calls: dict[str, dict] = {}
     error_message: str | None = None
+    reason: str | None = None
+    used_tools: list[str] = []
 
-    stream = agent.run(task, stream=True)
-    iterator = stream.__aiter__()
+    child_token = workspace_gate.begin_child_run(grant)
+    iterator = None
 
     try:
+        stream = agent.run(task, stream=True)
+        iterator = stream.__aiter__()
         while True:
             # Cheap Redis check amortised over several updates — the child can
             # emit token deltas far faster than the parent's event cadence.
             if updates_seen % 20 == 0 and await check_stream_cancel(session_id):
+                reason = "cancelled"
                 error_message = "Subagent cancelled with the session."
                 break
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                reason = "timeout"
                 error_message = f"Subagent exceeded the {timeout_s}s time limit."
                 break
 
@@ -298,7 +566,15 @@ async def _run_child(
             except StopAsyncIteration:
                 break
             except asyncio.TimeoutError:
+                reason = "timeout"
                 error_message = f"Subagent exceeded the {timeout_s}s time limit."
+                break
+            except UserInputRequiredException:
+                reason = "approval_required"
+                error_message = (
+                    "The sub-agent requested approval, which a delegated run "
+                    "cannot pause for."
+                )
                 break
             except Exception as exc:
                 if _is_telemetry_context_error(exc):
@@ -321,6 +597,8 @@ async def _run_child(
                     delta = getattr(content, "text", "") or ""
                     if delta:
                         text_parts.append(delta)
+                        if partial_sink is not None:
+                            partial_sink.append(delta)
                         _emit(
                             bus,
                             "subagent_token",
@@ -343,6 +621,8 @@ async def _run_child(
                     tool_name = pending.get("name") or getattr(
                         content, "name", "unknown"
                     )
+                    if tool_name and tool_name not in used_tools:
+                        used_tools.append(tool_name)
                     output = getattr(content, "output", None)
                     if output is None:
                         output = getattr(content, "result", None)
@@ -373,28 +653,37 @@ async def _run_child(
                     )
                     step_count += 1
                 elif ctype == "function_approval_request":
-                    # Approval-gated tools are excluded from the child pool, so
-                    # this should be unreachable; fail loudly rather than hang.
+                    # The pool filter and the non-pausable child context make
+                    # this path unreachable; if a future tool raises one anyway,
+                    # keep the child's accumulated work and name the tool.
+                    function_call = getattr(content, "function_call", None)
+                    refused_tool = getattr(function_call, "name", None)
+                    reason = "approval_required"
                     error_message = (
-                        "Subagent requested approval, which is not supported."
+                        "Subagent requested approval for "
+                        f"{refused_tool or 'a tool'}, which a delegated run "
+                        "cannot pause for."
                     )
                     break
 
             if error_message:
                 break
             if step_count >= max_steps:
+                reason = "step_limit"
                 error_message = (
                     f"Subagent stopped after {max_steps} tool rounds."
                 )
                 break
     finally:
         # Release the child stream's resources even on timeout/cancel paths.
-        aclose = getattr(iterator, "aclose", None)
-        if callable(aclose):
-            try:
-                await aclose()
-            except Exception:
-                logger.debug("Subagent stream aclose failed", exc_info=True)
+        if iterator is not None:
+            aclose = getattr(iterator, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    logger.debug("Subagent stream aclose failed", exc_info=True)
+        workspace_gate.end_child_run(child_token)
 
     child_text = "".join(text_parts).strip()
     tokens_in = 0
@@ -425,9 +714,24 @@ async def _run_child(
         _emit(
             bus,
             "subagent_error",
-            {"parent_call_id": parent_call_id, "message": error_message},
+            {
+                "parent_call_id": parent_call_id,
+                "message": error_message,
+                "reason": reason or "child_error",
+            },
         )
-        return json.dumps({"error": error_message}), usage_out
+        return (
+            _failure_payload(
+                reason=reason or "child_error",
+                error=error_message,
+                partial=child_text,
+                steps=step_count,
+                used_tools=used_tools,
+                withheld=withheld,
+                max_steps=max_steps,
+            ),
+            usage_out,
+        )
 
     _emit(
         bus,
@@ -457,7 +761,8 @@ def build_subagent_delegate(
     """Build a MAF FunctionTool that delegates a task to a sub-agent.
 
     The child's tool set is the parent session's already-resolved *pool* minus
-    delegated tools, minus an operator deny list, minus approval-gated tools.
+    delegated tools, minus an operator deny list, minus approval-gated tools
+    the persona's ``workspace_grant`` does not cover.
     """
     name = build_delegate_tool_name(
         getattr(tool, "name", "") or "",
@@ -485,7 +790,9 @@ def build_subagent_delegate(
         """
         config = dict(tool.config or {})
         parent_call_id = str((ctx.metadata or {}).get("call_id") or "")
-        child_pool, omitted = _build_child_pool(pool, config.get("tool_deny"))
+        grant = config.get("workspace_grant") or "off"
+        selection = _build_child_pool(pool, config.get("tool_deny"), grant)
+        partial: list[str] = []
         bus = get_bus(session_id)
         try:
             text, usage = await _run_child(
@@ -493,14 +800,17 @@ def build_subagent_delegate(
                 delegate_name=name,
                 config=config,
                 task=task,
-                child_pool=child_pool,
-                omitted=omitted,
+                child_pool=selection.tools,
+                omitted=selection.omitted,
                 session_id=session_id,
                 tenant_id=tenant_id,
                 session_data=session_data,
                 parent_call_id=parent_call_id,
                 bus=bus,
                 parent_temperature=parent_temperature,
+                grant=grant,
+                approval_withheld=selection.approval_withheld,
+                partial_sink=partial,
             )
         except Exception as exc:
             logger.warning(
@@ -512,9 +822,21 @@ def build_subagent_delegate(
             _emit(
                 bus,
                 "subagent_error",
-                {"parent_call_id": parent_call_id, "message": str(exc)},
+                {
+                    "parent_call_id": parent_call_id,
+                    "message": str(exc),
+                    "reason": "child_error",
+                },
             )
-            return json.dumps({"error": f"Subagent failed: {exc}"})
+            return _failure_payload(
+                reason="child_error",
+                error=f"Subagent failed: {exc}",
+                partial="".join(partial),
+                steps=0,
+                used_tools=[],
+                withheld=selection.approval_withheld,
+                max_steps=int(settings.SUBAGENT_MAX_STEPS),
+            )
 
         if bus is not None and isinstance(usage, dict):
             bus.add_usage(usage.get("tokens_in"), usage.get("tokens_out"))

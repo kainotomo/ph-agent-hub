@@ -544,7 +544,7 @@ export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) 
             label="Configuration (JSON)"
             extra={
               toolType === "subagent"
-                ? "Required: instructions (the sub-agent's system prompt) and model_role (@reasoning, @general or @fast). Optional: tool_deny (list of tool names to withhold), temperature, timeout_s."
+                ? "Required: instructions (the sub-agent's system prompt) and model_role (@reasoning, @general or @fast). Optional: tool_deny (list of tool names to withhold), temperature, timeout_s, max_steps (tool-round cap, 1-500), workspace_grant (off | write | full; default off; full lets the sub-agent write and run shell commands without per-change approval)."
                 : "Optional JSON configuration for this tool (e.g., API keys, endpoints, options)"
             }
           >

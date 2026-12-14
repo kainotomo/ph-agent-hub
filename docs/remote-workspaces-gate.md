@@ -22,6 +22,30 @@ plane. The gate tests themselves only set it in-process.
 | reviewed file changes (#695) | overwrite pauses with a diff and leaves the file unchanged; `apply_plan` writes exactly once; replay/stale plans are refused; `write_file` CAS refuses an unread/changed file | `remote/e2e` `TestReviewStdio`; `internal/tools` `TestReviewPauseAndApply`/`TestReviewStalePlan`; backend `test_workspace_gate.py` |
 | end-to-end | MCP handshake through the hub's `MCPStdioTool` and one tool call from a bound session | `backend/tests/test_workspace_e2e.py` |
 
+## Sub-agents and the gate (Issue #706)
+
+A delegated child runs as a stream inside the parent's run and cannot pause
+(`pauses_allowed=false` on its workspace run context). The gate resolves a
+child's gated call in one of three ways:
+
+- **Covered by the persona's `workspace_grant`** — the helper's
+  `approval_required` is resolved in-process: the hub creates the
+  `chat_run_approvals` row, approves it as the session user, mints a
+  single-use token bound to the run id and command hash, and executes the
+  action once through the same audit/settlement core as a human-approved
+  resume. The child receives the tool result and continues.
+- **Not covered** (for example `exec` under `workspace_grant: "write"`) — the
+  gate refuses with `approval_outside_grant`, audits the refusal and returns
+  the named error as a tool result. The pool filter already withholds tools
+  the grant cannot use.
+- **No grant** (`off`) — the child gets read-only workspace tools; a gated
+  call is refused with `approval_unavailable` and audited.
+
+No `chat_approval_required` SSE event is emitted for child actions; they
+appear in the child's nested timeline and the workspace audit log. The
+helper's confinement, root checks, `expected_sha256` CAS and single-use token
+checks are unchanged.
+
 ## Run the gate
 
 Prerequisites: Go 1.27+, Docker (or an existing disposable SSH target), `ssh`,

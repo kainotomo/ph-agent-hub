@@ -499,6 +499,42 @@ administrator can turn automatic installation off
 (`WORKSPACE_HELPER_AUTO_INSTALL=false`), in which case the helper must be
 installed on the machine manually.
 
+### Which operation uses which tool
+
+A workspace is confined on purpose: a command can reach the network, but it
+cannot read `~/.ssh`, `~/.config/gh`, `~/.aws` or a similar credential store.
+Tools such as `gh`, `git push` or `npm publish` therefore fail with a bare
+`Permission denied` — that is the confinement working, not a file-permission
+problem. Use the hub tools below instead of an authenticated shell, and the
+failure disappears.
+
+| To do this | Use |
+|---|---|
+| Close, reopen, retitle or relabel an issue | `update_issue` |
+| Read one issue | `get_issue` |
+| Read a pull request, check whether it can merge | `get_pull_request` |
+| See the recent commits on a branch | `list_commits` |
+| Check whether CI passed on a branch | `list_workflow_runs` |
+| Comment on an issue or pull request | `comment_on_issue` |
+| Open an issue or a pull request | `create_issue`, `create_pull_request` |
+| Merge a pull request | `merge_pull_request` |
+| Add labels to an issue | `add_issue_labels` |
+| Search code, read a file in the repository | `search_code`, `get_file_content` |
+| List open issues or pull requests | `list_issues`, `list_pull_requests` |
+| Edit the workspace itself (source, tests, docs) | the workspace tools: `exec`, `read_file`, `write_file`, `edit_file`, `delete_file`, `search`, `git_status`, `git_diff`, `run_start`/`run_output` |
+| Create a commit or a branch | `git` through `exec` — this works locally |
+| Push a branch, publish a package, run a cloud CLI | **not supported** inside a confined workspace; do it outside the agent |
+
+If a command still fails because of a path the workspace cannot read, its
+result now ends with a single line saying so — `note: path is outside the
+workspace root (Landlock confinement, not file permissions); credentials must
+be supplied by the hub` — instead of leaving you to guess. On a failed command
+the note is the only addition; the exit code and output are unchanged.
+
+The decision behind this split, and what is planned next (per-command
+credentials injected by the hub), is recorded in
+[workspace-credentials.md](workspace-credentials.md).
+
 See [remote-workspaces.md](remote-workspaces.md) for the full design and the
 named test errors.
 

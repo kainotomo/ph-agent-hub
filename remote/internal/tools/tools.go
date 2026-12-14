@@ -198,6 +198,7 @@ func (d *Deps) exec(ctx context.Context, req *mcp.CallToolRequest, in ExecInput)
 	if res.Output != "" {
 		text += "\n" + res.Output
 	}
+	text += d.noteFor(res.ExitCode, res.Output)
 	return success(text, map[string]any{
 		"exit_code":    res.ExitCode,
 		"signal":       res.Signal,
@@ -477,6 +478,7 @@ func (d *Deps) runOutput(ctx context.Context, req *mcp.CallToolRequest, in RunOu
 	if res.Output != "" {
 		text += "\n" + res.Output
 	}
+	text += d.noteFor(res.ExitCode, res.Output)
 	return success(text, res)
 }
 

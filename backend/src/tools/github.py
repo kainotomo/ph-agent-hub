@@ -3,6 +3,9 @@
 # =============================================================================
 # Search code, list issues/PRs, read files, create issues/PRs, comment,
 # manage files, merge PRs, and label issues on GitHub/GitLab repos.
+# Issue #705 — read/update/close an issue, list commits, read a pull request
+# and list GitHub Actions runs, so routine GitHub work never has to fall back
+# to an authenticated shell inside a confined workspace.
 # PAT stored encrypted in tool.config. Repo allowlist support.
 #
 # Dependencies: httpx (already installed)
@@ -923,6 +926,391 @@ def build_github_tools(
             "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
         }
 
+    # ------------------------------------------------------------------
+    @tool
+    async def get_issue(repo: str, issue_number: int) -> dict:
+        """Read a single issue (or pull request) from a GitHub repository.
+
+        Note: Single-issue reads are currently only supported for GitHub.
+        GitLab support may be added in a future update.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            issue_number: The issue or pull request number.
+
+        Returns:
+            A dict with:
+            - ``number``: the issue number
+            - ``title``: the issue title
+            - ``state``: "open" or "closed"
+            - ``state_reason``: why it was closed ("completed", "not_planned", ...)
+            - ``body``: the description (Markdown)
+            - ``labels``: list of label names
+            - ``user``: login of the author
+            - ``comments``: number of comments
+            - ``html_url``: URL to the issue
+            - ``created_at``, ``updated_at``, ``closed_at``: timestamps
+            - ``rate_limit_remaining``: remaining API requests
+            - ``error``: error message if the read failed
+        """
+        if not repo or not repo.strip():
+            return {"error": "No repository provided"}
+        if not isinstance(issue_number, int) or issue_number < 1:
+            return {"error": "Invalid issue number"}
+        if not _check_repo_allowed(repo, allowed_repos):
+            return {"error": f"Repository '{repo}' is not in the allowed list"}
+
+        if is_gitlab:
+            return {"error": "Single-issue reads via GitLab are not yet supported"}
+
+        result = await _github_request(
+            f"/repos/{repo}/issues/{issue_number}",
+            _resolve_github_token(),
+            timeout=timeout,
+            api_base=api_base,
+        )
+
+        if "error" in result:
+            return result
+
+        data = result.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
+        user = data.get("user")
+        return {
+            "number": data.get("number", issue_number),
+            "title": data.get("title", ""),
+            "state": data.get("state", ""),
+            "state_reason": data.get("state_reason"),
+            "body": data.get("body") or "",
+            "labels": [
+                lbl.get("name", "") if isinstance(lbl, dict) else str(lbl)
+                for lbl in (data.get("labels") or [])
+            ],
+            "user": user.get("login", "") if isinstance(user, dict) else "",
+            "comments": data.get("comments", 0),
+            "html_url": data.get("html_url", ""),
+            "created_at": data.get("created_at"),
+            "updated_at": data.get("updated_at"),
+            "closed_at": data.get("closed_at"),
+            "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
+        }
+
+    # ------------------------------------------------------------------
+    @tool
+    async def update_issue(
+        repo: str,
+        issue_number: int,
+        state: str = "",
+        title: str = "",
+        body: str = "",
+        labels: list[str] | None = None,
+    ) -> dict:
+        """Update an issue: its state, title, body or labels.
+
+        Use ``state="closed"`` to close an issue and ``state="open"`` to reopen
+        it.  Only the arguments you pass are sent; every other field is left
+        unchanged.  To replace the labels, pass the complete list you want.
+
+        Note: Issue updates are currently only supported for GitHub.
+        GitLab support may be added in a future update.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            issue_number: The issue or pull request number.
+            state: Optional new state - "open" or "closed".
+            title: Optional new title.
+            body: Optional new description (Markdown).
+            labels: Optional complete list of label names to set.
+
+        Returns:
+            A dict with:
+            - ``number``: the issue number
+            - ``title``: the resulting title
+            - ``state``: the resulting state ("open"/"closed")
+            - ``state_reason``: why it was closed, when the API reports it
+            - ``labels``: the resulting label names
+            - ``html_url``: URL to the issue
+            - ``rate_limit_remaining``: remaining API requests
+            - ``error``: error message if the update failed
+        """
+        if not repo or not repo.strip():
+            return {"error": "No repository provided"}
+        if not isinstance(issue_number, int) or issue_number < 1:
+            return {"error": "Invalid issue number"}
+        cleaned_state = (state or "").strip().lower()
+        if cleaned_state and cleaned_state not in ("open", "closed"):
+            return {"error": "Invalid issue state: use 'open' or 'closed'"}
+        if not _check_repo_allowed(repo, allowed_repos):
+            return {"error": f"Repository '{repo}' is not in the allowed list"}
+
+        payload: dict[str, Any] = {}
+        if cleaned_state:
+            payload["state"] = cleaned_state
+        if title and title.strip():
+            payload["title"] = title
+        if body and body.strip():
+            payload["body"] = body
+        if isinstance(labels, list) and labels:
+            payload["labels"] = labels
+        if not payload:
+            return {"error": "Nothing to update: pass state, title, body or labels."}
+
+        if is_gitlab:
+            return {"error": "Issue updates via GitLab are not yet supported"}
+
+        result = await _github_request(
+            f"/repos/{repo}/issues/{issue_number}",
+            _resolve_github_token(),
+            method="PATCH",
+            json_data=payload,
+            timeout=timeout,
+            api_base=api_base,
+        )
+
+        if "error" in result:
+            return result
+
+        data = result.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
+        return {
+            "number": data.get("number", issue_number),
+            "title": data.get("title", ""),
+            "state": data.get("state", cleaned_state),
+            "state_reason": data.get("state_reason"),
+            "labels": [
+                lbl.get("name", "") if isinstance(lbl, dict) else str(lbl)
+                for lbl in (data.get("labels") or [])
+            ],
+            "html_url": data.get("html_url", ""),
+            "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
+        }
+
+    # ------------------------------------------------------------------
+    @tool
+    async def list_commits(repo: str, branch: str = "", per_page: int = 10) -> dict:
+        """List recent commits on a branch of a GitHub repository.
+
+        Note: Commit listing is currently only supported for GitHub.
+        GitLab support may be added in a future update.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            branch: Branch or ref to list (default: the default branch).
+            per_page: How many commits to return (1-100, default 10).
+
+        Returns:
+            A dict with:
+            - ``commits``: list of commits, each with ``sha``, ``message``
+              (first line only), ``author``, ``date`` and ``html_url``
+            - ``count``: number of commits returned
+            - ``rate_limit_remaining``: remaining API requests
+            - ``error``: error message if the listing failed
+        """
+        if not repo or not repo.strip():
+            return {"error": "No repository provided"}
+        if not _check_repo_allowed(repo, allowed_repos):
+            return {"error": f"Repository '{repo}' is not in the allowed list"}
+        if not isinstance(per_page, int) or per_page < 1:
+            per_page = 10
+        per_page = min(per_page, 100)
+
+        if is_gitlab:
+            return {"error": "Commit listing via GitLab is not yet supported"}
+
+        endpoint = f"/repos/{repo}/commits?per_page={per_page}"
+        if branch and branch.strip():
+            endpoint += f"&sha={quote(branch.strip(), safe='')}"
+
+        result = await _github_request(
+            endpoint,
+            _resolve_github_token(),
+            timeout=timeout,
+            api_base=api_base,
+        )
+
+        if "error" in result:
+            return result
+
+        data = result.get("data", [])
+        if isinstance(data, dict):
+            data = [data]
+        commits = []
+        for item in data or []:
+            if not isinstance(item, dict):
+                continue
+            commit = item.get("commit") or {}
+            author = commit.get("author") or {}
+            gh_author = item.get("author") if isinstance(item.get("author"), dict) else {}
+            commits.append({
+                "sha": item.get("sha", ""),
+                "message": (commit.get("message") or "").split("\n", 1)[0],
+                "author": gh_author.get("login") or author.get("name", ""),
+                "date": author.get("date"),
+                "html_url": item.get("html_url", ""),
+            })
+
+        return {
+            "commits": commits,
+            "count": len(commits),
+            "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
+        }
+
+    # ------------------------------------------------------------------
+    @tool
+    async def get_pull_request(repo: str, pull_number: int) -> dict:
+        """Read one pull request from a GitHub repository.
+
+        Note: Single-pull-request reads are currently only supported for GitHub.
+        GitLab support may be added in a future update.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            pull_number: The pull request number.
+
+        Returns:
+            A dict with:
+            - ``number``, ``title``, ``state``, ``draft``, ``merged``
+            - ``mergeable``, ``mergeable_state``: whether it can merge cleanly
+            - ``head``, ``base``: the branch names
+            - ``additions``, ``deletions``, ``changed_files``
+            - ``body``: the description (Markdown)
+            - ``user``: login of the author
+            - ``html_url``: URL to the pull request
+            - ``created_at``, ``updated_at``, ``merged_at``: timestamps
+            - ``rate_limit_remaining``: remaining API requests
+            - ``error``: error message if the read failed
+        """
+        if not repo or not repo.strip():
+            return {"error": "No repository provided"}
+        if not isinstance(pull_number, int) or pull_number < 1:
+            return {"error": "Invalid pull request number"}
+        if not _check_repo_allowed(repo, allowed_repos):
+            return {"error": f"Repository '{repo}' is not in the allowed list"}
+
+        if is_gitlab:
+            return {"error": "Single-pull-request reads via GitLab are not yet supported"}
+
+        result = await _github_request(
+            f"/repos/{repo}/pulls/{pull_number}",
+            _resolve_github_token(),
+            timeout=timeout,
+            api_base=api_base,
+        )
+
+        if "error" in result:
+            return result
+
+        data = result.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
+        user = data.get("user")
+        head = data.get("head")
+        base = data.get("base")
+        return {
+            "number": data.get("number", pull_number),
+            "title": data.get("title", ""),
+            "state": data.get("state", ""),
+            "draft": bool(data.get("draft")),
+            "merged": bool(data.get("merged")),
+            "mergeable": data.get("mergeable"),
+            "mergeable_state": data.get("mergeable_state"),
+            "head": head.get("ref", "") if isinstance(head, dict) else "",
+            "base": base.get("ref", "") if isinstance(base, dict) else "",
+            "additions": data.get("additions", 0),
+            "deletions": data.get("deletions", 0),
+            "changed_files": data.get("changed_files", 0),
+            "body": data.get("body") or "",
+            "user": user.get("login", "") if isinstance(user, dict) else "",
+            "html_url": data.get("html_url", ""),
+            "created_at": data.get("created_at"),
+            "updated_at": data.get("updated_at"),
+            "merged_at": data.get("merged_at"),
+            "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
+        }
+
+    # ------------------------------------------------------------------
+    @tool
+    async def list_workflow_runs(
+        repo: str,
+        branch: str = "",
+        status: str = "",
+        per_page: int = 10,
+    ) -> dict:
+        """List recent GitHub Actions workflow runs of a repository.
+
+        Note: Workflow runs are currently only supported for GitHub.
+        GitLab support may be added in a future update.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            branch: Optional branch to filter by.
+            status: Optional status to filter by (e.g. "completed",
+                    "in_progress", "queued", "success", "failure").
+            per_page: How many runs to return (1-100, default 10).
+
+        Returns:
+            A dict with:
+            - ``total_count``: total number of runs matching the filter
+            - ``runs``: list of runs, each with ``id``, ``name``,
+              ``head_branch``, ``head_sha``, ``status``, ``conclusion``,
+              ``event``, ``created_at`` and ``html_url``
+            - ``rate_limit_remaining``: remaining API requests
+            - ``error``: error message if the listing failed
+        """
+        if not repo or not repo.strip():
+            return {"error": "No repository provided"}
+        if not _check_repo_allowed(repo, allowed_repos):
+            return {"error": f"Repository '{repo}' is not in the allowed list"}
+        if not isinstance(per_page, int) or per_page < 1:
+            per_page = 10
+        per_page = min(per_page, 100)
+
+        if is_gitlab:
+            return {"error": "Workflow runs via GitLab are not yet supported"}
+
+        endpoint = f"/repos/{repo}/actions/runs?per_page={per_page}"
+        if branch and branch.strip():
+            endpoint += f"&branch={quote(branch.strip(), safe='')}"
+        if status and status.strip():
+            endpoint += f"&status={quote(status.strip(), safe='')}"
+
+        result = await _github_request(
+            endpoint,
+            _resolve_github_token(),
+            timeout=timeout,
+            api_base=api_base,
+        )
+
+        if "error" in result:
+            return result
+
+        data = result.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
+        runs = []
+        for item in data.get("workflow_runs") or []:
+            if not isinstance(item, dict):
+                continue
+            runs.append({
+                "id": item.get("id"),
+                "name": item.get("name", ""),
+                "head_branch": item.get("head_branch", ""),
+                "head_sha": item.get("head_sha", ""),
+                "status": item.get("status", ""),
+                "conclusion": item.get("conclusion"),
+                "event": item.get("event", ""),
+                "created_at": item.get("created_at"),
+                "html_url": item.get("html_url", ""),
+            })
+
+        return {
+            "total_count": data.get("total_count", len(runs)),
+            "runs": runs,
+            "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
+        }
+
     return [
         search_code,
         list_issues,
@@ -934,4 +1322,10 @@ def build_github_tools(
         create_or_update_file,
         merge_pull_request,
         add_issue_labels,
+        # Issue #705 additions — appended so existing positions stay stable.
+        get_issue,
+        update_issue,
+        list_commits,
+        get_pull_request,
+        list_workflow_runs,
     ]

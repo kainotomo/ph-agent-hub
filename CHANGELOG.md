@@ -9,7 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **GitHub issue, PR, commit and CI verbs (Issue #705)** — `get_issue`,
+  `update_issue` (state, title, body or the complete label list),
+  `list_commits`, `get_pull_request` and `list_workflow_runs` join the GitHub
+  tools, bound by the same PAT and repository allowlist. Closing an issue,
+  checking CI, reading a pull request or listing commits is now a tool call
+  instead of `gh`/`git` inside a workspace that deliberately holds no
+  credential; GitLab refuses these verbs explicitly instead of failing
+  obscurely.
+
 ### Changed
+
+- **Confinement hint in remote workspace results (Issue #705)** — when a
+  command running in a workspace exits non-zero and names a path the Landlock
+  ruleset keeps out of reach, the tool result gains one trailing line saying
+  so: the `Permission denied` users met on `~/.config/gh`, `~/.ssh` or
+  `~/.aws` is the confinement working, not a file-permission problem. A note
+  only — the exit code, the output and the audit record are unchanged. The
+  decision, the refused alternatives and the per-operation capability map are
+  recorded in `docs/workspace-credentials.md` and `docs/user-guide.md`.
 
 - **MinIO image source (Issue #699)** — `minio/minio` is no longer available on
   Docker Hub. Both compose files now pin the third-party `elestio/minio` by

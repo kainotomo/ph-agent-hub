@@ -410,9 +410,10 @@ The connection is created in **Account Settings → Remote workspaces**.
 
 1. Click **Add workspace** and enter a name, host, port, SSH user and an
    absolute root directory.
-2. Install your own SSH key: either let the hub generate an Ed25519 key or
-   import an existing OpenSSH/PEM private key. The generated public key is
-   shown once so you can add it to `~/.ssh/authorized_keys` on the machine.
+2. Install your own SSH key: click **Generate a new key** and the hub creates
+   an Ed25519 key immediately and shows the public half, or click **Import a
+   key** to paste an existing OpenSSH/PEM private key and then **Install key**.
+   Add the public key to `~/.ssh/authorized_keys` on the machine.
 3. Click **Test**. The test checks the SSH handshake, host key, authentication
    and root directory. The first test reports the host-key fingerprint and asks
    you to trust it explicitly; the pin is stored only after you confirm. The

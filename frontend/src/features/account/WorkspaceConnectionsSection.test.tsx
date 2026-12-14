@@ -191,17 +191,133 @@ describe("WorkspaceConnectionsSection", () => {
       await screen.findByText("SSH key — Dev box"),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Install key" }));
+    await user.click(
+      screen.getByRole("button", { name: "Generate a new key" }),
+    );
 
     await waitFor(() =>
-      expect(mocks.setWorkspaceCredential).toHaveBeenCalledWith(
-        "conn-new",
-        expect.objectContaining({ generate: true }),
-      ),
+      expect(mocks.setWorkspaceCredential).toHaveBeenCalledWith("conn-new", {
+        generate: true,
+        private_key: null,
+        passphrase: null,
+      }),
     );
     expect(
       await screen.findByDisplayValue(credential().public_key),
     ).toBeInTheDocument();
+  });
+
+  it("generates a key in one click from Add key", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.setWorkspaceCredential.mockResolvedValue(credential());
+
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /Add key/i }));
+
+    expect(screen.queryByRole("button", { name: "Install key" })).toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: "Generate a new key" }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.setWorkspaceCredential).toHaveBeenCalledTimes(1),
+    );
+    expect(mocks.setWorkspaceCredential).toHaveBeenCalledWith("conn-1", {
+      generate: true,
+      private_key: null,
+      passphrase: null,
+    });
+    expect(
+      await screen.findByDisplayValue(credential().public_key),
+    ).toBeInTheDocument();
+  });
+
+  it("imports a private key", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.setWorkspaceCredential.mockResolvedValue(credential());
+
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /Add key/i }));
+    await user.click(screen.getByRole("button", { name: "Import a key" }));
+
+    expect(screen.getByRole("button", { name: "Install key" })).toBeDisabled();
+
+    const keyText = "-----BEGIN OPENSSH PRIVATE KEY-----FAKE";
+    await user.type(
+      screen.getByPlaceholderText("-----BEGIN OPENSSH PRIVATE KEY-----"),
+      keyText,
+    );
+    expect(screen.getByRole("button", { name: "Install key" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Install key" }));
+
+    await waitFor(() =>
+      expect(mocks.setWorkspaceCredential).toHaveBeenCalledWith("conn-1", {
+        generate: false,
+        private_key: keyText,
+        passphrase: null,
+      }),
+    );
+  });
+
+  it("reports a generation failure inside the dialog", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.setWorkspaceCredential.mockRejectedValue(
+      new Error("The SSH key could not be generated"),
+    );
+
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /Add key/i }));
+    await user.click(
+      screen.getByRole("button", { name: "Generate a new key" }),
+    );
+
+    expect(
+      await screen.findByText("The SSH key could not be generated"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("SSH key — Dev box")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Generate a new key" }),
+    ).toBeEnabled();
+    expect(screen.queryByDisplayValue(credential().public_key)).toBeNull();
+  });
+
+  it("forwards the passphrase with the generated key", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.setWorkspaceCredential.mockResolvedValue(credential());
+
+    renderSection();
+    await user.click(await screen.findByRole("button", { name: /Add key/i }));
+    await user.type(
+      screen.getByPlaceholderText("Used only to unlock the key inside the hub"),
+      "s3cret",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Generate a new key" }),
+    );
+
+    await waitFor(() =>
+      expect(mocks.setWorkspaceCredential).toHaveBeenCalledWith("conn-1", {
+        generate: true,
+        private_key: null,
+        passphrase: "s3cret",
+      }),
+    );
   });
 
   it("tests a connection and requires explicit host-key trust", async () => {

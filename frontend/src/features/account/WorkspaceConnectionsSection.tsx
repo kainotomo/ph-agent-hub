@@ -287,36 +287,45 @@ function KeyModal({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const [mode, setMode] = useState<"generate" | "import">("generate");
+  const [step, setStep] = useState<"choose" | "import" | "result">("choose");
   const [privateKey, setPrivateKey] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<WorkspaceCredentialData | null>(null);
 
   useEffect(() => {
     if (!connection) return;
-    setMode("generate");
+    setStep("choose");
     setPrivateKey("");
     setPassphrase("");
+    setError(null);
     setResult(null);
   }, [connection]);
 
   if (!connection) return null;
 
-  const handleSave = async () => {
+  // Issue #701 — generating a key is an action, not a mode: it PUTs straight
+  // away.  Import stays two-step (paste the key, then install it).
+  const submit = async (generate: boolean) => {
+    if (saving) return;
     setSaving(true);
+    setError(null);
     try {
       const saved = await setWorkspaceCredential(connection.id, {
-        generate: mode === "generate",
-        private_key: mode === "import" ? privateKey : null,
+        generate,
+        private_key: generate ? null : privateKey,
         passphrase: passphrase || null,
       });
       setResult(saved);
+      setStep("result");
       message.success("SSH key installed");
       onSaved();
     } catch (err) {
-      message.error(errorMessage(err, "Could not install the SSH key"));
+      // Reported inside the dialog so the failure stays visible while the
+      // user retries instead of vanishing with a toast.
+      setError(errorMessage(err, "Could not install the SSH key"));
     } finally {
       setSaving(false);
     }
@@ -358,22 +367,13 @@ function KeyModal({
                   okButtonProps={{ danger: true }}
                   onConfirm={handleRemove}
                 >
-                  <Button danger loading={removing}>
+                  <Button danger loading={removing} disabled={saving}>
                     Remove key
                   </Button>
                 </Popconfirm>
               ) : null,
               <Button key="cancel" onClick={onClose}>
                 Cancel
-              </Button>,
-              <Button
-                key="save"
-                type="primary"
-                loading={saving}
-                onClick={handleSave}
-                disabled={mode === "import" && !privateKey.trim()}
-              >
-                Install key
               </Button>,
             ]
       }
@@ -414,21 +414,15 @@ function KeyModal({
             message="One key per user"
             description="Even a shared workspace uses your own key. The hub stores it encrypted and never returns it."
           />
-          <Space>
-            <Button
-              type={mode === "generate" ? "primary" : "default"}
-              onClick={() => setMode("generate")}
-            >
-              Generate a new key
-            </Button>
-            <Button
-              type={mode === "import" ? "primary" : "default"}
-              onClick={() => setMode("import")}
-            >
-              Import a key
-            </Button>
-          </Space>
-          {mode === "import" ? (
+          {connection.has_credential && (
+            <Alert
+              type="warning"
+              showIcon
+              message="You already have a key for this workspace"
+              description="Generating or importing a key replaces the one stored for you. The old key keeps working on the remote machine until you remove it from ~/.ssh/authorized_keys."
+            />
+          )}
+          {step === "import" ? (
             <div>
               <Text strong>Private key</Text>
               <Input.TextArea
@@ -455,6 +449,49 @@ function KeyModal({
               style={{ marginTop: 6 }}
             />
           </div>
+          {error && <Alert type="error" showIcon message={error} />}
+          <Space>
+            {step === "import" ? (
+              <>
+                <Button
+                  type="primary"
+                  loading={saving}
+                  disabled={!privateKey.trim()}
+                  onClick={() => void submit(false)}
+                >
+                  Install key
+                </Button>
+                <Button
+                  disabled={saving}
+                  onClick={() => {
+                    setError(null);
+                    setStep("choose");
+                  }}
+                >
+                  Back
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  type="primary"
+                  loading={saving}
+                  onClick={() => void submit(true)}
+                >
+                  Generate a new key
+                </Button>
+                <Button
+                  disabled={saving}
+                  onClick={() => {
+                    setError(null);
+                    setStep("import");
+                  }}
+                >
+                  Import a key
+                </Button>
+              </>
+            )}
+          </Space>
         </Space>
       )}
     </Modal>

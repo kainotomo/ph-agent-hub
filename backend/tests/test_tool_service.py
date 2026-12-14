@@ -451,6 +451,39 @@ class TestSubagentConfigValidation:
                 config=config,
             )
 
+    async def test_workspace_grant_rejects_unknown_value(self, db_session: AsyncSession, test_tenant):
+        """Should reject a subagent tool with an unknown workspace_grant."""
+        config = {
+            "instructions": "You are a subagent.",
+            "model_role": "@reasoning",
+            "workspace_grant": "everything",
+        }
+        with pytest.raises(ValidationError, match="workspace_grant"):
+            await create_tool(
+                db_session,
+                tenant_id=test_tenant.id,
+                name="Bad Grant",
+                type="subagent",
+                config=config,
+            )
+
+    async def test_max_steps_must_be_bounded_integer(self, db_session: AsyncSession, test_tenant):
+        """Should reject a subagent tool with an out-of-range or non-integer max_steps."""
+        for bad in (0, 501, True, "12"):
+            config = {
+                "instructions": "You are a subagent.",
+                "model_role": "@reasoning",
+                "max_steps": bad,
+            }
+            with pytest.raises(ValidationError, match="max_steps"):
+                await create_tool(
+                    db_session,
+                    tenant_id=test_tenant.id,
+                    name="Bad Steps",
+                    type="subagent",
+                    config=config,
+                )
+
     async def test_update_subagent_config_validated(self, db_session: AsyncSession, test_tenant):
         """Should validate subagent config on update and accept valid config."""
         tool = await create_tool(

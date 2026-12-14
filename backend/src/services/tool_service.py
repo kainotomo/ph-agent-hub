@@ -6,6 +6,7 @@ from sqlalchemy import select, or_, delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.exceptions import NotFoundError, ValidationError
+from ..core.config import settings
 from ..agents.workflows.roles import MODEL_ROLES, is_role_reference
 from ..db.orm.groups import ToolGroup, UserGroupMember
 from ..db.orm.tools import Tool
@@ -212,6 +213,25 @@ def _validate_subagent_config(config: dict | None) -> None:
         ):
             raise ValidationError(
                 "Subagent 'timeout_s' must be a positive integer."
+            )
+
+    workspace_grant = config.get("workspace_grant")
+    if workspace_grant is not None:
+        if workspace_grant not in ("off", "write", "full"):
+            raise ValidationError(
+                "Subagent 'workspace_grant' must be one of: off, write, full."
+            )
+
+    max_steps = config.get("max_steps")
+    if max_steps is not None:
+        ceiling = int(getattr(settings, "AGENT_MAX_STEPS_CEILING", 500))
+        if (
+            isinstance(max_steps, bool)
+            or not isinstance(max_steps, int)
+            or not 1 <= max_steps <= ceiling
+        ):
+            raise ValidationError(
+                f"Subagent 'max_steps' must be an integer between 1 and {ceiling}."
             )
 
     include_session_context = config.get("include_session_context")

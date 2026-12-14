@@ -3,6 +3,7 @@
 # =============================================================================
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -121,6 +122,61 @@ async def test_delegate_child_pool_excludes_siblings_and_approval(monkeypatch):
     assert captured["delegate_name"] == "delegate_to_researcher"
     assert captured["tenant_id"] == "t1"
     assert captured["session_id"] == "s1"
+    assert captured["grant"] == "off"
+    assert captured["approval_withheld"] == ["send_email"]
+
+
+async def test_delegate_forwards_workspace_grant(monkeypatch):
+    captured: dict = {}
+
+    async def _fake_run_child(**kwargs):
+        captured.update(kwargs)
+        return "ok", {"tokens_in": 0, "tokens_out": 0}
+
+    monkeypatch.setattr(subagent_mod, "_run_child", _fake_run_child)
+
+    pool = [SimpleNamespace(name="web_search", approval_mode="never_require")]
+    _append_subagent_delegates(
+        pool,
+        [_row(config={
+            "instructions": "i",
+            "model_role": "@general",
+            "workspace_grant": "full",
+        })],
+        tenant_id="t1",
+        session_id="s1",
+        session_data={"id": "s1"},
+    )
+
+    await pool[-1].func(SimpleNamespace(metadata={"call_id": "c"}), task="t")
+
+    assert captured["grant"] == "full"
+
+
+async def test_delegate_exception_returns_structured_error_with_partial(monkeypatch):
+    async def _boom(**kwargs):
+        kwargs["partial_sink"].append("partial work ")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(subagent_mod, "_run_child", _boom)
+
+    pool = [SimpleNamespace(name="web_search", approval_mode="never_require")]
+    _append_subagent_delegates(
+        pool,
+        [_row()],
+        tenant_id="t1",
+        session_id="s1",
+        session_data={"id": "s1"},
+    )
+
+    result = await pool[-1].func(
+        SimpleNamespace(metadata={"call_id": "c"}), task="t"
+    )
+
+    payload = json.loads(result)
+    assert payload["reason"] == "child_error"
+    assert payload["partial_output"] == "partial work "
+    assert "boom" in payload["error"]
 
 
 async def test_delegate_tool_deny_is_subtractive(monkeypatch):

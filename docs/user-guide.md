@@ -245,7 +245,7 @@ account this chat may use; leaving it on *All connected accounts (default)*
 keeps the current behaviour where the agent can use any connected account. The
 choice applies to this session only and is remembered when you reopen it.
 
-**Subagents.** A subagent appears as `delegate_to_<name>` when the AI decides to hand work off. With **Auto Tool Selection** on (the default), a subagent your administrator shared with you is offered automatically and is not dropped by the selection limit. With it off, activate the subagent here or mark it **Always-on**. If you cannot see a subagent, ask your administrator to make it Public or add you to its group.
+**Subagents.** A subagent appears as `delegate_to_<name>` when the AI decides to hand work off. With **Auto Tool Selection** on (the default), a subagent your administrator shared with you is offered automatically and is not dropped by the selection limit. With it off, activate the subagent here or mark it **Always-on**. If you cannot see a subagent, ask your administrator to make it Public or add you to its group. When your administrator enabled the persona's workspace grant, the delegated agent can change files in the workspace you bound — and, with the full grant, run commands — recording every action in the workspace audit log. Without a grant it can only read and search, and it returns the edits for the assistant to apply after you approve each diff.
 
 ### 6.3 Always-On Tools
 

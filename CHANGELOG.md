@@ -7,9 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased]
+## [4.1.0] — 2026-12-14
 
 ### Added
+
+- **Fully capable sub-agents (Issue #706)** — a `subagent` persona can carry a
+  standing `workspace_grant`: `off` (default, read-only workspace), `write`
+  (file mutations inside the workspace root) or `full` (writes plus shell
+  commands). Under a grant a delegated child no longer pauses for approval:
+  the hub mints the single-use workspace token, executes the action once and
+  records an approved `chat_run_approvals` row plus an audit row under the
+  session user (policy `delegation_grant`). The child receives the tool result
+  and keeps iterating, so delegated work reads, edits, runs commands and
+  verifies in one run. `max_steps` is now a per-persona tool-round cap
+  (1–500, falling back to `SUBAGENT_MAX_STEPS`). Docs:
+  `docs/admin-guide.md` §7.4, `docs/remote-workspaces-gate.md`.
 
 - **GitHub issue, PR, commit and CI verbs (Issue #705)** — `get_issue`,
   `update_issue` (state, title, body or the complete label list),
@@ -21,6 +33,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   obscurely.
 
 ### Changed
+
+- **Workspace approval gate recognises delegated runs (Issue #706)** — the
+  gate marks each wrapped workspace tool with its connection's review mode, so
+  a persona's grant decides exactly which gated tools a child receives: the
+  child's pool expands the workspace MCP container into individual tools and
+  withholds the ones outside the grant instead of handing over a tool it can
+  never use. A child runs in a non-pausable workspace context; an uncovered
+  gated call is refused with `approval_outside_grant` (or
+  `approval_unavailable` with no grant) and audited, never raised into the
+  delegation.
 
 - **Confinement hint in remote workspace results (Issue #705)** — when a
   command running in a workspace exits non-zero and names a path the Landlock
@@ -37,6 +59,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and CI uses the same digest. `docs/deployment.md` records the source, digest,
   release and a backup/restore/cutover/rollback runbook, and a regression test
   keeps CI and compose from drifting.
+
+### Fixed
+
+- **A blocked sub-agent no longer discards its work (Issue #706)** — an
+  approval request, a step-cap hit, a timeout or a cancellation now returns a
+  structured result to the parent: the child's accumulated `partial_output`,
+  a named `reason`, `steps_completed`, `tools_used`, the `withheld_tools` and
+  a `guidance` line saying what to do next. The `subagent_error` transcript
+  event carries the reason, and the child's system prompt states its
+  capabilities (and, for a read-only child, the exact edit-instruction format
+  the parent can apply).
 
 ## [4.0.0] — 2026-12-12
 

@@ -532,9 +532,11 @@ async def test_create_pending_write_maps_plan_metadata():
             error_data=error_data,
             request_id="req-w",
             tool_call_id="call-w",
+            grant="full",
         )
     assert display == {"request_id": "req-w"}
     kwargs = create_pending.await_args.kwargs
+    assert {"rule": "delegation_grant", "match": "full"} in kwargs["policy"]
     assert kwargs["plan_id"] == plan_id
     assert kwargs["plan_sha256"] == plan_sha
     assert kwargs["expected_sha256"] == expected
@@ -544,3 +546,421 @@ async def test_create_pending_write_maps_plan_metadata():
     assert kwargs["additions"] == 1
     assert kwargs["deletions"] == 1
     assert "content" not in kwargs["arguments"]
+
+
+# ---------------------------------------------------------------------------
+# Issue #706 — delegation grant, child context and auto-approval
+# ---------------------------------------------------------------------------
+
+
+def _write_approval_error():
+    plan_id = "0" * 32
+    plan_sha = "a" * 64
+    expected = "b" * 64
+    command_hash = workspace_gate.workspace_tokens.canonical_apply_plan_hash(
+        plan_id, plan_sha, expected
+    )
+    return ToolExecutionException(
+        json.dumps(
+            {
+                "error": {
+                    "code": "approval_required",
+                    "message": "review required",
+                    "data": {
+                        "kind": "write",
+                        "plan_id": plan_id,
+                        "plan_sha256": plan_sha,
+                        "expected_sha256": expected,
+                        "command_hash": command_hash,
+                        "path": "src/a.py",
+                        "operation": "update",
+                        "diff": "--- a/src/a.py\n+++ b/src/a.py\n",
+                        "diff_truncated": False,
+                        "additions": 1,
+                        "deletions": 1,
+                        "review_mode": "destructive",
+                    },
+                }
+            }
+        )
+    )
+
+
+def _parent_context():
+    return workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="edit the file",
+    )
+
+
+def _mcp_tool_with_review(review_mode, *functions):
+    tool = _mcp_tool(*functions)
+    if review_mode is None:
+        tool._phub_workspace_meta.pop("review_mode", None)
+    else:
+        tool._phub_workspace_meta["review_mode"] = review_mode
+    return tool
+
+
+def test_install_gate_marks_approval_capability_per_review_mode():
+    for mode, expected in (
+        ("off", False),
+        ("destructive", True),
+        ("always", True),
+        (None, True),
+    ):
+        fn = _fn(func=AsyncMock(return_value="ok"))
+        tool = _mcp_tool_with_review(mode, fn)
+        assert workspace_gate.install_workspace_gate(tool) == 1
+        assert fn._phub_approval_capable is expected
+
+
+def test_grant_covers_table():
+    assert workspace_gate.grant_covers("write_file", "off") is False
+    assert workspace_gate.grant_covers("write_file", "write") is True
+    assert workspace_gate.grant_covers("write_file", "full") is True
+    assert workspace_gate.grant_covers("exec", "write") is False
+    assert workspace_gate.grant_covers("exec", "full") is True
+    assert workspace_gate.grant_covers("read_file", "off") is True
+    assert workspace_gate.grant_covers("exec", "bogus") is False
+
+
+def test_begin_child_run_copies_identity_and_is_non_pausable():
+    parent_token = _parent_context()
+    try:
+        child_token = workspace_gate.begin_child_run("full")
+        child = workspace_gate.current_context()
+        assert child is not None
+        assert child.grant == "full"
+        assert child.pauses_allowed is False
+        assert child.run_id == "run-1"
+        assert child.session_id == "sess-1"
+        assert child.user_id == "user-1"
+        assert child.pending is None
+        workspace_gate.end_child_run(child_token)
+        parent = workspace_gate.current_context()
+        assert parent is not None
+        assert parent.pauses_allowed is True
+        assert parent.grant == "off"
+    finally:
+        workspace_gate.reset_run_context(parent_token)
+
+
+def test_begin_child_run_without_parent_is_noop():
+    assert workspace_gate.current_context() is None
+    assert workspace_gate.begin_child_run("full") is None
+
+
+async def test_child_with_grant_off_is_refused_and_audited():
+    async def gated_write(ctx=None, **kwargs):
+        raise _write_approval_error()
+
+    fn = _fn(remote="write_file", func=gated_write)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    parent_token = _parent_context()
+    child_token = workspace_gate.begin_child_run("off")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(side_effect=AssertionError("must not create a pending row")),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_write",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"path": "src/a.py", "content": "x"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(parent_token)
+
+    assert isinstance(result, str) and "approval_unavailable" in result
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "approval_unavailable"
+
+
+async def test_grant_write_auto_approves_write():
+    async def gated_write(ctx=None, **kwargs):
+        raise _write_approval_error()
+
+    fn = _fn(remote="write_file", func=gated_write)
+    container = _mcp_tool(fn)
+    workspace_gate.install_workspace_gate(container)
+
+    parent_token = _parent_context()
+    child_token = workspace_gate.begin_child_run("write")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value={"request_id": "req-1"}),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_approve_as_grant",
+            AsyncMock(return_value={"request_id": "req-1", "token": "t"}),
+        ) as approve, patch.object(
+            workspace_gate,
+            "_execute_grant",
+            AsyncMock(return_value=("applied result", "executed")),
+        ) as execute:
+            result = await fn.func(
+                ctx=_ctx({"path": "src/a.py", "content": "new"})
+            )
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(parent_token)
+
+    assert result == "applied result"
+    assert create_pending.await_args.kwargs["grant"] == "write"
+    approve.assert_awaited_once()
+    execute.assert_awaited_once()
+    assert execute.await_args.kwargs["mcp_tool"] is container
+    assert execute.await_args.kwargs["cap_chars"] is None
+    # Auto-approval never leaves a pending slot for the parent runner.
+    assert workspace_gate.current_context() is None
+
+
+async def test_grant_write_refuses_exec():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    parent_token = _parent_context()
+    child_token = workspace_gate.begin_child_run("write")
+    try:
+        with patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(parent_token)
+
+    assert isinstance(result, str) and "approval_outside_grant" in result
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "approval_outside_grant"
+
+
+async def test_grant_full_auto_approves_exec():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    parent_token = _parent_context()
+    child_token = workspace_gate.begin_child_run("full")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value={"request_id": "req-1"}),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_approve_as_grant",
+            AsyncMock(return_value={"request_id": "req-1", "token": "t"}),
+        ), patch.object(
+            workspace_gate,
+            "_execute_grant",
+            AsyncMock(
+                return_value=(
+                    "[exit_code=0 cwd=/srv/app duration_ms=1 output_bytes=0 truncated=false]",
+                    "executed",
+                )
+            ),
+        ) as execute:
+            result = await fn.func(ctx=_ctx({"command": "git status"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(parent_token)
+
+    assert "exit_code=0" in result
+    assert create_pending.await_args.kwargs["grant"] == "full"
+    execute.assert_awaited_once()
+
+
+async def test_auto_approve_persistence_failure_is_named():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    parent_token = _parent_context()
+    child_token = workspace_gate.begin_child_run("full")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(side_effect=RuntimeError("db down")),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(parent_token)
+
+    assert isinstance(result, str) and "approval_state_error" in result
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "approval_state_error"
+
+
+async def test_auto_approve_requires_auditable_actor():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    token = workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="clean",
+    )
+    child_token = workspace_gate.begin_child_run("full")
+    try:
+        with patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(token)
+
+    assert isinstance(result, str) and "approval_unavailable" in result
+    audit.assert_awaited_once()
+
+
+async def test_approve_as_grant_mints_bound_token_for_plan():
+    context = SimpleNamespace(
+        run_id="run-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        session_id="sess-1",
+    )
+    approval_row = SimpleNamespace(
+        arguments_encrypted=json.dumps({"plan_id": "0" * 32, "path": "a.py"}),
+        plan_id="0" * 32,
+        remote_tool="write_file",
+        command_hash="c" * 64,
+    )
+    minted = SimpleNamespace(
+        token="phub1.a.b", token_id="tid", expires_at=object()
+    )
+
+    class _FakeDb:
+        async def get(self, model, ident):
+            return SimpleNamespace(id=ident)
+
+    class _SessionCtx:
+        async def __aenter__(self):
+            return _FakeDb()
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    with patch("src.db.base.AsyncSessionLocal", lambda: _SessionCtx()), patch.object(
+        workspace_gate.workspace_approvals,
+        "get_by_request_id",
+        AsyncMock(return_value=approval_row),
+    ), patch.object(
+        workspace_gate.workspace_tokens,
+        "get_or_create_approval_keypair",
+        AsyncMock(return_value=("priv", "pub")),
+    ), patch.object(
+        workspace_gate.workspace_tokens,
+        "mint_approval_token",
+        MagicMock(return_value=minted),
+    ) as mint, patch.object(
+        workspace_gate.workspace_approvals,
+        "approve",
+        AsyncMock(return_value=approval_row),
+    ) as approve, patch.object(
+        workspace_gate.workspace_approvals,
+        "to_resume_grant",
+        MagicMock(return_value={"request_id": "req-1", "token": "phub1.a.b"}),
+    ):
+        grant = await workspace_gate._approve_as_grant(
+            context, {"id": "conn-1"}, "req-1"
+        )
+
+    kwargs = mint.call_args.kwargs
+    assert kwargs["run_id"] == "run-1"
+    assert kwargs["tool"] == "apply_plan"
+    assert kwargs["command_hash"] == "c" * 64
+    assert kwargs["args"] == {"plan_id": "0" * 32, "path": "a.py"}
+    assert approve.await_args.kwargs["resume_run_id"] == "run-1"
+    assert approve.await_args.kwargs["user"].id == "user-1"
+    assert approve.await_args.kwargs["token_id"] == "tid"
+    assert grant == {"request_id": "req-1", "token": "phub1.a.b"}
+
+
+async def test_approve_as_grant_uses_remote_tool_for_commands():
+    context = SimpleNamespace(
+        run_id="run-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        session_id="sess-1",
+    )
+    approval_row = SimpleNamespace(
+        arguments_encrypted=json.dumps({"command": "git status"}),
+        plan_id=None,
+        remote_tool="exec",
+        command_hash="d" * 64,
+    )
+    minted = SimpleNamespace(token="phub1.a.b", token_id="tid", expires_at=object())
+
+    class _FakeDb:
+        async def get(self, model, ident):
+            return SimpleNamespace(id=ident)
+
+    class _SessionCtx:
+        async def __aenter__(self):
+            return _FakeDb()
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    with patch("src.db.base.AsyncSessionLocal", lambda: _SessionCtx()), patch.object(
+        workspace_gate.workspace_approvals,
+        "get_by_request_id",
+        AsyncMock(return_value=approval_row),
+    ), patch.object(
+        workspace_gate.workspace_tokens,
+        "get_or_create_approval_keypair",
+        AsyncMock(return_value=("priv", "pub")),
+    ), patch.object(
+        workspace_gate.workspace_tokens,
+        "mint_approval_token",
+        MagicMock(return_value=minted),
+    ) as mint, patch.object(
+        workspace_gate.workspace_approvals,
+        "approve",
+        AsyncMock(return_value=approval_row),
+    ), patch.object(
+        workspace_gate.workspace_approvals,
+        "to_resume_grant",
+        MagicMock(return_value={"request_id": "req-2"}),
+    ):
+        await workspace_gate._approve_as_grant(context, {"id": "conn-1"}, "req-2")
+
+    assert mint.call_args.kwargs["tool"] == "exec"
+    assert mint.call_args.kwargs["command_hash"] == "d" * 64
+    assert mint.call_args.kwargs["args"] == {"command": "git status"}

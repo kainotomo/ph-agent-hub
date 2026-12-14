@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.agents import workspace_gate
 from src.agents.subagent_bus import SubagentBus
 from src.tools.subagent import _run_child
 
@@ -391,3 +392,188 @@ async def test_final_response_text_takes_precedence(child_env):
     text, _ = await _run(bus, stream)
 
     assert text == "complete answer"
+
+
+def _approval_request(name="workspace_write_file"):
+    return SimpleNamespace(
+        type="function_approval_request",
+        function_call=SimpleNamespace(name=name),
+    )
+
+
+async def test_approval_request_keeps_partial_work_and_names_tool(child_env):
+    bus = SubagentBus("sess-1")
+    final = SimpleNamespace(text="", usage_details=None)
+    stream = _FakeStream(
+        [
+            _update(_text("I read the files. ")),
+            _update(_call("c1", "workspace_read_file", '{"path":"a.py"}')),
+            _update(_result("c1", "workspace_read_file", "content")),
+            _update(_call("c2", "workspace_write_file", '{"path":"a.py"}')),
+            _update(_approval_request()),
+        ],
+        final,
+    )
+
+    text, _ = await _run(
+        bus, stream, approval_withheld=["workspace_write_file"]
+    )
+
+    payload = json.loads(text)
+    assert payload["reason"] == "approval_required"
+    assert payload["partial_output"] == "I read the files."
+    assert "workspace_write_file" in payload["error"]
+    assert payload["tools_used"] == ["workspace_read_file"]
+    assert payload["withheld_tools"] == ["workspace_write_file"]
+    assert "apply the change yourself" in payload["guidance"].lower()
+    events = _events(bus)
+    assert [e["event"] for e in events][-1] == "subagent_error"
+    assert json.loads(events[-1]["data"])["reason"] == "approval_required"
+
+
+class _ApprovalRaisingStream:
+    """Yields one text chunk, then raises MAF's approval exception."""
+
+    def __init__(self):
+        self._index = 0
+        self._final_result = None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._index == 0:
+            self._index += 1
+            return _update(_text("partial answer"))
+        from agent_framework import UserInputRequiredException
+
+        raise UserInputRequiredException([])
+
+    async def aclose(self):
+        return None
+
+    async def get_final_response(self):
+        return SimpleNamespace(text="", usage_details=None)
+
+
+async def test_raised_approval_exception_keeps_partial_work(child_env):
+    bus = SubagentBus("sess-1")
+
+    text, _ = await _run(bus, _ApprovalRaisingStream())
+
+    payload = json.loads(text)
+    assert payload["reason"] == "approval_required"
+    assert payload["partial_output"] == "partial answer"
+
+
+async def test_step_cap_returns_partial_work_and_reason(child_env):
+    bus = SubagentBus("sess-1")
+    tool = _child_tool()
+    tool.config = dict(tool.config, max_steps=1)
+    stream = _FakeStream(
+        [
+            _update(_text("working on it ")),
+            _update(_call("c1", "web_search", '{"q":"x"}')),
+            _update(_result("c1", "web_search", "result text")),
+            _update(_text("never reached")),
+        ],
+        SimpleNamespace(text="", usage_details=None),
+    )
+
+    text, _ = await _run(bus, stream, tool=tool)
+
+    payload = json.loads(text)
+    assert payload["reason"] == "step_limit"
+    assert payload["steps_completed"] == 1
+    assert "after 1 tool rounds" in payload["error"]
+    assert "working on it" in payload["partial_output"]
+
+
+async def test_invalid_max_steps_falls_back_to_global_default(child_env):
+    bus = SubagentBus("sess-1")
+    tool = _child_tool()
+    tool.config = dict(tool.config, max_steps="bogus")
+    stream = _FakeStream(
+        [
+            _update(_call("c1", "web_search", '{"q":"x"}')),
+            _update(_result("c1", "web_search", "result text")),
+        ],
+        SimpleNamespace(text="done", usage_details=None),
+    )
+
+    text, _ = await _run(bus, stream, tool=tool)
+
+    assert text == "done"
+
+
+class _ContextCapturingStream(_FakeStream):
+    """Records the workspace context visible while the child streams."""
+
+    def __init__(self, updates, final):
+        super().__init__(updates, final)
+        self.captured = None
+
+    async def __anext__(self):
+        if self.captured is None:
+            self.captured = workspace_gate.current_context()
+        return await super().__anext__()
+
+
+async def test_child_runs_in_non_pausable_context_with_grant(child_env):
+    bus = SubagentBus("sess-1")
+    stream = _ContextCapturingStream([], SimpleNamespace(text="done", usage_details=None))
+    parent_token = workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="do the task",
+    )
+    try:
+        text, _ = await _run(bus, stream, grant="full")
+        parent = workspace_gate.current_context()
+    finally:
+        workspace_gate.reset_run_context(parent_token)
+
+    assert text == "done"
+    captured = stream.captured
+    assert captured is not None
+    assert captured.pauses_allowed is False
+    assert captured.grant == "full"
+    assert captured.run_id == "run-1"
+    assert captured.user_id == "user-1"
+    # The parent's context is restored once the child finished.
+    assert parent is not None
+    assert parent.pauses_allowed is True
+    assert parent.grant == "off"
+
+
+async def test_capability_block_describes_grant(child_env):
+    bus = SubagentBus("sess-1")
+    stream = _FakeStream([], SimpleNamespace(text="done", usage_details=None))
+    capable = SimpleNamespace(name="workspace_write_file", _phub_approval_capable=True)
+
+    await _run(
+        bus,
+        stream,
+        grant="full",
+        child_pool=[capable],
+        approval_withheld=[],
+    )
+
+    instructions = _FakeAgent.instances[-1].kwargs["instructions"]
+    assert "You may modify the workspace and run commands" in instructions
+    assert "## Task" in instructions
+
+
+async def test_capability_block_for_read_only_child(child_env):
+    bus = SubagentBus("sess-1")
+    stream = _FakeStream([], SimpleNamespace(text="done", usage_details=None))
+
+    await _run(bus, stream, grant="off", approval_withheld=["workspace_write_file"])
+
+    instructions = _FakeAgent.instances[-1].kwargs["instructions"]
+    assert "read-only access to the remote workspace" in instructions
+    assert "workspace_write_file" in instructions
+    assert "EXPECTED_SHA256" in instructions

@@ -468,11 +468,12 @@ Tools extend agent capabilities — they can call external APIs, query ERPNext i
   "instructions": "You research a topic and return a concise, source-cited summary.",
   "model_role": "@general",
   "tool_deny": ["send_email"],
+  "workspace_grant": "full",
   "temperature": 0.2,
   "timeout_s": 300
 }
 ```
-`instructions` and `model_role` are required. The top-level **Approval required** flag gates the delegation itself: when ON, every `delegate_to_*` call needs operator approval before the child runs.
+`instructions` and `model_role` are required. `workspace_grant` (`off` default, `write` or `full`) is the persona's standing permission to use approval-gated workspace tools: `full` lets the child write files and run shell commands in a reviewed workspace; `off` leaves it read-only (edit instructions only). The top-level **Approval required** flag gates the delegation itself: when ON, every `delegate_to_*` call needs operator approval before the child runs.
 
 5. Set **Enabled** to ON
 6. Configure **Public** access — when ON, all tenant users can use the tool regardless of group membership. New subagent tools default to Public; see §7.4.
@@ -506,7 +507,7 @@ local TF-IDF-like hashing (256‑dim).
 
 ### 7.4 Subagents (delegated agents)
 
-A `subagent` tool is a persona, not a capability of its own: the parent session's agent calls `delegate_to_<slug>` and the child runs with a copy of the parent session's already-resolved tool set. Delegated tools are removed from that copy (nesting is exactly one level), `tool_deny` subtracts further, and approval-gated tools are withheld and reported to the child. A persona can therefore never grant a capability the parent session did not already have.
+A `subagent` tool is a persona, not a capability of its own: the parent session's agent calls `delegate_to_<slug>` and the child runs with a copy of the parent session's already-resolved tool set. Delegated tools are removed from that copy (nesting is exactly one level), `tool_deny` subtracts further, and approval-gated tools are withheld unless the persona's `workspace_grant` covers them. A persona can therefore never grant a capability the parent session did not already have; a grant only decides whether the child may execute the approval-gated workspace tools it already inherits (see below).
 
 **Configuration**
 
@@ -517,6 +518,8 @@ A `subagent` tool is a persona, not a capability of its own: the parent session'
 | `tool_deny` | no | List of tool names the child must not receive. |
 | `temperature` | no | 0–2; defaults to the parent turn's temperature. |
 | `timeout_s` | no | Child run timeout in seconds; falls back to `SUBAGENT_TIMEOUT`. |
+| `workspace_grant` | no | `off` (default), `write` or `full`: which approval-gated workspace tools the child may execute without pausing. `full` lets it write and run shell commands; see "Delegated agents and workspace approvals (Issue #706)" below. |
+| `max_steps` | no | Tool-round cap for the child (1–500); falls back to `SUBAGENT_MAX_STEPS`. |
 | **Approval required** (top-level) | no | When ON, the `delegate_to_*` call itself requires approval. |
 
 **Activation chain — from Create to a delegated read**
@@ -529,6 +532,20 @@ A `subagent` tool is a persona, not a capability of its own: the parent session'
 6. The model sees `delegate_to_<slug>` (the slug comes from the tool name) and can hand it a `task`.
 
 **Diagnostics.** If a delegate cannot be built for an enabled persona (for example a malformed config on an old row), the run continues and emits a `warning` SSE event with `code = "subagent_delegate_build_failed"` plus the tool id/name; the backend also logs `subagent_delegate_build_failed` at ERROR. Auto-select logs the personas it retained and any excluded by Public/group at INFO.
+
+**Delegated agents and workspace approvals (Issue #706).** A delegated child runs as a stream inside the parent's run: it has no run id, approval row, SSE channel or resume path of its own, so it can never pause for a human approval. What it may do is decided by the persona's `workspace_grant` and the workspace connection's `review_mode`:
+
+| `workspace_grant` | Approval-gated workspace tools the child receives | Effect |
+|---|---|---|
+| `off` (default) | none | Read-only workspace (read, list, search, git inspection). The child is told to return exact edit instructions for the parent to apply. |
+| `write` | `write_file`, `edit_file`, `delete_file` | The child edits files inside the workspace root; shell tools (`exec`, `run_start`) stay withheld and are reported. |
+| `full` | all of them | The child writes **and** runs shell commands. |
+
+- In review mode `off` no tool is gated, so the grant makes no difference.
+- In review mode `destructive` or `always`, when the helper refuses a gated call, the hub resolves it under the grant: it creates the approval row, approves it as the session user, mints the single-use token bound to that exact command/plan and run id, and executes the action once — no pause, no lost work, no content re-entering the parent conversation.
+- **Who approves:** the administrator who sets `workspace_grant`. There is no per-change approval card under a grant. The session user is recorded as actor and approver, every action is audited (the approval row's policy carries `delegation_grant`), and each auto-approved action leaves an approved-then-consumed `chat_run_approvals` row.
+- A child that is blocked anyway (a tool outside its grant, timeout, step cap `max_steps`, cancellation) returns its accumulated work plus a named `reason`, the tools it used and the tools that were withheld; the parent model is told what to do instead.
+- Known limitation: the top-level **Approval required** flag gates the `delegate_to_*` call, not workspace changes. In plain chat the runner only pauses for workspace-gate approvals, so that flag does not currently prevent a granted child from writing — treat `workspace_grant` as the write/shell consent switch.
 
 ---
 

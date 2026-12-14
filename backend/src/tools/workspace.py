@@ -421,6 +421,10 @@ async def build_workspace_mcp_tool(
                 "name": connection.name,
                 "host": connection.host,
                 "root_path": connection.root_path,
+                # Issue #706 — the gate needs the review mode to decide
+                # whether its tools can ever require approval (and therefore
+                # whether a delegated child may hold them).
+                "review_mode": review_mode,
             }
             mcp_tool._phub_cleanup = cleanup  # type: ignore[attr-defined]
             return [mcp_tool]

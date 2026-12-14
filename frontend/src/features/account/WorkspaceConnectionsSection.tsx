@@ -102,12 +102,14 @@ function ConnectionFormModal({
         root_path: connection.root_path,
         host_key_fingerprint: connection.host_key_fingerprint ?? "",
         review_mode: connection.review_mode ?? "destructive",
+        max_session_access: connection.max_session_access ?? "workspace",
       });
     } else {
       form.setFieldsValue({
         port: 22,
         shared: false,
         review_mode: "destructive",
+        max_session_access: "workspace",
       });
     }
   }, [open, connection, form]);
@@ -130,6 +132,9 @@ function ConnectionFormModal({
         review_mode: String(
           values.review_mode ?? "destructive",
         ) as "off" | "destructive" | "always",
+        max_session_access: String(
+          values.max_session_access ?? "workspace",
+        ) as "read_only" | "workspace" | "full",
         host_key_fingerprint:
           typeof values.host_key_fingerprint === "string" &&
           values.host_key_fingerprint.trim()
@@ -233,6 +238,19 @@ function ConnectionFormModal({
                       label: "Off — rely on git diff and the audit log",
                     },
                   ]),
+            ]}
+          />
+        </Form.Item>
+        <Form.Item
+          name="max_session_access"
+          label="Maximum session access"
+          extra="Sessions on this workspace can choose up to this level. Lowering it downgrades live sessions on their next run."
+        >
+          <Select
+            options={[
+              { value: "read_only", label: "Read-only" },
+              { value: "workspace", label: "Workspace write (recommended)" },
+              { value: "full", label: "Full access" },
             ]}
           />
         </Form.Item>

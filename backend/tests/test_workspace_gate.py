@@ -629,6 +629,21 @@ def test_grant_covers_table():
     assert workspace_gate.grant_covers("exec", "bogus") is False
 
 
+def test_session_access_helpers_table():
+    assert (
+        workspace_gate.effective_access(
+            "full", {"max_session_access": "workspace"}
+        )
+        == "workspace"
+    )
+    assert workspace_gate.effective_access("full", None) == "workspace"
+    assert workspace_gate.effective_access("ask", None) == "ask"
+    assert workspace_gate.access_covers_tools("workspace") is True
+    assert workspace_gate.access_covers_tools("full") is True
+    assert workspace_gate.access_covers_tools("read_only") is False
+    assert workspace_gate.access_covers_tools("ask") is False
+
+
 def test_begin_child_run_copies_identity_and_is_non_pausable():
     parent_token = _parent_context()
     try:
@@ -846,6 +861,263 @@ async def test_auto_approve_requires_auditable_actor():
 
     assert isinstance(result, str) and "approval_unavailable" in result
     audit.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Issue #711 — session-scoped access levels
+# ---------------------------------------------------------------------------
+
+
+def _mcp_tool_with_access(access, workspace_path, *functions):
+    tool = _mcp_tool(*functions)
+    tool._phub_workspace_meta["access"] = access
+    tool._phub_workspace_meta["workspace_path"] = workspace_path
+    return tool
+
+
+def _session_context(access):
+    return workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="sess-1",
+        user_id="user-1",
+        tenant_id="tenant-1",
+        is_temporary=False,
+        user_message="work in the workspace",
+        access=access,
+    )
+
+
+async def test_read_only_refuses_file_mutation_before_the_helper():
+    original = AsyncMock(return_value="must not run")
+    fn = _fn(remote="write_file", func=original)
+    workspace_gate.install_workspace_gate(
+        _mcp_tool_with_access("read_only", "projects/repo", fn)
+    )
+    token = _session_context("read_only")
+    try:
+        with patch.object(
+            workspace_gate.workspace_audit,
+            "record_write",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(
+                ctx=_ctx({"path": "a.txt", "content": "new"})
+            )
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert isinstance(result, str) and "session_read_only" in result
+    original.assert_not_called()
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "session_read_only"
+
+
+async def test_read_only_refuses_approval_required_for_exec():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(
+        _mcp_tool_with_access("read_only", None, fn)
+    )
+    token = _session_context("read_only")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(side_effect=AssertionError("must not create a pending row")),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert isinstance(result, str) and "session_read_only" in result
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "session_read_only"
+
+
+async def test_workspace_session_auto_approves_with_session_policy():
+    async def gated_write(ctx=None, **kwargs):
+        raise _write_approval_error()
+
+    fn = _fn(remote="write_file", func=gated_write)
+    workspace_gate.install_workspace_gate(
+        _mcp_tool_with_access("workspace", "projects/repo", fn)
+    )
+    token = _session_context("workspace")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value={"request_id": "req-1"}),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_approve_as_grant",
+            AsyncMock(return_value={"request_id": "req-1", "token": "t"}),
+        ) as approve, patch.object(
+            workspace_gate,
+            "_execute_grant",
+            AsyncMock(return_value=("applied result", "executed")),
+        ) as execute:
+            result = await fn.func(
+                ctx=_ctx({"path": "src/a.py", "content": "new"})
+            )
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert result == "applied result"
+    kwargs = create_pending.await_args.kwargs
+    assert kwargs["access"] == "workspace"
+    approve.assert_awaited_once()
+    execute.assert_awaited_once()
+
+
+async def test_full_session_auto_approves_gated_exec():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(
+        _mcp_tool_with_access("full", "projects/repo", fn)
+    )
+    token = _session_context("full")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value={"request_id": "req-1"}),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_approve_as_grant",
+            AsyncMock(return_value={"request_id": "req-1", "token": "t"}),
+        ), patch.object(
+            workspace_gate,
+            "_execute_grant",
+            AsyncMock(
+                return_value=(
+                    "[exit_code=0 cwd=/srv/app duration_ms=1 output_bytes=0 truncated=false]",
+                    "executed",
+                )
+            ),
+        ) as execute:
+            result = await fn.func(ctx=_ctx({"command": "make build"}))
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert "exit_code=0" in result
+    assert create_pending.await_args.kwargs["access"] == "full"
+    execute.assert_awaited_once()
+
+
+async def test_create_pending_uses_session_access_policy():
+    class _DummySession:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *exc):
+            return False
+
+    context = SimpleNamespace(
+        tenant_id="tenant-1",
+        session_id="sess-1",
+        run_id="run-1",
+        user_id="user-1",
+        user_message="update the workspace",
+    )
+    function_tool = SimpleNamespace(name="workspace_exec")
+    approval = SimpleNamespace()
+    with patch(
+        "src.db.base.AsyncSessionLocal", lambda: _DummySession()
+    ), patch.object(
+        workspace_gate.workspace_approvals,
+        "create_pending",
+        AsyncMock(return_value=approval),
+    ) as create_pending, patch.object(
+        workspace_gate.workspace_approvals,
+        "display_payload",
+        MagicMock(return_value={"request_id": "req-1"}),
+    ):
+        await workspace_gate._create_pending(
+            context=context,
+            connection={"id": "conn-1", "name": "Dev box", "access": "workspace"},
+            function_tool=function_tool,
+            remote_tool="exec",
+            arguments={"command": "make build"},
+            error_data={
+                "findings": [{"rule": "rm", "match": "rm"}],
+                "command_hash": "a" * 64,
+                "env_keys": [],
+                "tool": "exec",
+            },
+            request_id="req-1",
+            tool_call_id="call-1",
+            grant="off",
+            access="workspace",
+        )
+    policy = create_pending.await_args.kwargs["policy"]
+    assert {"rule": "session_access", "match": "workspace"} in policy
+    assert not any(entry.get("rule") == "delegation_grant" for entry in policy)
+
+
+def test_begin_child_run_clamps_grant_to_session_level():
+    cases = {
+        ("ask", "off"): "off",
+        ("ask", "write"): "write",
+        ("ask", "full"): "full",
+        ("read_only", "off"): "off",
+        ("read_only", "write"): "off",
+        ("read_only", "full"): "off",
+        ("workspace", "off"): "off",
+        ("workspace", "write"): "write",
+        ("workspace", "full"): "write",
+        ("full", "off"): "off",
+        ("full", "write"): "write",
+        ("full", "full"): "full",
+    }
+    for (parent_access, persona_grant), expected in cases.items():
+        token = _session_context(parent_access)
+        try:
+            child_token = workspace_gate.begin_child_run(persona_grant)
+            child = workspace_gate.current_context()
+            assert child is not None
+            assert child.grant == expected, (
+                parent_access,
+                persona_grant,
+                child.grant,
+            )
+            workspace_gate.end_child_run(child_token)
+        finally:
+            workspace_gate.reset_run_context(token)
+
+
+async def test_audit_payload_records_access_and_workspace_path():
+    async def ok(ctx=None, **kwargs):
+        return [Content.from_text(
+            "[exit_code=0 cwd=/srv/app duration_ms=1 output_bytes=0 truncated=false]"
+        )]
+
+    fn = _fn(remote="exec", func=ok)
+    workspace_gate.install_workspace_gate(
+        _mcp_tool_with_access("workspace", "projects/repo", fn)
+    )
+    token = _session_context("workspace")
+    try:
+        with patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            await fn.func(ctx=_ctx({"command": "ls"}))
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    connection = audit.await_args.kwargs["connection"]
+    assert connection["access"] == "workspace"
+    assert connection["workspace_path"] == "projects/repo"
 
 
 async def test_approve_as_grant_mints_bound_token_for_plan():

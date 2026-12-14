@@ -59,6 +59,8 @@ async def create_session(
     auto_select_tools: bool = True,
     folder_id: str | None = None,
     workspace_connection_id: str | None = None,
+    workspace_access: str = "ask",
+    workspace_path: str | None = None,
 ) -> Session:
     """Create a new permanent session.
 
@@ -101,6 +103,8 @@ async def create_session(
         auto_select_tools=auto_select_tools,
         folder_id=folder_id,
         workspace_connection_id=workspace_connection_id,
+        workspace_access=workspace_access,
+        workspace_path=workspace_path,
     )
     if id is not None:
         session.id = id
@@ -1241,6 +1245,10 @@ async def finalize_session(
             "cross_session_retrieval_enabled"
         ),
         workspace_connection_id=workspace_connection_id,
+        # Issue #711 — the temporary session's own access level and workspace
+        # carry over when it is finalised into a permanent row.
+        workspace_access=temp_data.get("workspace_access") or "ask",
+        workspace_path=temp_data.get("workspace_path"),
     )
     db.add(session)
     await db.flush()

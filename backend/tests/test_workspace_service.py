@@ -362,6 +362,163 @@ class TestBinding:
 
 
 # ---------------------------------------------------------------------------
+# Issue #711 — session-scoped access level and folder
+# ---------------------------------------------------------------------------
+
+
+class TestSessionAccess:
+    def test_clean_workspace_path_accepts_and_normalises(self):
+        assert workspace_service.clean_workspace_path(None) is None
+        assert workspace_service.clean_workspace_path("") is None
+        assert workspace_service.clean_workspace_path(".") is None
+        assert (
+            workspace_service.clean_workspace_path("projects//repo/")
+            == "projects/repo"
+        )
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "/srv/app",
+            "..",
+            "../secret",
+            "projects/../secret",
+            "a\x00b",
+            "a\nb",
+            "a" * 1025,
+        ],
+    )
+    def test_clean_workspace_path_rejects_escapes(self, value):
+        with pytest.raises(ValidationError):
+            workspace_service.clean_workspace_path(value)
+
+    def test_effective_access_table(self):
+        cases = {
+            ("ask", "read_only"): "ask",
+            ("ask", "workspace"): "ask",
+            ("ask", "full"): "ask",
+            ("read_only", "workspace"): "read_only",
+            ("workspace", "read_only"): "read_only",
+            ("workspace", "workspace"): "workspace",
+            ("full", "workspace"): "workspace",
+            ("full", "full"): "full",
+        }
+        for (chosen, ceiling), expected in cases.items():
+            assert (
+                workspace_service.effective_session_access(chosen, ceiling)
+                == expected
+            )
+
+    async def test_assert_access_within_cap_rejects_explicit_widening(
+        self, db_session, test_user
+    ):
+        connection = await workspace_service.create_connection(
+            db_session,
+            test_user,
+            name="Capped box",
+            host="capped.example.com",
+            ssh_user="dev",
+            root_path="/srv/capped",
+            max_session_access="workspace",
+        )
+        workspace_service.assert_access_within_cap("workspace", connection)
+        workspace_service.assert_access_within_cap("ask", connection)
+        with pytest.raises(ValidationError) as exc:
+            workspace_service.assert_access_within_cap("full", connection)
+        assert exc.value.extra["code"] == "access_exceeds_connection"
+
+    async def test_bind_above_cap_is_rejected(
+        self, db_session, test_user, permanent_session
+    ):
+        capped = await workspace_service.create_connection(
+            db_session,
+            test_user,
+            name="Read-only box",
+            host="readonly.example.com",
+            ssh_user="dev",
+            root_path="/srv/readonly",
+            max_session_access="read_only",
+        )
+        await workspace_service.set_credential(
+            db_session, test_user, capped, generate=True
+        )
+        with pytest.raises(ValidationError) as exc:
+            await workspace_service.bind_session_workspace(
+                db_session,
+                test_user,
+                permanent_session.id,
+                capped,
+                workspace_access="workspace",
+                workspace_path="projects/repo",
+            )
+        assert exc.value.extra["code"] == "access_exceeds_connection"
+        await db_session.refresh(permanent_session)
+        assert permanent_session.workspace_connection_id is None
+
+    async def test_rebind_different_connection_resets_level_and_folder(
+        self, db_session, test_user, connection, credential, permanent_session
+    ):
+        second = await workspace_service.create_connection(
+            db_session,
+            test_user,
+            name="Second box",
+            host="second.example.com",
+            ssh_user="dev",
+            root_path="/srv/second",
+        )
+        await workspace_service.set_credential(
+            db_session, test_user, second, generate=True
+        )
+        await workspace_service.bind_session_workspace(
+            db_session,
+            test_user,
+            permanent_session.id,
+            connection,
+            workspace_access="workspace",
+            workspace_path="projects/repo",
+        )
+        await db_session.refresh(permanent_session)
+        assert permanent_session.workspace_access == "workspace"
+        assert permanent_session.workspace_path == "projects/repo"
+
+        second_bound = await workspace_service.bind_session_workspace(
+            db_session, test_user, permanent_session.id, second
+        )
+        assert second_bound.workspace_connection_id == second.id
+        assert second_bound.workspace_access == "ask"
+        assert second_bound.workspace_path is None
+
+        supplied = await workspace_service.bind_session_workspace(
+            db_session,
+            test_user,
+            permanent_session.id,
+            second,
+            workspace_access="workspace",
+            workspace_path="apps/new",
+        )
+        assert supplied.workspace_access == "workspace"
+        assert supplied.workspace_path == "apps/new"
+
+    async def test_unbind_resets_level_and_folder(
+        self, db_session, test_user, connection, credential, permanent_session
+    ):
+        await workspace_service.bind_session_workspace(
+            db_session,
+            test_user,
+            permanent_session.id,
+            connection,
+            workspace_access="workspace",
+            workspace_path="projects/repo",
+        )
+        session = await workspace_service.unbind_session_workspace(
+            db_session, test_user, permanent_session.id
+        )
+        assert session.workspace_connection_id is None
+        assert session.workspace_access == "ask"
+        assert session.workspace_path is None
+
+
+# ---------------------------------------------------------------------------
 # Disable / delete
 # ---------------------------------------------------------------------------
 

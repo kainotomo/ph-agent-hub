@@ -64,6 +64,14 @@ class WorkspaceConnection(Base):
     review_mode: Mapped[str] = mapped_column(
         String(16), nullable=False, default="destructive", server_default="destructive"
     )
+    # Issue #711 — the highest session access level this connection allows:
+    # read_only, workspace (default) or full.  A session picks its own level
+    # (sessions.workspace_access) and the effective level is the lower of the
+    # two, so a shared connection cannot be widened beyond what its owner
+    # granted.
+    max_session_access: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="workspace", server_default="workspace"
+    )
     tool_id: Mapped[str | None] = mapped_column(
         CHAR(36), ForeignKey("tools.id", ondelete="SET NULL"), nullable=True
     )

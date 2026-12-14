@@ -16,6 +16,10 @@ import {
   listWorkspaces,
   setSessionWorkspace,
 } from "../../../services/workspaces";
+import {
+  WorkspaceAccessControl,
+  type SessionAccess,
+} from "./WorkspaceAccessControl";
 
 const { Text } = Typography;
 
@@ -25,12 +29,22 @@ interface WorkspaceSelectorProps {
   /** Persisted session values (ignored for pending sessions). */
   workspaceConnectionId?: string | null;
   workspaceName?: string | null;
+  /** Issue #711 — persisted session access level and directory. */
+  workspaceAccess?: string | null;
+  workspacePath?: string | null;
+  /** Issue #711 — the ceiling the connection puts on the access level. */
+  workspaceMaxAccess?: string | null;
   /** Pending session selection, owned by ChatWindow. */
   pendingWorkspaceId?: string | null;
   onPendingWorkspaceChange?: (
     id: string | null,
     name: string | null,
   ) => void;
+  /** Issue #711 — pending session access level and directory (ChatWindow). */
+  pendingWorkspaceAccess?: string | null;
+  pendingWorkspacePath?: string | null;
+  onPendingWorkspaceAccessChange?: (access: string | null) => void;
+  onPendingWorkspacePathChange?: (path: string | null) => void;
   /** Called after a persisted-session binding succeeds. */
   onBound?: (id: string | null, name: string | null) => void;
   /** Compact toolbar variant: no label, no tag, icon-only manage button. */
@@ -42,8 +56,15 @@ export function WorkspaceSelector({
   isPending,
   workspaceConnectionId = null,
   workspaceName = null,
+  workspaceAccess = null,
+  workspacePath = null,
+  workspaceMaxAccess = null,
   pendingWorkspaceId = null,
   onPendingWorkspaceChange,
+  pendingWorkspaceAccess = null,
+  pendingWorkspacePath = null,
+  onPendingWorkspaceAccessChange,
+  onPendingWorkspacePathChange,
   onBound,
   compact = false,
 }: WorkspaceSelectorProps) {
@@ -58,6 +79,17 @@ export function WorkspaceSelector({
   const connections = data?.items ?? [];
   const selectedId = isPending ? pendingWorkspaceId : workspaceConnectionId;
   const selectedName = isPending ? null : workspaceName;
+  // Issue #711 — the access level and directory the session runs under.
+  const selectedAccess = isPending
+    ? (pendingWorkspaceAccess ?? "ask")
+    : (workspaceAccess ?? "ask");
+  const selectedPath = isPending ? pendingWorkspacePath : workspacePath;
+  const selectedConnection = connections.find(
+    (connection) => connection.id === selectedId,
+  );
+  const maxAccess = isPending
+    ? (selectedConnection?.max_session_access ?? "workspace")
+    : (workspaceMaxAccess ?? selectedConnection?.max_session_access ?? "workspace");
 
   const options = useMemo(() => {
     const items = connections.map((connection) => {
@@ -127,7 +159,9 @@ export function WorkspaceSelector({
     }
 
     try {
-      const result = await setSessionWorkspace(sessionId, nextId);
+      const result = await setSessionWorkspace(sessionId, {
+        workspace_connection_id: nextId,
+      });
       await queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
       onBound?.(result.workspace_connection_id, result.workspace_name);
@@ -141,6 +175,58 @@ export function WorkspaceSelector({
         err instanceof Error && err.message
           ? err.message
           : "Could not change the workspace";
+      message.error(text);
+    }
+  };
+
+  // Issue #711 — the access level belongs to the session, so it is saved with
+  // the session (never on the connection) and only offered up to the ceiling
+  // the connection allows.
+  const handleAccessChange = async (next: SessionAccess) => {
+    if (isPending) {
+      onPendingWorkspaceAccessChange?.(next);
+      return;
+    }
+    try {
+      await setSessionWorkspace(sessionId, { workspace_access: next });
+      await queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      message.success(
+        next === "ask"
+          ? "Changes will ask for approval again"
+          : `Workspace access: ${next}`,
+      );
+    } catch (err) {
+      const text =
+        err instanceof Error && err.message
+          ? err.message
+          : "Could not change the workspace access level";
+      message.error(text);
+    }
+  };
+
+  // Issue #711 — the session directory inside the connection root.  Committed
+  // on blur/Enter (the backend normalises it and refuses escapes).
+  const handlePathCommit = async (next: string | null) => {
+    if (next === (selectedPath ?? null)) {
+      return;
+    }
+    if (isPending) {
+      onPendingWorkspacePathChange?.(next);
+      return;
+    }
+    try {
+      await setSessionWorkspace(sessionId, { workspace_path: next });
+      await queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      message.success(
+        next ? `Session workspace: ${next}` : "Session workspace: connection root",
+      );
+    } catch (err) {
+      const text =
+        err instanceof Error && err.message
+          ? err.message
+          : "Could not change the session workspace directory";
       message.error(text);
     }
   };
@@ -161,6 +247,22 @@ export function WorkspaceSelector({
           onChange={handleChange}
           notFoundContent={isLoading ? "Loading…" : "No workspaces available"}
         />
+        {selectedId && (
+          <WorkspaceAccessControl
+            sessionId={sessionId}
+            isPending={isPending}
+            workspaceConnectionId={selectedId}
+            workspaceName={selectedName ?? selectedConnection?.name ?? null}
+            host={selectedConnection?.host ?? null}
+            rootPath={selectedConnection?.root_path ?? null}
+            access={selectedAccess}
+            path={selectedPath ?? null}
+            maxAccess={maxAccess}
+            onAccessChange={handleAccessChange}
+            onPathChange={handlePathCommit}
+            compact
+          />
+        )}
         <Button
           size="small"
           icon={<SettingOutlined />}
@@ -191,6 +293,21 @@ export function WorkspaceSelector({
         />
         {selectedId && selectedName && (
           <Tag color="geekblue">{selectedName}</Tag>
+        )}
+        {selectedId && (
+          <WorkspaceAccessControl
+            sessionId={sessionId}
+            isPending={isPending}
+            workspaceConnectionId={selectedId}
+            workspaceName={selectedName ?? selectedConnection?.name ?? null}
+            host={selectedConnection?.host ?? null}
+            rootPath={selectedConnection?.root_path ?? null}
+            access={selectedAccess}
+            path={selectedPath ?? null}
+            maxAccess={maxAccess}
+            onAccessChange={handleAccessChange}
+            onPathChange={handlePathCommit}
+          />
         )}
         {!hasUsable && (
           <Text type="secondary">

@@ -22,17 +22,22 @@ type Info struct {
 	Available     bool
 	NetworkDenied bool
 	NetworkNote   string
-	ErrCode       string
-	Detail        string
+	// ReadOnly (Issue #711) reports whether the root was mounted read-only.
+	ReadOnly bool
+	ErrCode  string
+	Detail   string
 }
 
 // Options configures the ruleset.
 type Options struct {
-	Root        string
-	StateDir    string
-	StateTmp    string
-	Home        string
-	DenyNetwork bool
+	Root     string
+	StateDir string
+	StateTmp string
+	Home     string
+	// ReadOnlyRoot (Issue #711) makes the whole root readable but not
+	// writable.  The helper's own state directories stay writable.
+	ReadOnlyRoot bool
+	DenyNetwork  bool
 }
 
 // DetectABI queries the kernel without creating a ruleset.
@@ -88,7 +93,7 @@ func Apply(opts Options) Info {
 	}
 
 	rules := []landlock.Rule{
-		landlock.RWDirs(opts.Root, opts.StateDir, opts.StateTmp),
+		landlock.RWDirs(opts.StateDir, opts.StateTmp),
 		landlock.RODirs("/usr", "/bin", "/sbin", "/lib", "/lib64", "/usr/local").IgnoreIfMissing(),
 		landlock.RODirs("/proc").IgnoreIfMissing(),
 		landlock.RODirs("/dev").IgnoreIfMissing(),
@@ -114,6 +119,14 @@ func Apply(opts Options) Info {
 			"/etc/ld.so.conf.d",
 			"/etc/profile.d",
 		).IgnoreIfMissing(),
+	}
+	info.ReadOnly = opts.ReadOnlyRoot
+	if opts.Root != "" {
+		if opts.ReadOnlyRoot {
+			rules = append([]landlock.Rule{landlock.RODirs(opts.Root)}, rules...)
+		} else {
+			rules = append([]landlock.Rule{landlock.RWDirs(opts.Root)}, rules...)
+		}
 	}
 	if opts.Home != "" {
 		homeRules := []landlock.Rule{

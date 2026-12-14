@@ -40,6 +40,18 @@ type Store struct {
 	Dir  string
 	Key  string
 	Root string
+	// DefaultCwd (Issue #711) is the directory a reset state starts in and
+	// the directory a saved cwd falls back to.  It is the session workspace
+	// inside Root; empty means Root itself.
+	DefaultCwd string
+}
+
+// defaultCwd returns the directory a reset state starts in.
+func (s *Store) defaultCwd() string {
+	if s.DefaultCwd != "" && Within(s.Root, s.DefaultCwd) {
+		return s.DefaultCwd
+	}
+	return s.Root
 }
 
 var keyRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -103,7 +115,7 @@ func NewState(root string) *State {
 // Load reads the state file. A missing, corrupt, oversized, or root-escaping
 // state is reset instead of failing the helper (the workspace still works).
 func (s *Store) Load() *State {
-	st := NewState(s.Root)
+	st := NewState(s.defaultCwd())
 	f, err := os.Open(s.FilePath())
 	if err != nil {
 		return st
@@ -152,7 +164,7 @@ func (s *Store) Save(st *State) error {
 	st.Env = RedactEnv(st.Env)
 	st.UpdatedAt = time.Now().UTC()
 	if st.Cwd == "" || !Within(s.Root, st.Cwd) {
-		st.Cwd = s.Root
+		st.Cwd = s.defaultCwd()
 	}
 	data, err := json.Marshal(st)
 	if err != nil {

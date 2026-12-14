@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -42,9 +43,46 @@ type Deps struct {
 	ConnectionID string
 	RunID        string
 	ReviewMode   string
-	Approval     *approval.Verifier
-	Audit        *audit.Writer
-	Logger       *slog.Logger
+	// Workspace (Issue #711) is the absolute path of the session's directory
+	// inside Root.  It is the starting cwd of a reset state and the default
+	// path of search and git; empty means Root itself.
+	Workspace string
+	Approval  *approval.Verifier
+	Audit     *audit.Writer
+	Logger    *slog.Logger
+}
+
+// workspaceRel is the session workspace relative to the root ("." if none).
+func (d *Deps) workspaceRel() string {
+	if d.Workspace == "" || !state.Within(d.Root.Path(), d.Workspace) {
+		return "."
+	}
+	rel, err := filepath.Rel(d.Root.Path(), d.Workspace)
+	if err != nil || rel == "." {
+		return "."
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return "."
+	}
+	return rel
+}
+
+// defaultPath returns p, or the session workspace when p is empty.
+func (d *Deps) defaultPath(p string) string {
+	if p != "" {
+		return p
+	}
+	return d.workspaceRel()
+}
+
+// workspaceRoot is the canonical absolute path of the session workspace, or
+// the workspace root when the workspace is unset or unreadable.
+func (d *Deps) workspaceRoot() string {
+	if d.Workspace == "" || !state.Within(d.Root.Path(), d.Workspace) {
+		return d.Root.Path()
+	}
+	return d.Workspace
 }
 
 func (d *Deps) guard() error {
@@ -264,9 +302,7 @@ func (d *Deps) search(ctx context.Context, req *mcp.CallToolRequest, in SearchIn
 	if err := d.guard(); err != nil {
 		return failure(err)
 	}
-	if in.Path == "" {
-		in.Path = "."
-	}
+	in.Path = d.defaultPath(in.Path)
 	if in.MaxResults <= 0 {
 		in.MaxResults = 200
 	}
@@ -339,9 +375,7 @@ func (d *Deps) gitStatus(ctx context.Context, req *mcp.CallToolRequest, in GitSt
 	if err := d.guard(); err != nil {
 		return failure(err)
 	}
-	if in.Path == "" {
-		in.Path = "."
-	}
+	in.Path = d.defaultPath(in.Path)
 	out, code, err := d.runGit(ctx, in.Path, []string{"status", "--porcelain=v1"})
 	if err != nil {
 		return failure(err)
@@ -361,9 +395,7 @@ func (d *Deps) gitDiff(ctx context.Context, req *mcp.CallToolRequest, in GitDiff
 	if err := d.guard(); err != nil {
 		return failure(err)
 	}
-	if in.Path == "" {
-		in.Path = "."
-	}
+	in.Path = d.defaultPath(in.Path)
 	args := []string{"diff", "--no-ext-diff", "--no-color"}
 	if in.Staged {
 		args = append(args, "--cached")
@@ -506,7 +538,7 @@ func (d *Deps) stateReset(ctx context.Context, req *mcp.CallToolRequest, in Stat
 	if err := d.guard(); err != nil {
 		return failure(err)
 	}
-	st := state.NewState(d.Root.Path())
+	st := state.NewState(d.workspaceRoot())
 	if err := d.Store.Save(st); err != nil {
 		return failure(&safefs.Error{Code: "state_error", Message: err.Error()})
 	}

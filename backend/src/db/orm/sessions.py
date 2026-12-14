@@ -56,6 +56,15 @@ class Session(Base):
     workspace_connection: Mapped[WorkspaceConnection | None] = relationship(
         "WorkspaceConnection", lazy="selectin"
     )
+    # Issue #711 — the access level belongs to the session: ask (default,
+    # pause per action), read_only, workspace or full.  The connection puts a
+    # ceiling on it (workspace_connections.max_session_access).
+    workspace_access: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="ask", server_default="ask"
+    )
+    # Issue #711 — optional directory inside the connection root the session
+    # works in.  NULL means the connection root itself.
+    workspace_path: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     thinking_enabled: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     reasoning_effort: Mapped[str | None] = mapped_column(String(10), nullable=True, default=None)
     temperature: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
@@ -81,6 +90,27 @@ class Session(Base):
         """Active workspace name, read without triggering async lazy IO."""
         connection = self.__dict__.get("workspace_connection")
         return connection.name if connection is not None else None
+
+    @property
+    def workspace_max_access(self) -> str | None:
+        """Issue #711 — the ceiling the bound connection puts on this session."""
+        connection = self.__dict__.get("workspace_connection")
+        return connection.max_session_access if connection is not None else None
+
+    @property
+    def workspace_effective_access(self) -> str:
+        """Issue #711 — stored level after the connection ceiling is applied."""
+        if not self.workspace_connection_id:
+            return "ask"
+        connection = self.__dict__.get("workspace_connection")
+        if connection is None:
+            return self.workspace_access or "ask"
+        # Imported lazily: workspace_service imports this ORM module.
+        from ...services.workspace_service import effective_session_access
+
+        return effective_session_access(
+            self.workspace_access, connection.max_session_access
+        )
 
     # Many-to-many: tags via session_tags join table
     tags: Mapped[list["Tag"]] = relationship(

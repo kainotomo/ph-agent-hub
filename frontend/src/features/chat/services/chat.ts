@@ -54,6 +54,13 @@ export interface SessionData {
   /** Issue #692 — remote workspace bound to this session. */
   workspace_connection_id?: string | null;
   workspace_name?: string | null;
+  /** Issue #711 — the session's workspace access level (ask, read_only,
+   * workspace, full), the directory inside the connection root it works in,
+   * and the ceiling the connection puts on the level. */
+  workspace_access?: string | null;
+  workspace_path?: string | null;
+  workspace_max_access?: string | null;
+  workspace_effective_access?: string | null;
   /** Which search scopes matched this session (title/content/tag). Only
    * populated on results from the session search endpoint. */
   matched_fields?: string[];
@@ -191,6 +198,9 @@ export function createSession(data: {
   tool_accounts?: Record<string, string> | null;
   /** Issue #692 — pending workspace selection for a new session. */
   workspace_connection_id?: string | null;
+  /** Issue #711 — the session's workspace access level and directory. */
+  workspace_access?: string | null;
+  workspace_path?: string | null;
 }): Promise<SessionData> {
   return api<SessionData>("/chat/session", {
     method: "POST",
@@ -267,6 +277,9 @@ export function updateSession(
     temperature?: number | null;
     /** Issue #526 — move the session into a folder, or null for "Unfiled". */
     folder_id?: string | null;
+    /** Issue #711 — the session's workspace access level and directory. */
+    workspace_access?: string | null;
+    workspace_path?: string | null;
   },
 ): Promise<SessionData> {
   return api<SessionData>(`/chat/session/${id}`, {

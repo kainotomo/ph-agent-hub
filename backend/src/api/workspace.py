@@ -71,6 +71,8 @@ class WorkspaceConnectionCreate(BaseModel):
     # Issue #695 — file-change review gate.  Admin-shared connections may not
     # select "off".
     review_mode: Literal["off", "destructive", "always"] = "destructive"
+    # Issue #711 — the highest session access level this connection allows.
+    max_session_access: Literal["read_only", "workspace", "full"] = "workspace"
     shared: bool = False
 
     @field_validator("host_key_fingerprint")
@@ -87,6 +89,8 @@ class WorkspaceConnectionUpdate(BaseModel):
     root_path: str | None = Field(default=None, min_length=1, max_length=1024)
     host_key_fingerprint: str | None = Field(default=None, max_length=4096)
     review_mode: Literal["off", "destructive", "always"] | None = None
+    # Issue #711 — the ceiling a connection puts on its sessions' access level.
+    max_session_access: Literal["read_only", "workspace", "full"] | None = None
 
     @field_validator("host_key_fingerprint")
     @classmethod
@@ -116,6 +120,8 @@ class WorkspaceConnectionResponse(BaseModel):
     host_key_fingerprint: str | None
     enabled: bool
     review_mode: str
+    # Issue #711 — the ceiling this connection puts on a session's access.
+    max_session_access: str = "workspace"
     shared: bool
     can_manage: bool
     has_credential: bool
@@ -174,6 +180,9 @@ def _connection_response(
         host_key_fingerprint=connection.host_key_fingerprint,
         enabled=connection.enabled,
         review_mode=connection.review_mode or "destructive",
+        max_session_access=(
+            getattr(connection, "max_session_access", None) or "workspace"
+        ),
         shared=workspace_service.is_shared(connection),
         can_manage=workspace_service.can_manage(connection, user),
         has_credential=credential is not None,
@@ -272,6 +281,7 @@ async def create_connection(
         host_key_fingerprint=body.host_key_fingerprint,
         review_mode=body.review_mode,
         shared=body.shared,
+        max_session_access=body.max_session_access,
     )
     await _audit(
         db,
@@ -286,6 +296,7 @@ async def create_connection(
             "ssh_user": connection.ssh_user,
             "root_path": connection.root_path,
             "review_mode": connection.review_mode,
+            "max_session_access": connection.max_session_access,
             "shared": workspace_service.is_shared(connection),
         },
     )
@@ -316,7 +327,10 @@ async def update_connection(
         current_user,
         "workspace.connection_updated",
         connection,
-        payload={"fields": sorted(fields)},
+        payload={
+            "fields": sorted(fields),
+            "max_session_access": connection.max_session_access,
+        },
     )
     credential = await workspace_service.get_credential(
         db, current_user, connection

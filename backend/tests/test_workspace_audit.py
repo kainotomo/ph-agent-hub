@@ -97,3 +97,31 @@ async def test_write_payload_has_no_content(monkeypatch):
     assert "content" not in payload
     assert "a.txt" in encoded
     assert payload["sha256"] == "a" * 64
+
+
+async def test_payload_records_access_level_and_workspace_path(monkeypatch):
+    async def fake_write(**kwargs):
+        return kwargs["payload"]
+
+    monkeypatch.setattr(workspace_audit, "_write", fake_write)
+    payload = await workspace_audit.record_command(
+        actor_user_id="user-1",
+        tenant_id="tenant-1",
+        session_id="sess-1",
+        run_id="run-1",
+        connection={
+            "id": "conn-1",
+            "name": "Dev box",
+            "host": "dev.example.com",
+            "root_path": "/srv/app",
+            "access": "workspace",
+            "workspace_path": "projects/repo",
+        },
+        tool_name="workspace_exec",
+        remote_tool="exec",
+        command="make build",
+        cwd=None,
+        result="executed",
+    )
+    assert payload["connection"]["access"] == "workspace"
+    assert payload["connection"]["workspace_path"] == "projects/repo"

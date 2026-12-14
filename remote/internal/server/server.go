@@ -21,10 +21,13 @@ func New(deps *tools.Deps, info sandbox.Info, logger *slog.Logger) *mcp.Server {
 		Tools: &mcp.ToolCapabilities{ListChanged: false},
 	}
 	extension := map[string]any{
-		"protocol":         version.Protocol,
-		"helper_version":   version.Version,
-		"landlock_abi":     info.ABI,
-		"network_denied":   info.NetworkDenied,
+		"protocol":       version.Protocol,
+		"helper_version": version.Version,
+		"landlock_abi":   info.ABI,
+		"network_denied": info.NetworkDenied,
+		// Issue #711 — report the additive launch flags.
+		"read_only":        info.ReadOnly,
+		"workspace":        deps.Workspace,
 		"state_persistent": true,
 		"policy_version":   policy.Version,
 		"approval": map[string]any{

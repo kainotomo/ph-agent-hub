@@ -77,6 +77,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Backend image no longer re-pushes apt-get and Playwright layers on every
+  version bump (Issue #717)** — since Issue #697 the final build stage copied
+  the version-dependent `phub-remote` helper artifacts first, right after
+  `FROM`, so every version bump invalidated every layer below it and each
+  release re-pushed (and every deployment re-pulled) the `apt-get` runtime
+  dependencies and the Playwright Chromium browser — hundreds of megabytes for
+  a few MB of actual change. The helper `COPY` now sits last, after `COPY . .`
+  and the `GIT_COMMIT` metadata, so a version bump invalidates only the
+  application code layer and the ~17 MB helper layer. A comment on the final
+  stage states the "version-dependent layers go last" invariant, and two new
+  unit tests in `backend/tests/test_release_path.py` guard the ordering of both
+  the final stage and the builder stage (which was already ordered correctly).
+
 - **Helper release assets for bare version tags** — a release tagged `4.1.2`
   (without the leading `v`) never triggered `Remote Helper Release`, so the
   backend Dockerfile failed downloading the helper assets with a bare

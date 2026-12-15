@@ -63,12 +63,15 @@ RUN set -eux; \
     fi
 
 # ── Final stage ────────────────────────────────────────────────────────────
+# Layer-ordering invariant (Issue #717): instructions whose content changes on
+# every version bump — above all the phub-remote helper COPY — belong at the
+# END of this stage.  Docker's layer cache is a parent-digest chain, so a
+# version-dependent layer placed earlier invalidates every instruction below
+# it: the apt-get runtime dependencies and the Playwright Chromium browser are
+# then rebuilt with new filesystem digests and re-pushed on every release.
 FROM python:3.14-slim
 
 WORKDIR /app
-
-# Issue #697 — the helper artifacts the automatic installer pushes.
-COPY --from=builder /opt/phub-remote /opt/phub-remote
 
 # Install runtime system dependencies for:
 # - weasyprint (libpango, libcairo, libgdk-pixbuf, libffi)
@@ -103,6 +106,12 @@ COPY . .
 # context), so a session export can name the build that produced it.
 ARG GIT_COMMIT=""
 ENV GIT_COMMIT=${GIT_COMMIT}
+
+# Issue #697 — the helper artifacts the automatic installer pushes.
+# Keep this the LAST filesystem layer: its content changes with every version
+# bump, and anything placed below it would be invalidated and re-pushed on
+# every release (Issue #717).
+COPY --from=builder /opt/phub-remote /opt/phub-remote
 
 EXPOSE 8000
 

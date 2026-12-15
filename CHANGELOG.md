@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **GitHub repository delivery and preflight (Issue #712)** — the `github`
+  tool gains `get_repo_access`, `create_branch`, `commit_files`, `create_tag`
+  and `create_release`, all bound to the existing tenant/per-user PAT and
+  `allowed_repos` allowlist. `get_repo_access(repo, branch, base, tag)` is the
+  one-call preflight: it returns `can_deliver`, per-action `capabilities`,
+  `hub_tools`, structured `blockers` (`no_token`, `invalid_credentials`,
+  `insufficient_permissions`, `network_unreachable`, `timeout`,
+  `repo_not_found_or_no_access`, `no_push_permission`, `repository_archived`,
+  `repo_not_allowed`, `unsupported_provider`), `warnings`, token source/scopes
+  (never the token), repository permissions, branch/tag existence, exact
+  `fallback_commands` and a `summary`. `create_branch`, `commit_files`,
+  `create_tag` and `create_release` complete the delivery flow with the
+  existing `create_pull_request`/`merge_pull_request`; branch/tag/release
+  creation is idempotent (`created: false`) and never force-updates, while
+  `commit_files` writes or deletes multiple paths in one API-authored commit
+  without preserving local SHAs, signatures or multi-commit history. Tests in
+  `backend/tests/test_github_tools.py`.
+
+- **Remote workspace delivery prompt block (Issue #712)** — a session bound to
+  a workspace connection now receives a `## Remote Workspace Delivery` system
+  prompt block: call `get_repo_access` once, use the hub tools when
+  `can_deliver`, otherwise tell the user once with `fallback_commands` and
+  stop probing; `ref_not_found` means a missing remote ref and
+  `no_credentials`/`network_unreachable` mean the hub cannot act. Covered by
+  `backend/tests/test_session_context.py`.
+
+### Changed
+
+- **Truthful GitHub delivery errors and list metadata (Issue #712)** — every
+  delivery failure carries `error_kind` (`no_credentials`,
+  `invalid_credentials`, `insufficient_permissions`, `network_unreachable`,
+  `timeout`, `repo_not_found_or_no_access`, `ref_not_found`, `path_not_found`,
+  `unsupported_provider`), and a 404 is disambiguated between a missing
+  branch/ref/tag/commit and a missing or inaccessible repository instead of
+  being reported as a repository error. `list_pull_requests` and `list_issues`
+  add `count`, `has_more`, `state` and `per_page`, and an empty page now
+  carries a note that it is the API answer for that filter at that moment, not
+  proof the repository has no items.
+
+- **Workspace helper announces and explains network confinement (Issue #712)**
+  — when the helper denies network (Landlock ABI ≥ 4; `--allow-network` opts
+  out), its MCP server instructions and `exec`/`run_start` descriptions say
+  network access is denied, and failed commands whose output matches a
+  network-denial or connection pattern gain one trailing note (the existing
+  filesystem note takes precedence; at most one note, duplicates suppressed).
+  `remote/internal/tools/confinement_test.go` covers the network note.
+
+### Fixed
+
+- **Workspace credentials documentation corrected (Issue #712)** —
+  `docs/workspace-credentials.md` §1 incorrectly said a confined command could
+  reach the network; it now documents the default Landlock network denial
+  (TCP bind/connect from ABI 4, UDP from ABI 10, `--allow-network` opt-out).
+  The decision record also documents the delivery verbs, preflight, error
+  kinds and fallback handoff; `docs/user-guide.md` and `docs/admin-guide.md`
+  describe the delivery ability and token permission requirements (classic
+  `repo`/`public_repo`; fine-grained Contents, Pull requests and Releases
+  write, plus Issues write for issue verbs).
+
 ## [4.1.1] — 2026-12-14
 
 ### Fixed

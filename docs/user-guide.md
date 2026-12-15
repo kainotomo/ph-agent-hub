@@ -370,18 +370,30 @@ Once connected, the agent can:
 
 ### 8.7 Connecting a GitHub Account
 
-The agent can search code, list issues/PRs, and read files from GitHub repositories using your personal access token (PAT).
+The agent can search code, list issues/PRs, read files, and — with a token that
+can write — deliver branches, commits, tags, releases and pull requests to
+GitHub repositories using your personal access token (PAT).
 
 **Connecting with a Personal Access Token:**
 1. In Account Settings, click **Connect Account** under GitHub
 2. Click **Connect with Personal Access Token**
 3. Fill in:
    - **Account Label** — a name you'll recognize (e.g., "Work GitHub" or "Personal Account")
-   - **Personal Access Token** — a GitHub PAT with `repo` and `user` scopes (see below)
+   - **Personal Access Token** — a GitHub PAT that covers what you expect the agent to do; for delivery it needs push permission (see below)
    - **GitHub Username** — optional, for display purposes
 4. Click **Save Account**
 
 > **Where to get a token:** Go to [GitHub Settings → Developer settings → Personal access tokens → Tokens (classic)](https://github.com/settings/tokens) and generate a new token with at least the `repo` scope (for private repository access) and `user` scope (for rate limit identification).
+
+> **Token permission for delivery:** reading and searching need only read
+> access, but the delivery actions (branch, commit, tag, release, pull request)
+> use a token with write permission. A classic PAT needs the `repo` scope for
+> private repositories (`public_repo` covers public repositories only); a
+> fine-grained PAT needs **Contents: write**, **Pull requests: write** and
+> **Releases: write**, plus **Issues: write** if the agent should create,
+> comment on or relabel issues. The agent can call `get_repo_access` to see
+> exactly what your token allows — a missing push permission is reported
+> honestly instead of failing halfway through a delivery.
 
 ### 8.8 What the Agent Can Do with GitHub
 
@@ -394,10 +406,30 @@ Once connected, the agent can:
 - **Create pull requests** — "Open a PR to fix the typo in README.md"
 - **Comment on issues/PRs** — "Add a comment to issue #42 explaining the fix"
 - **Create or update files** — "Update the configuration with the new API key and commit it"
+- **Create branches and commits** — "Create a branch and commit these three files in one commit" (one hub call creates one commit, described below)
+- **Create tags and releases** — "Tag the current main branch as v4.1.2 and create the release"
 - **Merge pull requests** — "Merge PR #123 once the checks pass"
 - **Add issue labels** — "Add the 'bug' and 'urgent' labels to issue #10"
 
 If you have a tenant-level GitHub token configured by your administrator, you can still use those features — connecting your own account gives you access under your own identity and rate limit quota.
+
+Before a GitHub delivery workflow (pushing a branch, opening or merging a pull
+request, creating a tag or release) the agent calls `get_repo_access` once.
+The report says whether the hub can deliver, which actions it can perform, the
+token's source and scopes (never the token itself), the repository's
+permissions and default branch, and whether the branch or tag already exists.
+If the hub cannot deliver — no token, a read-only token, an archived
+repository, unreachable GitHub, or a repository outside the allowed list — the
+agent tells you once, plainly, which step it cannot complete and gives you the
+exact fallback commands (`git push`, `gh pr create`, `gh pr merge`, `git tag` +
+`git push`, `gh release create`) to run outside the agent. It then stops
+probing instead of repeatedly trying `git push` or `gh` in the workspace.
+
+The hub's `commit_files` creates one API-authored commit per call, attributed
+to the token's GitHub identity rather than your local git author; local commit
+SHAs, signatures and multi-commit history are not preserved. When exact local
+history matters, use the fallback commands outside the agent.
+
 - **"Token expired"** (OAuth only) — click the **Reconnect** button next to the account to re-authenticate.
 - **"No accounts connected"** — the agent will tell you if no email/calendar/task accounts are found. Go to Account Settings to add one.
 
@@ -511,12 +543,14 @@ installed on the machine manually.
 
 ### Which operation uses which tool
 
-A workspace is confined on purpose: a command can reach the network, but it
-cannot read `~/.ssh`, `~/.config/gh`, `~/.aws` or a similar credential store.
-Tools such as `gh`, `git push` or `npm publish` therefore fail with a bare
-`Permission denied` — that is the confinement working, not a file-permission
-problem. Use the hub tools below instead of an authenticated shell, and the
-failure disappears.
+A workspace is confined on purpose: an `exec` or `run_start` command cannot
+reach the network (Landlock denies outbound connections by default) and cannot
+read `~/.ssh`, `~/.config/gh`, `~/.aws` or a similar credential store. Tools
+such as `gh`, `git push` or `npm publish` therefore fail — sometimes with a
+bare `Permission denied` on a credential path, sometimes with a connection
+error — and that is the confinement working, not a file-permission problem or
+a GitHub outage. Use the hub tools below for GitHub delivery instead of an
+authenticated shell, and the failure disappears.
 
 | To do this | Use |
 |---|---|
@@ -530,16 +564,27 @@ failure disappears.
 | Merge a pull request | `merge_pull_request` |
 | Add labels to an issue | `add_issue_labels` |
 | Search code, read a file in the repository | `search_code`, `get_file_content` |
-| List open issues or pull requests | `list_issues`, `list_pull_requests` |
+| List open issues or pull requests | `list_issues`, `list_pull_requests` — an empty page includes a note that it is only the API answer for that filter at that moment |
+| Check what the hub can deliver, and get fallback commands | `get_repo_access` (call once before a delivery workflow) |
+| Create a branch on GitHub | `create_branch` — an existing branch returns `created: false` |
+| Commit several files or delete files on a branch | `commit_files` — one API-authored commit with writes and deletes |
+| Create a tag | `create_tag` — lightweight or annotated; an existing tag returns `created: false` |
+| Create a release | `create_release` — needs an existing tag unless `target` is supplied |
 | Edit the workspace itself (source, tests, docs) | the workspace tools: `exec`, `read_file`, `write_file`, `edit_file`, `delete_file`, `search`, `git_status`, `git_diff`, `run_start`/`run_output` |
-| Create a commit or a branch | `git` through `exec` — this works locally |
-| Push a branch, publish a package, run a cloud CLI | **not supported** inside a confined workspace; do it outside the agent |
+| Prepare local changes (commit / branch) | `git` through `exec` — local commits and branches work, but the shell has no network or credentials |
+| Deliver a branch, PR, tag or release to GitHub | `get_repo_access` first; when `can_deliver`, use `create_branch`, `commit_files`, `create_pull_request`, `merge_pull_request`, `create_tag`, `create_release` |
+| Keep your exact local commit history, signatures or authorship | run the returned `fallback_commands` outside the agent; `commit_files` creates one commit attributed to the token's GitHub identity and cannot preserve local SHAs |
+| Push a branch, publish a package, run a cloud CLI | **not supported** inside a confined workspace (no network, no credentials); use the hub tools for GitHub delivery or run the fallback commands outside the agent |
 
 If a command still fails because of a path the workspace cannot read, its
 result now ends with a single line saying so — `note: path is outside the
 workspace root (Landlock confinement, not file permissions); credentials must
 be supplied by the hub` — instead of leaving you to guess. On a failed command
-the note is the only addition; the exit code and output are unchanged.
+the note is the only addition; the exit code and output are unchanged. If it
+fails because the network is denied, the result instead ends with `note:
+network access is denied in this workspace (Landlock confinement), so commands
+cannot reach a remote; repository delivery must use the hub tools or run
+outside the agent`. At most one note is added, and only to a failed command.
 
 The decision behind this split, and what is planned next (per-command
 credentials injected by the hub), is recorded in

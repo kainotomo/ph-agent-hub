@@ -5,6 +5,8 @@ package tools
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/kainotomo/ph-agent-hub/remote/internal/safefs"
 )
 
 func TestConfinementNote(t *testing.T) {
@@ -141,6 +143,105 @@ func TestConfinementNote(t *testing.T) {
 		output := "open ~/.ssh/id_rsa: permission denied"
 		if got := confinementNote(1, t.TempDir(), output); got == "" {
 			t.Errorf("confined ~ path should fire note")
+		}
+	})
+}
+
+func TestNetworkConfinementNote(t *testing.T) {
+	t.Run("fires for ssh Permission denied with connect", func(t *testing.T) {
+		output := "ssh: connect to host github.com port 22: Permission denied"
+		want := "\n" + networkNoteText
+		if got := networkConfinementNote(255, output); got != want {
+			t.Errorf("networkConfinementNote(255, ...) returned %q, want %q", got, want)
+		}
+	})
+
+	t.Run("fires for curl could not connect", func(t *testing.T) {
+		output := "curl: (7) Failed to connect to github.com port 443: Couldn't connect to server"
+		want := "\n" + networkNoteText
+		if got := networkConfinementNote(7, output); got != want {
+			t.Errorf("networkConfinementNote(7, ...) returned %q, want %q", got, want)
+		}
+	})
+
+	t.Run("no note when exitCode == 0", func(t *testing.T) {
+		output := "ssh: connect to host github.com port 22: Permission denied"
+		if got := networkConfinementNote(0, output); got != "" {
+			t.Errorf("networkConfinementNote(0, ...) returned %q, want empty", got)
+		}
+	})
+
+	t.Run("no note for plain permission denied without network word", func(t *testing.T) {
+		output := "permission denied"
+		if got := networkConfinementNote(1, output); got != "" {
+			t.Errorf("networkConfinementNote(1, plain denial) returned %q, want empty", got)
+		}
+	})
+
+	t.Run("no note for ordinary non-network failure", func(t *testing.T) {
+		output := "open /home/x/.config/gh/config.yml: permission denied"
+		if got := networkConfinementNote(1, output); got != "" {
+			t.Errorf("networkConfinementNote(1, filesystem failure) returned %q, want empty", got)
+		}
+	})
+
+	t.Run("duplicate network note suppressed", func(t *testing.T) {
+		output := networkNoteText + "\nssh: connect to host github.com port 22: Permission denied"
+		if got := networkConfinementNote(255, output); got != "" {
+			t.Errorf("networkConfinementNote duplicate returned %q, want empty", got)
+		}
+	})
+
+	t.Run("no network note when NetworkDenied is false", func(t *testing.T) {
+		base := t.TempDir()
+		root, err := safefs.Open(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		d := &Deps{Root: root, NetworkDenied: false}
+		output := "ssh: connect to host github.com port 22: Permission denied"
+		if got := d.noteFor(255, output); got != "" {
+			t.Errorf("noteFor with NetworkDenied=false returned %q, want empty", got)
+		}
+	})
+
+	t.Run("network note through noteFor when NetworkDenied is true", func(t *testing.T) {
+		base := t.TempDir()
+		root, err := safefs.Open(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		d := &Deps{Root: root, NetworkDenied: true}
+		output := "ssh: connect to host github.com port 22: Permission denied"
+		want := "\n" + networkNoteText
+		if got := d.noteFor(255, output); got != want {
+			t.Errorf("noteFor with NetworkDenied=true returned %q, want %q", got, want)
+		}
+	})
+
+	t.Run("filesystem note takes precedence over network note", func(t *testing.T) {
+		base := t.TempDir()
+		root, err := safefs.Open(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		d := &Deps{Root: root, NetworkDenied: true}
+		output := "open /home/x/.ssh/id_rsa: permission denied\n" +
+			"ssh: connect to host github.com port 22: Permission denied"
+		want := "\n" + confinementNoteText
+		if got := d.noteFor(255, output); got != want {
+			t.Errorf("noteFor with both patterns returned %q, want filesystem note %q", got, want)
+		}
+	})
+
+	t.Run("noteFor with zero-value Deps returns empty", func(t *testing.T) {
+		d := &Deps{}
+		output := "ssh: connect to host github.com port 22: Permission denied"
+		if got := d.noteFor(255, output); got != "" {
+			t.Errorf("noteFor with zero-value Deps returned %q, want empty", got)
 		}
 	})
 }

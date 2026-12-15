@@ -252,19 +252,20 @@ func runMCP(args []string) int {
 	go registry.Janitor(ctx)
 
 	deps := &tools.Deps{
-		Root:         root,
-		Store:        store,
-		Runner:       runner,
-		Runs:         registry,
-		Plans:        plans,
-		SandboxErr:   sandboxErr,
-		ConnectionID: *connectionID,
-		RunID:        *runID,
-		ReviewMode:   *reviewMode,
-		Workspace:    workspaceAbs,
-		Approval:     verifier,
-		Audit:        auditWriter,
-		Logger:       logger,
+		Root:          root,
+		Store:         store,
+		Runner:        runner,
+		Runs:          registry,
+		Plans:         plans,
+		SandboxErr:    sandboxErr,
+		NetworkDenied: info.NetworkDenied,
+		ConnectionID:  *connectionID,
+		RunID:         *runID,
+		ReviewMode:    *reviewMode,
+		Workspace:     workspaceAbs,
+		Approval:      verifier,
+		Audit:         auditWriter,
+		Logger:        logger,
 	}
 	srv := server.New(deps, info, logger)
 

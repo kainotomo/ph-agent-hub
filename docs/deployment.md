@@ -501,6 +501,24 @@ gh run watch --repo kainotomo/ph-agent-hub
 When neither tag form has assets, the backend image build stops with the tags
 it tried and the same dispatch command instead of a bare `curl` 404.
 
+**Layer ordering (Issue #717).** The helper `COPY --from=builder /opt/phub-remote`
+is the *last* filesystem instruction of the final build stage, after `COPY . .`
+and the `GIT_COMMIT` metadata. Its content changes with every version bump, and
+Docker's layer cache is a parent-digest chain, so anything placed below it would
+be re-executed and re-pushed on every release — that is how a version bump used
+to re-push the `apt-get` runtime dependencies and the Playwright Chromium
+browser (hundreds of MB per release). Keep version-dependent layers last.
+Verify with:
+
+```bash
+docker history --no-trunc phalouvas/ph-agent-hub-backend:<old-tag>
+docker history --no-trunc phalouvas/ph-agent-hub-backend:<new-tag>
+```
+
+The `apt-get install ...` and `playwright install chromium` layers must show the
+same digest in both images; only the `COPY . .` and helper layers may differ.
+`backend/tests/test_release_path.py` guards the ordering.
+
 **Important:** `infrastructure/env` is in `.gitignore` — keep secrets out of version control.
 
 ---

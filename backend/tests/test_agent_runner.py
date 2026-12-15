@@ -3560,3 +3560,250 @@ class TestBindSessionAccounts:
         tools = [self._tool("t1", "email")]
         result = self._call({}, tools, {"t1": "c1"})
         assert result == {}
+
+    @pytest.mark.regression
+    def test_github_binding_keeps_only_the_bound_credential(self):
+        """Issue #723 — a github credential is pinnable like an email one."""
+        creds = [self._cred("c1", is_default=True), self._cred("c2")]
+        tools = [self._tool("t1", "github")]
+        result = self._call({"t1": list(creds)}, tools, {"t1": "c2"})
+        assert [c.id for c in result["t1"]] == ["c2"]
+
+
+# =============================================================================
+# Issue #723 — per-user credentials must reach every credential-bearing type
+# =============================================================================
+
+#: provider value accepted by ``credential_provider_enum`` per tool type.
+PROVIDER_FOR_TOOL_TYPE = {
+    "email": "gmail",
+    "calendar": "google",
+    "tasks": "google",
+    "erpnext": "erpnext",
+    "github": "github",
+}
+
+
+@pytest.mark.integration
+@pytest.mark.regression
+class TestCredentialToolTypesLoaded:
+    """Issue #723 — the per-user credentials map was built from inline tool
+    type lists and ``github`` was missing from the two auto-select sites, so a
+    connected GitHub PAT never reached ``build_github_tools``.
+
+    One case per credential-bearing type so a future type cannot be added to
+    only one of the sites.
+    """
+
+    @staticmethod
+    async def _tool(db_session, test_tenant, tool_type):
+        import uuid
+
+        from src.db.orm.tools import Tool
+
+        tool = Tool(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            name=f"{tool_type.title()} Tool",
+            type=tool_type,
+            category="general",
+            config=None,
+            enabled=True,
+            is_public=True,
+        )
+        db_session.add(tool)
+        await db_session.flush()
+        return tool
+
+    @staticmethod
+    async def _credential(db_session, test_tenant, tool, user_id, tool_type):
+        import uuid
+
+        from src.db.orm.user_tool_credentials import UserToolCredential
+
+        cred = UserToolCredential(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            user_id=user_id,
+            tool_id=tool.id,
+            label=f"{tool_type} account",
+            provider=PROVIDER_FOR_TOOL_TYPE[tool_type],
+            is_default=True,
+            status="active",
+        )
+        db_session.add(cred)
+        await db_session.flush()
+        return cred
+
+    @pytest.mark.parametrize("tool_type", sorted(PROVIDER_FOR_TOOL_TYPE))
+    async def test_auto_select_loads_the_users_credential(
+        self, db_session, test_tenant, test_session, test_user, tool_type,
+    ):
+        from unittest.mock import patch
+
+        from src.agents.runner import _auto_select_tools
+        from src.db.orm.sessions import SessionActiveTool
+
+        tool = await self._tool(db_session, test_tenant, tool_type)
+        cred = await self._credential(
+            db_session, test_tenant, tool, test_user.id, tool_type
+        )
+        db_session.add(
+            SessionActiveTool(session_id=test_session.id, tool_id=tool.id)
+        )
+        await db_session.flush()
+
+        seen: dict[str, list | None] = {}
+
+        async def _fake_build(db, built_tool, tenant_id, **kwargs):
+            seen[built_tool.id] = kwargs.get("user_credentials")
+            return []
+
+        with patch("src.agents.runner._build_tool_callables", new=_fake_build):
+            await _auto_select_tools(
+                db_session,
+                {
+                    "id": test_session.id,
+                    "tenant_id": test_tenant.id,
+                    "auto_select_tools": True,
+                    "active_tool_ids": [tool.id],
+                },
+                test_tenant.id,
+                "unrelated message with no keyword match",
+                [],
+                [],
+                None,
+                test_user.id,
+            )
+
+        passed = seen.get(tool.id)
+        assert passed, (
+            f"auto-select built a {tool_type} tool with no user_credentials — "
+            "the connected account is invisible to the agent (Issue #723)"
+        )
+        assert [c.id for c in passed] == [cred.id]
+
+    @pytest.mark.parametrize("tool_type", sorted(PROVIDER_FOR_TOOL_TYPE))
+    async def test_manual_resolution_loads_the_users_credential(
+        self, db_session, test_tenant, test_session, test_user, tool_type,
+    ):
+        from unittest.mock import patch
+
+        from src.agents.runner import _resolve_tool_callables
+        from src.db.orm.sessions import SessionActiveTool
+
+        tool = await self._tool(db_session, test_tenant, tool_type)
+        cred = await self._credential(
+            db_session, test_tenant, tool, test_user.id, tool_type
+        )
+        db_session.add(
+            SessionActiveTool(session_id=test_session.id, tool_id=tool.id)
+        )
+        await db_session.flush()
+
+        seen: dict[str, list | None] = {}
+
+        async def _fake_build(db, built_tool, tenant_id, **kwargs):
+            seen[built_tool.id] = kwargs.get("user_credentials")
+            return []
+
+        with patch("src.agents.runner._build_tool_callables", new=_fake_build):
+            await _resolve_tool_callables(
+                db_session,
+                {
+                    "id": test_session.id,
+                    "tenant_id": test_tenant.id,
+                    "active_tool_ids": [tool.id],
+                },
+                test_tenant.id,
+                user_id=test_user.id,
+            )
+
+        passed = seen.get(tool.id)
+        assert passed, (
+            f"manual resolution built a {tool_type} tool with no "
+            "user_credentials"
+        )
+        assert [c.id for c in passed] == [cred.id]
+
+
+class TestLoadUserCredentialsMap:
+    """Pure unit tests for ``_load_user_credentials_map`` (Issue #723).
+
+    No database: a stub session records the statements so the tests can prove
+    that the loader queries nothing when there is nothing to load and that the
+    ``tool_id IN (...)`` filter is limited to ``CREDENTIAL_TOOL_TYPES``.
+    """
+
+    class _EmptyResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
+    class _StubSession:
+        def __init__(self):
+            self.statements: list = []
+
+        async def execute(self, stmt):
+            self.statements.append(stmt)
+            return TestLoadUserCredentialsMap._EmptyResult()
+
+    @staticmethod
+    def _tool(tool_id: str, tool_type: str):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(id=tool_id, type=tool_type)
+
+    async def test_no_user_returns_an_empty_map_without_a_query(self):
+        from src.agents.runner import _load_user_credentials_map
+
+        db = self._StubSession()
+        result = await _load_user_credentials_map(
+            db, None, [self._tool("t1", "github")]
+        )
+        assert result == {}
+        assert db.statements == []
+
+    async def test_tools_without_a_credential_type_issue_no_query(self):
+        from src.agents.runner import _load_user_credentials_map
+
+        db = self._StubSession()
+        result = await _load_user_credentials_map(
+            db, "u1", [self._tool("t1", "calculator"), self._tool("t2", "weather")]
+        )
+        assert result == {}
+        assert db.statements == [], (
+            "a credential lookup must not run for tools that carry no "
+            "per-user credentials"
+        )
+
+    async def test_query_only_lists_credential_bearing_tools(self):
+        from src.agents.runner import _load_user_credentials_map
+
+        db = self._StubSession()
+        await _load_user_credentials_map(
+            db,
+            "u1",
+            [
+                self._tool("t1", "github"),
+                self._tool("t2", "calculator"),
+                self._tool("t3", "email"),
+            ],
+        )
+        assert len(db.statements) == 1
+
+        compiled = db.statements[0].compile()
+        bound: set[str] = set()
+        for key, value in compiled.params.items():
+            if not key.startswith("tool_id"):
+                continue
+            if isinstance(value, (list, tuple, set)):
+                bound.update(value)
+            else:
+                bound.add(value)
+        assert bound == {"t1", "t3"}, (
+            "the loader must query only the credential-bearing tool ids: "
+            f"got {sorted(bound)}"
+        )

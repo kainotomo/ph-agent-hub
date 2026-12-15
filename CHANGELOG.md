@@ -77,6 +77,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Remote workspaces section renders as a white card (Issue #702)** — on
+  `/settings` the Remote workspaces section was a bare `<div>` while the
+  sibling Notifications and connected-account sections use an antd `Card`, so
+  the block showed the gray page background instead of a white panel.
+  `WorkspaceConnectionsSection` now renders a `<Card>` that keeps the
+  `#workspaces` id (the `/settings#workspaces` deep link from the chat
+  workspace selector still works), with the `CloudServerOutlined` title in the
+  card header, the **Add workspace** button in the card `extra`, and the
+  description line moved into the card body. No backend, API, schema or
+  routing change.
+
 - **`github` per-user credentials are loaded on the auto-select path (Issue
   #723)** — a GitHub PAT connected in *Account Settings → Connected Accounts →
   GitHub* was ignored whenever the session used the default **Auto Tool

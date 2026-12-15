@@ -92,6 +92,17 @@ ACCESS_FULL = SESSION_ACCESS_FULL
 
 _APPROVAL_STATE_KEY = "phub_approval_id"
 
+#: Issue #721 — a failed pending-approval insert is retried once after this
+#: bounded delay; a recovered retry is silent, a terminal failure is named in
+#: the tool result and surfaced as a ``warning`` SSE event.
+_PENDING_RETRY_DELAY_S = 0.25
+#: Issue #721 — the ``warning`` SSE event code for a gate failure that left
+#: a gated workspace action unexecuted.
+_WARNING_CODE_APPROVAL_STATE = "workspace_approval_state_error"
+#: Issue #721 — cap on the exception text carried in the audit payload, the
+#: tool result and the warning event.
+_ERROR_DETAIL_MAX_CHARS = 300
+
 _EXEC_HEADER_RE = re.compile(
     r"\[exit_code=(-?\d+) cwd=(.*?) duration_ms=(\d+)"
     r"(?: output_bytes=(\d+) truncated=(\w+))?\]"
@@ -131,6 +142,9 @@ class WorkspaceRunContext:
     access: str = SESSION_ACCESS_ASK
     #: Issue #711 — the session workspace relative to the connection root.
     workspace_path: str | None = None
+    #: Issue #721 — in-run warnings drained by the runner into `warning`
+    #: SSE events.  A delegated child shares its parent's list.
+    warnings: list[dict[str, Any]] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -247,6 +261,7 @@ def begin_child_run(grant: str = GRANT_OFF) -> contextvars.Token | None:
         grant=_clamp_child_grant(parent.access, grant),
         access=parent.access,
         workspace_path=parent.workspace_path,
+        warnings=parent.warnings,
     )
     return _current_context.set(child)
 
@@ -284,6 +299,18 @@ def pop_pending() -> dict[str, Any] | None:
     pending = context.pending
     context.pending = None
     return pending
+
+
+def drain_warnings(
+    context: WorkspaceRunContext | None = None,
+) -> list[dict[str, Any]]:
+    """Take (and clear) the warnings recorded since the last drain (Issue #721)."""
+
+    ctx = context or current_context()
+    if ctx is None or not ctx.warnings:
+        return []
+    drained, ctx.warnings = ctx.warnings, []
+    return drained
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +577,52 @@ def _context_for_audit(context: WorkspaceRunContext | None, connection: dict[str
     return snapshot
 
 
+def _exception_detail(exc: BaseException) -> str:
+    """Single-line, capped exception text for audit rows and tool results."""
+
+    text = f"{type(exc).__name__}: {exc}".replace("\n", " ").strip()
+    return text[:_ERROR_DETAIL_MAX_CHARS]
+
+
+def _action_label(remote_tool: str) -> str:
+    """Name the gated workspace action unambiguously (Issue #721)."""
+
+    kind = "file change" if remote_tool in WRITE_TOOLS else "shell command"
+    return f"workspace {kind} (workspace_{remote_tool})"
+
+
+def _record_warning(
+    context: WorkspaceRunContext,
+    *,
+    stage: str,
+    remote_tool: str,
+    tool_call_id: str | None,
+    detail: str,
+) -> None:
+    """Queue the ``warning`` SSE payload for a gate failure (Issue #721)."""
+
+    label = _action_label(remote_tool)
+    context.warnings.append(
+        {
+            "code": _WARNING_CODE_APPROVAL_STATE,
+            "stage": stage,
+            "tool": f"workspace_{remote_tool}",
+            "tool_call_id": tool_call_id,
+            "retryable": True,
+            "detail": detail,
+            "message": (
+                f"The {label} did not run: its approval request could not "
+                "be saved, so the run skipped it. This is a transient hub "
+                "error — the action can be retried."
+                if stage == "persist"
+                else f"The {label} did not run: its approval grant could "
+                "not be approved. This is a transient hub error — the "
+                "action can be retried."
+            ),
+        }
+    )
+
+
 async def _audit_failure(
     *,
     context: WorkspaceRunContext | None,
@@ -559,6 +632,7 @@ async def _audit_failure(
     error_code: str,
     result: str = "failed",
     cancelled: bool = False,
+    error_detail: str | None = None,
 ) -> None:
     if context is None:
         return
@@ -583,6 +657,7 @@ async def _audit_failure(
             sha256=digest,
             result=result,
             error_code=error_code,
+            error_detail=error_detail,
             tool=f"workspace_{remote_tool}",
         )
         return
@@ -599,6 +674,7 @@ async def _audit_failure(
         result=result,
         error_code=error_code,
         cancelled=cancelled,
+        error_detail=error_detail,
     )
 
 
@@ -772,6 +848,157 @@ async def _create_pending_write(
     return workspace_approvals.display_payload(approval)
 
 
+class ApprovalPersistenceError(RuntimeError):
+    """The pending approval row could not be created or recovered."""
+
+    def __init__(self, detail: str, attempts: int) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.attempts = attempts
+
+
+async def _existing_pending_payload(
+    *,
+    request_id: str,
+    context: WorkspaceRunContext,
+    remote_tool: str,
+) -> dict[str, Any] | None:
+    """Return the display payload when the row already landed (Issue #721)."""
+
+    from ..db.base import AsyncSessionLocal
+
+    try:
+        async with AsyncSessionLocal() as db:
+            approval = await workspace_approvals.get_by_request_id(db, request_id)
+    except Exception:  # noqa: BLE001 - the probe must not mask the insert cause
+        logger.debug(
+            "Approval idempotency probe failed for %s", request_id, exc_info=True
+        )
+        return None
+    if approval is None:
+        return None
+    # A hit must be the gate's own row, never a stranger's with the same id.
+    if (str(approval.tenant_id), str(approval.session_id)) != (
+        context.tenant_id,
+        context.session_id,
+    ) or str(approval.remote_tool) != remote_tool:
+        return None
+    return workspace_approvals.display_payload(approval)
+
+
+async def _persist_pending(
+    *,
+    context: WorkspaceRunContext,
+    connection: dict[str, Any],
+    function_tool: Any,
+    remote_tool: str,
+    arguments: dict[str, Any],
+    error_data: dict[str, Any],
+    request_id: str,
+    tool_call_id: str,
+    grant: str | None = None,
+    access: str | None = None,
+) -> dict[str, Any]:
+    """Create the pending approval row with one bounded retry (Issue #721).
+
+    A retry reuses the same ``request_id`` (the row primary key), so a first
+    attempt that actually committed surfaces as an error here and is recovered
+    by the idempotency probe instead of failing the call.
+    """
+
+    for attempt in (1, 2):
+        try:
+            return await _create_pending(
+                context=context,
+                connection=connection,
+                function_tool=function_tool,
+                remote_tool=remote_tool,
+                arguments=arguments,
+                error_data=error_data,
+                request_id=request_id,
+                tool_call_id=tool_call_id,
+                grant=grant,
+                access=access,
+            )
+        except ValueError:
+            # The gate's own validation (bad plan id/hash): never retried.
+            raise
+        except Exception as exc:  # noqa: BLE001 - retried once, then named
+            recovered = await _existing_pending_payload(
+                request_id=request_id, context=context, remote_tool=remote_tool
+            )
+            if recovered is not None:
+                logger.warning(
+                    "Approval %s persisted despite an error (%s); reusing the row",
+                    request_id,
+                    type(exc).__name__,
+                )
+                return recovered
+            if attempt == 1:
+                logger.warning(
+                    "Retrying the workspace approval insert after %s "
+                    "(session=%s run=%s tool=%s)",
+                    _exception_detail(exc),
+                    context.session_id,
+                    context.run_id,
+                    remote_tool,
+                    exc_info=True,
+                )
+                await asyncio.sleep(_PENDING_RETRY_DELAY_S)
+                continue
+            raise ApprovalPersistenceError(
+                _exception_detail(exc), attempts=2
+            ) from exc
+
+
+async def _pending_persist_failed(
+    *,
+    context: WorkspaceRunContext,
+    connection: dict[str, Any],
+    remote_tool: str,
+    arguments: dict[str, Any],
+    tool_call_id: str | None,
+    exc: BaseException,
+    detail: str,
+    attempts: int,
+) -> str:
+    """Audit, warn and format a pending-approval persistence failure."""
+
+    await _audit_failure(
+        context=context,
+        connection=connection,
+        remote_tool=remote_tool,
+        arguments=arguments,
+        error_code="approval_state_error",
+        result="failed",
+        error_detail=detail,
+    )
+    _record_warning(
+        context,
+        stage="persist",
+        remote_tool=remote_tool,
+        tool_call_id=tool_call_id,
+        detail=detail,
+    )
+    logger.error(
+        "Failed to persist workspace approval request after %d attempt(s) "
+        "(session=%s run=%s tool=%s): %s",
+        attempts,
+        context.session_id,
+        context.run_id,
+        remote_tool,
+        detail,
+        exc_info=getattr(exc, "__cause__", None) or exc,
+    )
+    return (
+        f"Error: approval_state_error - the {_action_label(remote_tool)} was "
+        f"not executed because its approval request could not be saved after "
+        f"{attempts} attempt(s). retryable=true - this is a transient hub "
+        "storage failure, not a permission decision: retry the identical "
+        f"call. Underlying error: {detail}"
+    )
+
+
 async def _mark_failed(request_id: str, error_code: str) -> None:
     """Best-effort: settle an approval row that could not be approved."""
 
@@ -913,7 +1140,7 @@ async def _auto_approve_granted(
     )
     try:
         async with context.lock:
-            await _create_pending(
+            await _persist_pending(
                 context=context,
                 connection=connection,
                 function_tool=function_tool,
@@ -925,7 +1152,7 @@ async def _auto_approve_granted(
                 grant=pending_grant,
                 access=pending_access,
             )
-    except ValueError:
+    except ValueError as exc:
         await _audit_failure(
             context=context,
             connection=connection,
@@ -933,35 +1160,39 @@ async def _auto_approve_granted(
             arguments=arguments,
             error_code="approval_state_invalid",
             result="failed",
+            error_detail=str(exc),
         )
         return (
-            "Error: approval_state_invalid - the delegated action was not "
-            "executed because its approval request was invalid."
+            f"Error: approval_state_invalid - the {_action_label(remote_tool)} "
+            "was not executed because its approval request was invalid."
         )
-    except Exception:
-        await _audit_failure(
+    except ApprovalPersistenceError as exc:
+        return await _pending_persist_failed(
             context=context,
             connection=connection,
             remote_tool=remote_tool,
             arguments=arguments,
-            error_code="approval_state_error",
-            result="failed",
+            tool_call_id=tool_call_id,
+            exc=exc,
+            detail=exc.detail,
+            attempts=exc.attempts,
         )
-        logger.exception(
-            "Failed to persist delegated approval request "
-            "(session=%s run=%s tool=%s)",
-            context.session_id,
-            context.run_id,
-            remote_tool,
-        )
-        return (
-            "Error: approval_state_error - the delegated action was not "
-            "executed because its approval request could not be saved."
+    except Exception as exc:  # noqa: BLE001 - defensive: same named failure
+        return await _pending_persist_failed(
+            context=context,
+            connection=connection,
+            remote_tool=remote_tool,
+            arguments=arguments,
+            tool_call_id=tool_call_id,
+            exc=exc,
+            detail=_exception_detail(exc),
+            attempts=1,
         )
 
     try:
         grant = await _approve_as_grant(context, connection, request_id)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - named tool result for the model
+        detail = _exception_detail(exc)
         await _audit_failure(
             context=context,
             connection=connection,
@@ -969,18 +1200,31 @@ async def _auto_approve_granted(
             arguments=arguments,
             error_code="approval_state_error",
             result="failed",
+            error_detail=detail,
         )
-        logger.exception(
-            "Failed to auto-approve delegated workspace action "
-            "(session=%s run=%s tool=%s)",
+        _record_warning(
+            context,
+            stage="approve",
+            remote_tool=remote_tool,
+            tool_call_id=tool_call_id,
+            detail=detail,
+        )
+        logger.error(
+            "Failed to auto-approve workspace action "
+            "(session=%s run=%s tool=%s): %s",
             context.session_id,
             context.run_id,
             remote_tool,
+            detail,
+            exc_info=exc,
         )
         await _mark_failed(request_id, "approval_state_error")
         return (
-            "Error: approval_state_error - the delegated action was not "
-            "executed because its grant could not be approved."
+            f"Error: approval_state_error - the {_action_label(remote_tool)} "
+            "was not executed because its approval grant could not be "
+            "approved. retryable=true - this is a transient hub failure, not "
+            "a permission decision: retry the identical call. Underlying "
+            f"error: {detail}"
         )
 
     result_text, _outcome = await _execute_grant(
@@ -1201,7 +1445,7 @@ async def _invoke(
                             "Error: approval_batch_unsupported - only one "
                             "approval-gated command may run per tool batch."
                         )
-                    display = await _create_pending(
+                    display = await _persist_pending(
                         context=context,
                         connection=connection,
                         function_tool=function_tool,
@@ -1212,7 +1456,7 @@ async def _invoke(
                         tool_call_id=tool_call_id,
                     )
                     context.pending = {**display, "tool_call_id": tool_call_id}
-            except ValueError:
+            except ValueError as exc:
                 await _audit_failure(
                     context=context,
                     connection=connection,
@@ -1220,6 +1464,7 @@ async def _invoke(
                     arguments=arguments,
                     error_code="approval_state_invalid",
                     result="failed",
+                    error_detail=str(exc),
                 )
                 logger.warning(
                     "Workspace approval request rejected (session=%s run=%s tool=%s)",
@@ -1228,31 +1473,34 @@ async def _invoke(
                     remote_tool,
                 )
                 return (
-                    "Error: approval_state_invalid - the command was not executed "
-                    "because its approval request was invalid."
+                    f"Error: approval_state_invalid - the {_action_label(remote_tool)} "
+                    "was not executed because its approval request was invalid."
                 )
-            except Exception:
+            except ApprovalPersistenceError as exc:
                 # The approval row is the durable proof the user can decide
                 # on.  Never turn a persistence failure into a silent generic
-                # "Function failed": audit it and tell the model explicitly.
-                await _audit_failure(
+                # "Function failed": audit it, warn the user, and tell the
+                # model explicitly that the call may be retried (Issue #721).
+                return await _pending_persist_failed(
                     context=context,
                     connection=connection,
                     remote_tool=remote_tool,
                     arguments=arguments,
-                    error_code="approval_state_error",
-                    result="failed",
+                    tool_call_id=tool_call_id,
+                    exc=exc,
+                    detail=exc.detail,
+                    attempts=exc.attempts,
                 )
-                logger.exception(
-                    "Failed to persist workspace approval request "
-                    "(session=%s run=%s tool=%s)",
-                    context.session_id,
-                    context.run_id,
-                    remote_tool,
-                )
-                return (
-                    "Error: approval_state_error - the command was not executed "
-                    "because its approval request could not be saved."
+            except Exception as exc:  # noqa: BLE001 - defensive: same named failure
+                return await _pending_persist_failed(
+                    context=context,
+                    connection=connection,
+                    remote_tool=remote_tool,
+                    arguments=arguments,
+                    tool_call_id=tool_call_id,
+                    exc=exc,
+                    detail=_exception_detail(exc),
+                    attempts=1,
                 )
 
             if remote_tool in WRITE_TOOLS:

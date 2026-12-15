@@ -570,9 +570,14 @@ install leaves the workspace without tools rather than running an old binary.
 - Pending-row write failure: the command is refused, audited as unavailable;
   no pause and no execution.
 - The same failure after the helper asked for approval (including a
-  session-level auto-approval) returns the explicit named tool result
-  `approval_state_error`; the run continues, and the failed audit row records
-  the error code.
+  session-level auto-approval) retries the insert once (0.25 s) and recovers a
+  row that actually landed, because the insert is idempotent by request id.
+  If it still fails, the call returns the explicit named tool result
+  `approval_state_error` that names the workspace action, carries
+  `retryable=true` and the underlying exception, the failed audit row records
+  the same detail in `error_detail`, and a `warning` SSE event
+  (`code: workspace_approval_state_error`) tells the user the action did not
+  run; the run continues (Issue #721).
 - Token mismatch/expiry/replay: the helper refuses; the hub audits
   `token_rejected`/`failed` and the model receives an error tool result.
 - A reviewed file changed between plan and apply: `stale_patch`, no write,

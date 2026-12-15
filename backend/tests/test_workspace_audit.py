@@ -125,3 +125,34 @@ async def test_payload_records_access_level_and_workspace_path(monkeypatch):
     )
     assert payload["connection"]["access"] == "workspace"
     assert payload["connection"]["workspace_path"] == "projects/repo"
+
+
+async def test_payload_records_error_detail_only_when_set(monkeypatch):
+    async def fake_write(**kwargs):
+        return kwargs["payload"]
+
+    monkeypatch.setattr(workspace_audit, "_write", fake_write)
+    common = dict(
+        actor_user_id="user-1",
+        tenant_id="tenant-1",
+        session_id="sess-1",
+        run_id="run-1",
+        connection={"id": "conn-1"},
+        tool_name="workspace_exec",
+        remote_tool="exec",
+        command="make build",
+        cwd=None,
+        result="failed",
+        error_code="approval_state_error",
+    )
+    plain = await workspace_audit.record_command(**common)
+    assert "error_detail" not in plain
+
+    detailed = await workspace_audit.record_command(
+        **common, error_detail="RuntimeError: db down"
+    )
+    assert detailed["error_detail"] == "RuntimeError: db down"
+    assert detailed["error_code"] == "approval_state_error"
+
+    capped = await workspace_audit.record_command(**common, error_detail="x" * 900)
+    assert len(capped["error_detail"]) == 300

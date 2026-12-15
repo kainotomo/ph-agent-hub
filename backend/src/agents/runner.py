@@ -5129,6 +5129,17 @@ async def run_agent_stream(
                     accumulate_subagent_event(extra, subagent_state)
                     yield extra
                 _attach_subagent_payloads(accumulated_segments, subagent_state)
+                # Issue #721 — a gate failure that left a gated workspace
+                # action unexecuted (the approval row could not be persisted)
+                # becomes a `warning` SSE event the chat UI shows as a toast,
+                # instead of only a log line and a tool result the model may
+                # paraphrase away.  The drain is destructive, so the warning
+                # is emitted once and never replayed on reconnect.
+                for _gate_warning in _workspace_gate_warning_events(
+                    session_id=session_id,
+                    message_id=message_id,
+                ):
+                    yield _gate_warning
 
             yield event_dict
 
@@ -7295,6 +7306,18 @@ def _workspace_approval_events(
             message_id=message_id,
         ),
     ]
+
+
+def _workspace_gate_warning_events(
+    *, session_id: str, message_id: str,
+) -> list[dict]:
+    """Issue #721 — drain in-run gate warnings into ``warning`` SSE events."""
+
+    return _diagnostic_events(
+        workspace_gate.drain_warnings(),
+        session_id=session_id,
+        message_id=message_id,
+    )
 
 
 def _diagnostic_events(

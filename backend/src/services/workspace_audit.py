@@ -39,6 +39,8 @@ ACTION_WRITE = "workspace.write"
 ACTION_HELPER_INSTALLED = "workspace.helper_installed"
 ACTION_HELPER_INSTALL_FAILED = "workspace.helper_install_failed"
 TARGET_TYPE = "workspace_connection"
+#: Issue #721 — the free-text failure detail an audit payload may carry.
+_ERROR_DETAIL_MAX_CHARS = 300
 
 
 def _utcnow_iso() -> str:
@@ -143,6 +145,7 @@ async def record_command(
     cancelled: bool = False,
     timed_out: bool = False,
     error_code: str | None = None,
+    error_detail: str | None = None,
     output_bytes: int | None = None,
     truncated: bool = False,
     approved_by_user_id: str | None = None,
@@ -168,6 +171,10 @@ async def record_command(
         "cancelled": bool(cancelled),
         "timed_out": bool(timed_out),
         "error_code": error_code,
+        # Issue #721 — the underlying exception class/message, when a
+        # gate failure has one.  Absent (never null) on ordinary rows.
+        **({"error_detail": str(error_detail)[:_ERROR_DETAIL_MAX_CHARS]}
+           if error_detail else {}),
         "output_bytes": output_bytes,
         "truncated": bool(truncated),
         "approved_by": _approved_by(
@@ -201,6 +208,7 @@ async def record_write(
     sha256: str | None,
     result: str,
     error_code: str | None = None,
+    error_detail: str | None = None,
     tool: str = "workspace_write_file",
     operation: str | None = None,
     before_sha256: str | None = None,
@@ -231,6 +239,10 @@ async def record_write(
         "deletions": deletions,
         "result": result,
         "error_code": error_code,
+        # Issue #721 — the underlying exception class/message, when a
+        # gate failure has one.  Absent (never null) on ordinary rows.
+        **({"error_detail": str(error_detail)[:_ERROR_DETAIL_MAX_CHARS]}
+           if error_detail else {}),
         "approved_by": _approved_by(
             approved_by_user_id, approved_by_email, approved_by_name
         ),

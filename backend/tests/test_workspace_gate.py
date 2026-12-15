@@ -165,7 +165,9 @@ async def test_approval_refused_without_run_id_is_audited():
     assert audit.await_args.kwargs["error_code"] == "approval_unavailable"
 
 
-async def test_pending_persistence_failure_is_named_and_audited():
+async def test_pending_persistence_failure_is_named_and_audited(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
     async def destructive(ctx=None, **kwargs):
         raise _approval_error()
 
@@ -185,17 +187,34 @@ async def test_pending_persistence_failure_is_named_and_audited():
             workspace_gate,
             "_create_pending",
             AsyncMock(side_effect=RuntimeError("db down")),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
         ), patch.object(
             workspace_gate.workspace_audit,
             "record_command",
             AsyncMock(return_value=True),
         ) as audit:
             result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+        warnings = workspace_gate.drain_warnings()
     finally:
         workspace_gate.reset_run_context(token)
     assert isinstance(result, str) and "approval_state_error" in result
+    # Issue #721 — the terminal failure names the cause and says the call may
+    # be retried, instead of reading like a permission denial.
+    assert "RuntimeError: db down" in result
+    assert "retryable=true" in result
+    assert "workspace_exec" in result
+    assert create_pending.await_count == 2
     audit.assert_awaited_once()
     assert audit.await_args.kwargs["error_code"] == "approval_state_error"
+    assert "RuntimeError: db down" in audit.await_args.kwargs["error_detail"]
+    assert len(warnings) == 1
+    assert warnings[0]["code"] == "workspace_approval_state_error"
+    assert warnings[0]["stage"] == "persist"
+    assert warnings[0]["tool"] == "workspace_exec"
+    assert warnings[0]["retryable"] is True
 
 
 async def test_non_destructive_command_is_audited_once():
@@ -803,7 +822,9 @@ async def test_grant_full_auto_approves_exec():
     execute.assert_awaited_once()
 
 
-async def test_auto_approve_persistence_failure_is_named():
+async def test_auto_approve_persistence_failure_is_named(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
     async def destructive(ctx=None, **kwargs):
         raise _approval_error()
 
@@ -817,6 +838,10 @@ async def test_auto_approve_persistence_failure_is_named():
             workspace_gate,
             "_create_pending",
             AsyncMock(side_effect=RuntimeError("db down")),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
         ), patch.object(
             workspace_gate.workspace_audit,
             "record_command",
@@ -825,11 +850,20 @@ async def test_auto_approve_persistence_failure_is_named():
             result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
     finally:
         workspace_gate.end_child_run(child_token)
-        workspace_gate.reset_run_context(parent_token)
+    # The child shares the parent's warning list, so the parent stream can
+    # surface the failure (Issue #721).
+    warnings = workspace_gate.drain_warnings()
+    workspace_gate.reset_run_context(parent_token)
 
     assert isinstance(result, str) and "approval_state_error" in result
+    assert "RuntimeError: db down" in result
+    assert create_pending.await_count == 2
     audit.assert_awaited_once()
     assert audit.await_args.kwargs["error_code"] == "approval_state_error"
+    assert "RuntimeError: db down" in audit.await_args.kwargs["error_detail"]
+    assert len(warnings) == 1
+    assert warnings[0]["stage"] == "persist"
+    assert warnings[0]["tool_call_id"].startswith("phub")
 
 
 async def test_auto_approve_requires_auditable_actor():
@@ -1236,3 +1270,228 @@ async def test_approve_as_grant_uses_remote_tool_for_commands():
     assert mint.call_args.kwargs["tool"] == "exec"
     assert mint.call_args.kwargs["command_hash"] == "d" * 64
     assert mint.call_args.kwargs["args"] == {"command": "git status"}
+
+
+# ---------------------------------------------------------------------------
+# Issue #721 — a failed approval insert is retried once, named, and visible
+# ---------------------------------------------------------------------------
+
+
+async def test_pending_persist_retries_once_then_succeeds(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    display = {
+        "request_id": "req-retry",
+        "run_id": "run-1",
+        "session_id": "sess-1",
+        "tool_name": "workspace_exec",
+        "remote_tool": "exec",
+        "command": "rm -rf x",
+    }
+    token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(side_effect=[RuntimeError("deadlock"), display]),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            with pytest.raises(UserInputRequiredException):
+                await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+        warnings = workspace_gate.drain_warnings()
+        pending = workspace_gate.pop_pending()
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert create_pending.await_count == 2
+    # The retry reuses the same request id, so the insert is idempotent.
+    request_ids = {
+        call.kwargs["request_id"] for call in create_pending.await_args_list
+    }
+    assert len(request_ids) == 1
+    audit.assert_not_awaited()
+    assert warnings == []
+    assert pending is not None and pending["request_id"] == "req-retry"
+
+
+async def test_pending_persist_recovers_a_row_that_already_landed(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    display = {"request_id": "req-landed", "command": "rm -rf x"}
+    token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(side_effect=RuntimeError("refresh failed")),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=display),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            with pytest.raises(UserInputRequiredException):
+                await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+        warnings = workspace_gate.drain_warnings()
+        pending = workspace_gate.pop_pending()
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert create_pending.await_count == 1
+    audit.assert_not_awaited()
+    assert warnings == []
+    assert pending is not None and pending["request_id"] == "req-landed"
+
+
+async def test_auto_approve_grant_failure_names_the_error_and_warns():
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    parent_token = _parent_context()
+    child_token = workspace_gate.begin_child_run("full")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value={"request_id": "req-1"}),
+        ), patch.object(
+            workspace_gate,
+            "_approve_as_grant",
+            AsyncMock(side_effect=RuntimeError("row gone")),
+        ), patch.object(
+            workspace_gate,
+            "_mark_failed",
+            AsyncMock(return_value=None),
+        ) as mark_failed, patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+    warnings = workspace_gate.drain_warnings()
+    workspace_gate.reset_run_context(parent_token)
+
+    assert isinstance(result, str)
+    assert "approval_state_error" in result
+    assert "could not be approved" in result
+    assert "retryable=true" in result
+    assert "RuntimeError: row gone" in result
+    mark_failed.assert_awaited_once()
+    assert "RuntimeError: row gone" in audit.await_args.kwargs["error_detail"]
+    assert len(warnings) == 1
+    assert warnings[0]["stage"] == "approve"
+    assert warnings[0]["retryable"] is True
+
+
+async def test_pending_persistence_failure_audits_detail_for_write_tool(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
+    async def gated_write(ctx=None, **kwargs):
+        raise _write_approval_error()
+
+    fn = _fn(remote="write_file", func=gated_write)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(side_effect=RuntimeError("db down")),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_write",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(
+                ctx=_ctx({"path": "src/a.py", "content": "new"})
+            )
+        warnings = workspace_gate.drain_warnings()
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert isinstance(result, str) and "approval_state_error" in result
+    assert "workspace_write_file" in result
+    assert "retryable=true" in result
+    assert create_pending.await_count == 2
+    audit.assert_awaited_once()
+    kwargs = audit.await_args.kwargs
+    assert kwargs["tool"] == "workspace_write_file"
+    assert kwargs["error_code"] == "approval_state_error"
+    assert "RuntimeError: db down" in kwargs["error_detail"]
+    assert len(warnings) == 1
+    assert warnings[0]["tool"] == "workspace_write_file"
+
+
+def test_drain_warnings_returns_and_clears():
+    token = _parent_context()
+    try:
+        context = workspace_gate.current_context()
+        assert context is not None
+        context.warnings.append({"code": "workspace_approval_state_error"})
+        drained = workspace_gate.drain_warnings()
+        assert drained == [{"code": "workspace_approval_state_error"}]
+        assert workspace_gate.drain_warnings() == []
+    finally:
+        workspace_gate.reset_run_context(token)
+
+
+def test_drain_warnings_without_context_is_empty():
+    assert workspace_gate.drain_warnings() == []
+
+
+async def test_runner_emits_warning_event_for_gate_warnings():
+    from src.agents import runner
+
+    token = _parent_context()
+    try:
+        context = workspace_gate.current_context()
+        assert context is not None
+        context.warnings.append(
+            {
+                "code": "workspace_approval_state_error",
+                "stage": "persist",
+                "message": "the workspace shell command did not run",
+            }
+        )
+        events = runner._workspace_gate_warning_events(
+            session_id="sess-1", message_id="msg-1"
+        )
+        assert len(events) == 1
+        assert events[0]["event"] == "warning"
+        payload = json.loads(events[0]["data"])
+        assert payload["code"] == "workspace_approval_state_error"
+        assert payload["session_id"] == "sess-1"
+        assert payload["message_id"] == "msg-1"
+        assert runner._workspace_gate_warning_events(
+            session_id="sess-1", message_id="msg-1"
+        ) == []
+    finally:
+        workspace_gate.reset_run_context(token)

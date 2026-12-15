@@ -77,6 +77,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed workspace approval insert is retried once, named, and surfaced to
+  the user (Issue #721)** — in a workspace-bound session a mutating tool call
+  could abort with `approval_state_error — the delegated action was not
+  executed because its approval request could not be saved` when the
+  `chat_run_approvals` insert failed transiently: the audit row carried only a
+  bare error code, no approval card appeared, the user was never told, and the
+  wording read like a denial, so the model reported the action as not
+  permitted. `backend/src/agents/workspace_gate.py` now persists the pending
+  row through `_persist_pending`, which retries the idempotent insert once
+  after 0.25 s and, when the first attempt actually landed (the same
+  `request_id` for the same tenant, session and tool), recovers that row
+  instead of failing or duplicating it. A terminal failure raises
+  `ApprovalPersistenceError` and the auto-approve, human-pause and
+  grant-approval paths return a tool result that names the workspace action
+  (`workspace shell command (workspace_exec)` /
+  `workspace file change (workspace_write_file)`), marks `retryable=true` and
+  carries `Underlying error: <Class: message>`; the failed audit row records
+  the same detail in a new optional `error_detail` field
+  (`backend/src/services/workspace_audit.py`, present only on failure rows, no
+  migration). The gate also queues a `warning` SSE event
+  (`code: workspace_approval_state_error`) that `run_agent_stream` drains after
+  the tool batch and the chat UI shows as "A workspace action did not run"
+  (`frontend/src/features/chat/components/ChatWindow.tsx`).
+  `docs/remote-workspaces.md` §11.6 updated; tests in
+  `backend/tests/test_workspace_gate.py`.
+
 - **`./build.sh` preflights the helper release before Docker, and no longer
   reports the same tag twice (Issue #719)** — when the `phub-remote` helper
   assets for the version being built were not published yet (a tag pushed

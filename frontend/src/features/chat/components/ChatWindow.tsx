@@ -1329,9 +1329,13 @@ export const ChatWindow = React.memo(function ChatWindow({
           : (data: Record<string, unknown>) => {
               const code = String(data.code || "warning");
               notification.warning({
+                // Issue #721 — a gated workspace action was skipped because
+                // its approval request could not be saved.
                 message: code === "subagent_delegate_build_failed"
                   ? "A delegated agent could not be enabled"
-                  : "Warning",
+                  : code === "workspace_approval_state_error"
+                    ? "A workspace action did not run"
+                    : "Warning",
                 description: String(
                   data.message || "The run continued without it.",
                 ),

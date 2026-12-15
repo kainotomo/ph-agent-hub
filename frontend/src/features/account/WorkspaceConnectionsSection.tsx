@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import {
   Alert,
   Button,
+  Card,
   Empty,
   Form,
   Input,
@@ -54,7 +55,7 @@ import {
   type WorkspaceTestResult,
 } from "../../services/workspaces";
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
 
 const CHECK_LABELS: Record<string, string> = {
   handshake: "SSH handshake",
@@ -754,23 +755,14 @@ export function WorkspaceConnectionsSection() {
   };
 
   return (
-    <div id="workspaces" style={{ marginBottom: 24 }}>
-      <Space
-        style={{
-          width: "100%",
-          justifyContent: "space-between",
-          marginBottom: 12,
-        }}
-      >
-        <div>
-          <Title level={4} style={{ margin: 0 }}>
-            <CloudServerOutlined /> Remote workspaces
-          </Title>
-          <Text type="secondary">
-            Connect a machine over SSH so a chat can work in a remote
-            directory. Each user installs their own encrypted key.
-          </Text>
-        </div>
+    <Card
+      id="workspaces"
+      title={
+        <Space>
+          <CloudServerOutlined /> Remote workspaces
+        </Space>
+      }
+      extra={
         <Button
           type="primary"
           icon={<PlusOutlined />}
@@ -781,7 +773,13 @@ export function WorkspaceConnectionsSection() {
         >
           Add workspace
         </Button>
-      </Space>
+      }
+      style={{ marginBottom: 24 }}
+    >
+      <Text type="secondary" style={{ display: "block", marginBottom: 16 }}>
+        Connect a machine over SSH so a chat can work in a remote directory.
+        Each user installs their own encrypted key.
+      </Text>
 
       {isLoading ? (
         <div style={{ textAlign: "center", padding: 32 }}>
@@ -968,6 +966,6 @@ export function WorkspaceConnectionsSection() {
         onClose={() => setTestTarget(null)}
         onChanged={() => void invalidate()}
       />
-    </div>
+    </Card>
   );
 }

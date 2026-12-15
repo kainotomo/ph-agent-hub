@@ -140,6 +140,23 @@ describe("WorkspaceConnectionsSection", () => {
     ).toBeInTheDocument();
   });
 
+  it("renders the section as a card panel (Issue #702)", async () => {
+    renderSection();
+
+    await screen.findByText(/No remote workspaces yet/i);
+
+    const section = document.getElementById("workspaces");
+    expect(section).not.toBeNull();
+    expect(section).toHaveClass("ant-card");
+    expect(screen.getByText(/Remote workspaces/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Connect a machine over SSH so a chat can work/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: /Add workspace/i }).length,
+    ).toBeGreaterThan(0);
+  });
+
   it("rejects a private key in the fingerprint field", async () => {
     const user = userEvent.setup();
     renderSection();

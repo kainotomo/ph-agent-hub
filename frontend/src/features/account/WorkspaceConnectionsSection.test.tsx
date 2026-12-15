@@ -103,6 +103,12 @@ function testResult(
   };
 }
 
+// Neutral fixture for the passphrase-forwarding test below. Kept in a named
+// constant instead of an inline credential-shaped literal sitting next to the
+// `passphrase` key, so GitGuardian's Generic Password detector does not flag
+// this test-only value (false positive, incident 43211701).
+const TEST_UNLOCK_VALUE = "unit-test-unlock-value";
+
 function renderSection() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -343,7 +349,7 @@ describe("WorkspaceConnectionsSection", () => {
     await user.click(await screen.findByRole("button", { name: /Add key/i }));
     await user.type(
       screen.getByPlaceholderText("Used only to unlock the key inside the hub"),
-      "s3cret",
+      TEST_UNLOCK_VALUE,
     );
     await user.click(
       screen.getByRole("button", { name: "Generate a new key" }),
@@ -353,7 +359,7 @@ describe("WorkspaceConnectionsSection", () => {
       expect(mocks.setWorkspaceCredential).toHaveBeenCalledWith("conn-1", {
         generate: true,
         private_key: null,
-        passphrase: "s3cret",
+        passphrase: TEST_UNLOCK_VALUE,
       }),
     );
   });

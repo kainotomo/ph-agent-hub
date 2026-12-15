@@ -1812,6 +1812,51 @@ class TestSessionToolAccounts:
                 test_credential.id, test_user.id,
             )
 
+    async def test_github_tool_can_pin_a_connected_account(
+        self, db_session, test_session, test_tenant, test_user,
+    ):
+        """Issue #723 — a github credential is pinnable like an email one."""
+        from src.db.orm.user_tool_credentials import UserToolCredential
+        from src.services.session_service import (
+            get_session_tool_accounts, set_session_tool_account,
+        )
+
+        github_tool = Tool(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            name="GitHub",
+            type="github",
+            category="devops",
+            config=None,
+            enabled=True,
+        )
+        db_session.add(github_tool)
+        await db_session.flush()
+
+        cred = UserToolCredential(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            user_id=test_user.id,
+            tool_id=github_tool.id,
+            label="GitHub PAT",
+            provider="github",
+            is_default=True,
+            status="active",
+        )
+        db_session.add(cred)
+        await db_session.flush()
+
+        await add_session_tool(
+            db_session, test_session.id, github_tool.id, test_tenant.id
+        )
+        await set_session_tool_account(
+            db_session, test_session.id, github_tool.id, cred.id, test_user.id
+        )
+
+        assert await get_session_tool_accounts(
+            db_session, test_session.id
+        ) == {github_tool.id: cred.id}
+
     async def test_apply_skips_invalid_entries(
         self, db_session, test_session, test_tenant, test_user,
         email_tool, email_credentials,

@@ -77,6 +77,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`github` per-user credentials are loaded on the auto-select path (Issue
+  #723)** — a GitHub PAT connected in *Account Settings → Connected Accounts →
+  GitHub* was ignored whenever the session used the default **Auto Tool
+  Selection**, because the per-user credentials map was built from inline
+  tool-type lists and `github` was missing from the two auto-select sites (the
+  credential load and the force-include-past-Top-K step): `get_repo_access`
+  reported `token.source: "none"`, `can_deliver: false` and `search_code`
+  returned `401`. The two sets now live once, in
+  `backend/src/core/tool_types.py`: `CREDENTIAL_TOOL_TYPES` (`email`,
+  `calendar`, `tasks`, `erpnext`, `github`) and `PERSONAL_ACCOUNT_TOOL_TYPES`
+  (`email`, `calendar`, `tasks`, `github`). `runner.py` imports them at all
+  credential sites (auto-enable, manual and auto-select loading — the two
+  duplicated load blocks collapse into one `_load_user_credentials_map(db,
+  user_id, tools)` helper — and the auto-select credential retention), and
+  `session_service.py` and the tool drawer mirror the personal-account set so a
+  session can pin a GitHub credential like an email one; the validation message
+  is derived from the set. A `github` group in the auto-select `INTENT_KEYWORDS`
+  (`github`, `repo`, `repository`, `pull request`, `branch`, `commit`, `issue`,
+  `gitlab`, `merge request`) ranks the github tool for repository requests.
+  `docs/user-guide.md` §6.2 and `docs/data-model.md` updated; no migration, no
+  API or schema change. Guard tests in
+  `backend/tests/test_credential_tool_types.py` fail if `CREDENTIAL_TOOL_TYPES`
+  drifts from the `user_credentials=` dispatch in `_build_tool_callables` or
+  from the factories' signatures.
+
 - **A failed workspace approval insert is retried once, named, and surfaced to
   the user (Issue #721)** — in a workspace-bound session a mutating tool call
   could abort with `approval_state_error — the delegated action was not

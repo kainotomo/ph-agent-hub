@@ -239,7 +239,7 @@ Tools let the AI interact with external systems — query databases, call APIs, 
 
 You can only activate tools that your administrator has approved for your tenant.
 
-**Choosing an account.** When an active Email, Calendar or Tasks tool has more
+**Choosing an account.** When an active Email, Calendar, Tasks or GitHub tool has more
 than one connected account, an account dropdown appears under it. Pick the
 account this chat may use; leaving it on *All connected accounts (default)*
 keeps the current behaviour where the agent can use any connected account. The

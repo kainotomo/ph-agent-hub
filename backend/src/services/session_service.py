@@ -11,6 +11,10 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.exceptions import NotFoundError, SessionBusyError, ValidationError
+from ..core.tool_types import (
+    PERSONAL_ACCOUNT_TOOL_TYPES,
+    personal_account_tool_names,
+)
 from ..db.orm.messages import Message
 from ..db.orm.sessions import Session, SessionActiveTool
 from ..db.orm.tools import Tool
@@ -884,7 +888,8 @@ async def _get_session_tool_ids(
 
 #: Tool types whose sessions may pin one connected account instead of
 #: exposing every account the user has connected.
-PERSONAL_ACCOUNT_TOOL_TYPES = frozenset({"email", "calendar", "tasks"})
+#: Issue #723 — imported from ``..core.tool_types`` (the single owner of the
+#: set); the module attribute is kept for existing importers.
 
 
 async def get_session_tool_accounts(
@@ -920,7 +925,8 @@ async def validate_tool_account_binding(
         raise NotFoundError("Tool not found")
     if (tool.type or "") not in PERSONAL_ACCOUNT_TOOL_TYPES:
         raise ValidationError(
-            "Account selection is only supported for email, calendar and tasks"
+            "Account selection is only supported for "
+            + personal_account_tool_names()
         )
 
     cred_result = await db.execute(

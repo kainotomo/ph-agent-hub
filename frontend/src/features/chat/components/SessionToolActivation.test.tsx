@@ -409,6 +409,47 @@ describe("SessionToolActivation account binding", () => {
     );
   });
 
+  it("shows the account selector for an active GitHub tool (Issue #723)", async () => {
+    const GITHUB_TOOL = {
+      id: "tool-github",
+      name: "GitHub",
+      type: "github",
+      description: "GitHub repositories",
+      category: "devops",
+      enabled: true,
+      tenant_id: "t1",
+      config: {},
+      created_at: "2024-01-01T00:00:00Z",
+      updated_at: "2024-01-01T00:00:00Z",
+    };
+    mockApi.mockImplementation((url: string) => {
+      if (url === "/chat/session/tools/available") {
+        return Promise.resolve([GITHUB_TOOL]);
+      }
+      if (url === "/skills") return Promise.resolve({ items: [] });
+      return Promise.resolve([]);
+    });
+    mockListSessionTools.mockResolvedValue([GITHUB_TOOL]);
+    mockListCredentials.mockResolvedValue({
+      items: [
+        credential({
+          id: "cred-gh",
+          tool_id: "tool-github",
+          tool_type: "github",
+          label: "Work GitHub",
+          provider: "github",
+          email_address: null,
+        }),
+      ],
+      total: 1,
+    });
+
+    renderToolActivation();
+    await settle();
+
+    expect(document.querySelector(".ant-select-content")).toBeTruthy();
+  });
+
   it("hides the account selector for a non-personal tool", async () => {
     mockListSessionTools.mockResolvedValue([CALC_TOOL]);
     mockListCredentials.mockResolvedValue({

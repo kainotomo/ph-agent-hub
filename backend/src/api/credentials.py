@@ -204,7 +204,7 @@ def _settings_redirect(connected: bool, **params: str) -> "RedirectResponse":
 
 @router.get("/tool-id", response_model=dict)
 async def get_tool_id_by_type(
-    tool_type: str = Query(..., description="Tool type (email, calendar, tasks, erpnext)"),
+    tool_type: str = Query(..., description="Tool type (email, calendar, tasks, erpnext, github)"),
     current_user: UserORM = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):

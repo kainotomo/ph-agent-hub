@@ -46,6 +46,10 @@ from ..core.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from ..core.tool_types import (
+    CREDENTIAL_TOOL_TYPES,
+    PERSONAL_ACCOUNT_TOOL_TYPES,
+)
 from .budget import RunBudget, budget_from_settings, resolve_run_budget
 from .context_budget import (
     MIN_HISTORY_BUDGET_TOKENS,
@@ -2652,7 +2656,9 @@ def apply_tool_approval_modes(callables: list, approval_names: set[str]) -> list
 
 
 #: Tool types whose sessions may pin one connected account (Issue #687).
-_PERSONAL_ACCOUNT_TOOL_TYPES = frozenset({"email", "calendar", "tasks"})
+#: Issue #723 — the set is owned by ``core.tool_types``; this alias keeps the
+#: local name used by ``_bind_session_accounts``.
+_PERSONAL_ACCOUNT_TOOL_TYPES = PERSONAL_ACCOUNT_TOOL_TYPES
 
 
 def _bind_session_accounts(
@@ -2698,6 +2704,50 @@ def _bind_session_accounts(
         user_credentials_map[tool_id] = selected
 
 
+async def _load_user_credentials_map(
+    db: AsyncSession,
+    user_id: str | None,
+    tools: list,
+) -> dict[str, list]:
+    """Return ``{tool_id: [UserToolCredential, ...]}`` for *tools*.
+
+    Only active credentials of the credential-bearing tool types
+    (``CREDENTIAL_TOOL_TYPES``) are loaded — one implementation for the
+    manual and the auto-select path (Issue #723).  Any failure yields an
+    empty map and a warning: a credential lookup must never abort a run.
+    """
+    credentials_map: dict[str, list] = {}
+    if not user_id:
+        return credentials_map
+
+    tool_ids = [
+        getattr(t, "id", None)
+        for t in tools
+        if (getattr(t, "type", "") or "") in CREDENTIAL_TOOL_TYPES
+    ]
+    if not tool_ids:
+        return credentials_map
+
+    try:
+        from ..db.orm.user_tool_credentials import UserToolCredential
+
+        cred_result = await db.execute(
+            select(UserToolCredential).where(
+                UserToolCredential.user_id == user_id,
+                UserToolCredential.tool_id.in_(tool_ids),
+                UserToolCredential.status == "active",
+            )
+        )
+        for cred in cred_result.scalars().all():
+            credentials_map.setdefault(cred.tool_id, []).append(cred)
+    except Exception:
+        logger.warning(
+            "Failed to load user credentials for tools (user=%s)",
+            user_id, exc_info=True,
+        )
+    return credentials_map
+
+
 async def _resolve_tool_callables(
     db: AsyncSession,
     session_data: dict,
@@ -2710,9 +2760,9 @@ async def _resolve_tool_callables(
 ) -> tuple[list, list]:
     """Resolve active tools into MAF tool callables.
 
-    When a ``user_id`` is provided, per-user credentials for personal
-    tools (email, calendar, tasks) are loaded and passed to the
-    appropriate tool factory (Issue #312).
+    When a ``user_id`` is provided, per-user credentials for
+    credential-bearing tools (``core.tool_types.CREDENTIAL_TOOL_TYPES``) are
+    loaded and passed to the appropriate tool factory (Issue #312).
 
     Args:
         diagnostics: Optional list that receives non-fatal setup warnings
@@ -2789,10 +2839,11 @@ async def _resolve_tool_callables(
                     )
 
     # ---- Include tools with connected user credentials (Issue #312) ----
-    # If the user has connected accounts (email, calendar, tasks), ensure
-    # the corresponding tools are in the active set so their credentials
-    # can be used — even when auto-select is disabled or the user hasn't
-    # manually added the tool to their session.
+    # If the user has connected accounts for any credential-bearing tool type
+    # (``core.tool_types.CREDENTIAL_TOOL_TYPES``), ensure the corresponding
+    # tools are in the active set so their credentials can be used — even when
+    # auto-select is disabled or the user hasn't manually added the tool to
+    # their session.
     if user_id and not is_temporary:
         try:
             from ..db.orm.user_tool_credentials import UserToolCredential
@@ -2804,7 +2855,7 @@ async def _resolve_tool_callables(
                 .where(
                     UserToolCredential.user_id == user_id,
                     UserToolCredential.status == "active",
-                    Tool.type.in_({"email", "calendar", "tasks", "erpnext", "github"}),
+                    Tool.type.in_(CREDENTIAL_TOOL_TYPES),
                     Tool.tenant_id == tenant_id,
                 )
             )
@@ -2826,32 +2877,11 @@ async def _resolve_tool_callables(
                 exc_info=True,
             )
 
-    # ---- Load per-user credentials for personal tools (Issue #312) ----
+    # ---- Load per-user credentials for credential-bearing tools (Issue #312) ----
     # Credentials are loaded once and passed to the tool factories that
-    # support them (email, calendar, tasks). Tools without user credentials
+    # support them (``CREDENTIAL_TOOL_TYPES``). Tools without user credentials
     # fall back to tenant-level tool.config.
-    user_credentials_map: dict[str, list] = {}
-    if user_id:
-        try:
-            from ..db.orm.user_tool_credentials import UserToolCredential
-
-            tool_ids_for_creds = [t.id for t in tools if t.type in ("email", "calendar", "tasks", "erpnext", "github")]
-            if tool_ids_for_creds:
-                cred_result = await db.execute(
-                    select(UserToolCredential).where(
-                        UserToolCredential.user_id == user_id,
-                        UserToolCredential.tool_id.in_(tool_ids_for_creds),
-                        UserToolCredential.status == "active",
-                    )
-                )
-                creds = list(cred_result.scalars().all())
-                for cred in creds:
-                    user_credentials_map.setdefault(cred.tool_id, []).append(cred)
-        except Exception:
-            logger.warning(
-                "Failed to load user credentials for tools (user=%s)", user_id,
-                exc_info=True,
-            )
+    user_credentials_map = await _load_user_credentials_map(db, user_id, tools)
 
     # Issue #687 — apply the session's per-tool account bindings.
     _bind_session_accounts(
@@ -3055,9 +3085,9 @@ async def _auto_select_tools(
     session-selected and skill-preselected tools as ranking priors, then
     applies a heuristic relevance ranker to produce a Top-K shortlist.
 
-    When ``user_id`` is provided, per-user credentials for personal
-    tools (email, calendar, tasks) are loaded and passed to the
-    tool factories (Issue #312).
+    When ``user_id`` is provided, per-user credentials for
+    credential-bearing tools (``core.tool_types.CREDENTIAL_TOOL_TYPES``) are
+    loaded and passed to the tool factories (Issue #312).
 
     Args:
         db: Active DB session.
@@ -3153,6 +3183,14 @@ async def _auto_select_tools(
             "delegate", "delegation", "subagent", "sub-agent",
             "sub agent", "another agent",
         ],
+        # Issue #723 — a repository/GitHub request should rank the github tool
+        # even before the credential force-include step.  The matcher is a
+        # substring test, so short tokens that hide inside ordinary words
+        # ("pr" in "prompt") are deliberately omitted.
+        "github": [
+            "github", "repo", "repository", "pull request", "pull_request",
+            "branch", "commit", "issue", "gitlab", "merge request",
+        ],
     }
 
     scored: list[tuple[Tool, float]] = []
@@ -3247,15 +3285,15 @@ async def _auto_select_tools(
     top_k = getattr(settings, "AUTO_SELECT_TOOLS_TOP_K", 5)
     shortlisted_tools = [t for t, _ in deduped[:top_k]]
 
-    # ── Step 5b: Ensure personal tools with user credentials are always included ──
-    # If the user has connected accounts (email, calendar, tasks), the
-    # corresponding tool must be available even when the current message
-    # doesn't contain intent keywords (Issue #312).
+    # ── Step 5b: Ensure credential-bearing tools with user credentials are always included ──
+    # If the user has connected accounts for a credential-bearing tool type
+    # (``CREDENTIAL_TOOL_TYPES``), the corresponding tool must be available
+    # even when the current message doesn't contain intent keywords (Issue #312).
     if user_id:
         try:
             from ..db.orm.user_tool_credentials import UserToolCredential
             cred_tool_ids = set()
-            for t_type in ("email", "calendar", "tasks", "erpnext"):
+            for t_type in CREDENTIAL_TOOL_TYPES:
                 for t in candidate_tools:
                     if t.type == t_type:
                         cred_tool_ids.add(t.id)
@@ -3399,25 +3437,10 @@ async def _auto_select_tools(
     # ── Step 5: Build callables for shortlisted tools ──────────────────
     # Reuse the existing _build_tool_callables dispatch.
 
-    # ── Load per-user credentials for personal tools (Issue #312) ──
-    user_credentials_map: dict[str, list] = {}
-    if user_id:
-        try:
-            from ..db.orm.user_tool_credentials import UserToolCredential
-            tool_ids_for_creds = [t.id for t in shortlisted_tools if t.type in ("email", "calendar", "tasks", "erpnext")]
-            if tool_ids_for_creds:
-                cred_result = await db.execute(
-                    select(UserToolCredential).where(
-                        UserToolCredential.user_id == user_id,
-                        UserToolCredential.tool_id.in_(tool_ids_for_creds),
-                        UserToolCredential.status == "active",
-                    )
-                )
-                creds = list(cred_result.scalars().all())
-                for cred in creds:
-                    user_credentials_map.setdefault(cred.tool_id, []).append(cred)
-        except Exception:
-            logger.warning("Failed to load user credentials in auto-select (user=%s)", user_id, exc_info=True)
+    # ── Load per-user credentials for credential-bearing tools (Issue #312) ──
+    user_credentials_map = await _load_user_credentials_map(
+        db, user_id, shortlisted_tools
+    )
 
     # Issue #687 — apply the session's per-tool account bindings.
     _bind_session_accounts(
@@ -3602,7 +3625,8 @@ async def _build_tool_callables(
             ``save_to``-capable tools so they can track the file in Redis
             instead of the DB.
         user_credentials: Optional list of ``UserToolCredential`` ORM
-            instances for personal tools (email, calendar, tasks).
+            instances for credential-bearing tools
+            (``core.tool_types.CREDENTIAL_TOOL_TYPES``).
             When provided, the tool factory uses per-user auth instead
             of the tenant-level ``tool.config`` (Issue #312).
         mcp_allowed_tool_names: Active MCP tool names for this session,

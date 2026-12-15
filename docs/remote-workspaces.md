@@ -344,7 +344,9 @@ root.
   clears it.
 - **Packaging:** `CGO_ENABLED=0`, `-trimpath`; CI builds both arches and
   publishes `SHA256SUMS`, `VERSION` + GitHub build-provenance attestation;
-  `install` / `uninstall` are user-local and state removal is opt-in.
+  the `Remote Helper Release` workflow runs for both `vX.Y.Z` and `X.Y.Z` tags
+  and can be dispatched for an existing tag with `-f tag=<tag>`; `install` /
+  `uninstall` are user-local and state removal is opt-in.
 
 See `remote/README.md` for the full contract and limitations.
 
@@ -355,6 +357,9 @@ host to download "latest".  The backend image is built with
 `PHUB_REMOTE_VERSION=<release tag>`, which downloads
 `phub-remote-linux-{amd64,arm64}`, verifies them against `SHA256SUMS` and stores
 them with `VERSION` in `/opt/phub-remote` (`WORKSPACE_HELPER_ARTIFACT_DIR`).
+Both `vX.Y.Z` and bare `X.Y.Z` release tags are accepted; the Dockerfile tries
+the supplied tag, its `v`-prefixed form and the bare version, and stops with a
+clear dispatch hint if the release has no helper assets.
 
 On the first workspace operation of a session, and on every "Test" action,
 `workspace_helper.ensure_remote_helper()` runs over the connection's verified

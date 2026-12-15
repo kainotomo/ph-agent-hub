@@ -14,7 +14,14 @@ on:
   push:
     tags:
       - "v*"
+      - "*.*.*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag whose helper assets to build (e.g. 4.1.2 or v4.1.2); leave empty when running from a tag ref"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -27,8 +34,34 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG}"
+          if [ -z "$tag" ] && [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "$tag" ]; then
+            echo "::error::Provide the tag input or run this workflow from a version tag ref."
+            exit 1
+          fi
+          case "$tag" in
+            v*|[0-9]*) ;;
+            *)
+              echo "::error::Tag '$tag' is not a version tag."
+              exit 1
+              ;;
+          esac
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -41,12 +74,12 @@ jobs:
         env:
           CGO_ENABLED: "0"
           GOOS: linux
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
           mkdir -p dist
           # The hub compares the remote --version output with the baked
           # /opt/phub-remote/VERSION (the Dockerfile strips the leading v);
           # publish the bare version so a v-tagged release matches it.
-          VERSION="${GITHUB_REF_NAME#v}"
           for arch in amd64 arm64; do
             GOARCH="$arch" go build -trimpath \
               -ldflags "-s -w -X github.com/kainotomo/ph-agent-hub/remote/internal/version.Version=${VERSION}" \
@@ -65,9 +98,11 @@ jobs:
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.release.outputs.tag }}
           files: |
             remote/dist/phub-remote-linux-amd64
             remote/dist/phub-remote-linux-arm64
             remote/dist/SHA256SUMS
             remote/dist/VERSION
           generate_release_notes: false
+          overwrite_files: true

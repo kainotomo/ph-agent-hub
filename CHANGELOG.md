@@ -60,6 +60,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Helper release assets for bare version tags** — a release tagged `4.1.2`
+  (without the leading `v`) never triggered `Remote Helper Release`, so the
+  backend Dockerfile failed downloading the helper assets with a bare
+  `curl: (22) ... 404`. The workflow now triggers for both `vX.Y.Z` and `X.Y.Z`
+  tags, accepts a `tag` input to publish assets for an existing release, pins
+  checkout/release upload to the resolved tag and overwrites assets on rerun.
+  The backend Dockerfile tries the supplied release tag, its `v`-prefixed form
+  and the bare version, and fails with the exact `gh workflow run` command if
+  none exist. `infrastructure/build.sh` documents both forms while keeping
+  `PHUB_REMOTE_VERSION=` as the no-artifacts opt-out. Guardrail tests live in
+  `backend/tests/test_release_path.py`.
+
 - **Workspace credentials documentation corrected (Issue #712)** —
   `docs/workspace-credentials.md` §1 incorrectly said a confined command could
   reach the network; it now documents the default Landlock network denial

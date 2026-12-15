@@ -68,9 +68,11 @@ done
 # Issue #697 — pin the phub-remote release whose Linux binaries are baked into
 # the backend image (the hub pushes that build to workspace hosts).  Resolved
 # after -t parsing so an overridden tag selects its own release; the image tag
-# may carry a leading "v" (the documented `./build.sh -t v1.2.3`), the release
-# tag always needs exactly one.  Set PHUB_REMOTE_VERSION= (empty) to build an
-# image without helper artifacts.
+# may carry a leading "v" (the documented `./build.sh -t v1.2.3`).  This
+# defaults to the canonical v-prefixed release tag, while the Dockerfile also
+# accepts the corresponding bare tag (e.g. 4.1.2) when that is the one that was
+# published.  Set PHUB_REMOTE_VERSION= (empty) to build an image without helper
+# artifacts.
 PHUB_REMOTE_VERSION="${PHUB_REMOTE_VERSION-v${TAG#v}}"
 echo "Detected helper release: ${PHUB_REMOTE_VERSION:-none}"
 

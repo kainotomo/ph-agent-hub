@@ -486,6 +486,21 @@ a missing directory only disables auto-install). Set
 `infrastructure/workspace-test.sh` is a dev-only SSH fixture and must never be
 added to `docker-compose.prod.yml`.
 
+**Helper release tags.** The `Remote Helper Release` workflow publishes the
+helper assets when a version tag is pushed as either `v4.1.2` or `4.1.2`, and
+`build.sh` accepts a release published under either form. If a release was
+created without assets (for example a tag created before the workflow existed),
+publish them before building:
+
+```bash
+gh workflow run remote-release.yml --repo kainotomo/ph-agent-hub -f tag=4.1.2
+gh run watch --repo kainotomo/ph-agent-hub
+./build.sh
+```
+
+When neither tag form has assets, the backend image build stops with the tags
+it tried and the same dispatch command instead of a bare `curl` 404.
+
 **Important:** `infrastructure/env` is in `.gitignore` — keep secrets out of version control.
 
 ---

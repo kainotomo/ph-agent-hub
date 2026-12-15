@@ -32,17 +32,34 @@ RUN pip install --no-cache-dir --timeout=1000 --retries=5 \
 # architectures are kept; the hub pushes the one that matches the remote host.
 # Pass PHUB_REMOTE_VERSION= (empty) to build an image without artifacts — the
 # automatic install is then inert and reports helper_artifact_missing.
+# The release tag may be v-prefixed (`v4.1.2`) or bare (`4.1.2`): both tag
+# forms are accepted and the matching helper release assets are located first.
 ARG PHUB_REMOTE_VERSION=""
 RUN set -eux; \
     mkdir -p /opt/phub-remote; \
     if [ -n "${PHUB_REMOTE_VERSION}" ]; then \
-        base="https://github.com/kainotomo/ph-agent-hub/releases/download/${PHUB_REMOTE_VERSION}"; \
+        version="${PHUB_REMOTE_VERSION#v}"; \
+        base_root="https://github.com/kainotomo/ph-agent-hub/releases/download"; \
+        chosen=""; \
+        for tag in "${PHUB_REMOTE_VERSION}" "v${version}" "${version}"; do \
+            if curl -fsSL "${base_root}/${tag}/SHA256SUMS" -o /tmp/phub-remote-SHA256SUMS 2>/dev/null; then \
+                chosen="${tag}"; \
+                break; \
+            fi; \
+        done; \
+        if [ -z "${chosen}" ]; then \
+            echo "ERROR: no phub-remote helper assets found for release '${PHUB_REMOTE_VERSION}' (tried '${PHUB_REMOTE_VERSION}', 'v${version}' and '${version}')." >&2; \
+            echo "Publish them with the Remote Helper Release workflow (gh workflow run remote-release.yml -f tag=${version}) or rebuild with PHUB_REMOTE_VERSION= to skip helper artifacts." >&2; \
+            exit 1; \
+        fi; \
+        echo "Using phub-remote release tag: ${chosen}"; \
+        base="${base_root}/${chosen}"; \
+        cp /tmp/phub-remote-SHA256SUMS /opt/phub-remote/SHA256SUMS; \
         for arch in amd64 arm64; do \
             curl -fsSL "${base}/phub-remote-linux-${arch}" -o "/opt/phub-remote/phub-remote-linux-${arch}"; \
         done; \
-        curl -fsSL "${base}/SHA256SUMS" -o /opt/phub-remote/SHA256SUMS; \
         (cd /opt/phub-remote && sha256sum -c SHA256SUMS); \
-        printf '%s\n' "${PHUB_REMOTE_VERSION#v}" > /opt/phub-remote/VERSION; \
+        printf '%s\n' "${version}" > /opt/phub-remote/VERSION; \
     fi
 
 # ── Final stage ────────────────────────────────────────────────────────────

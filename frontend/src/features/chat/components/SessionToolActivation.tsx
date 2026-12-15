@@ -2,8 +2,8 @@
 // PH Agent Hub — SessionToolActivation
 // =============================================================================
 // Ant Design Drawer+Switch list; GET/POST/DELETE /chat/session/:id/tools.
-// Tools are grouped by category with headers.  Email / Calendar / Tasks also
-// show a per-session account selector (Issue #687).
+// Tools are grouped by category with headers.  Email / Calendar / Tasks /
+// GitHub also show a per-session account selector (Issue #687).
 // =============================================================================
 
 import { useMemo } from "react";
@@ -37,8 +37,12 @@ import { listCredentials } from "../../../services/credentials";
 
 const { Text } = Typography;
 
-/** Tool types that support picking one connected account per session. */
-const ACCOUNT_TOOL_TYPES = new Set(["email", "calendar", "tasks"]);
+/**
+ * Tool types that support picking one connected account per session.
+ * Mirrors `PERSONAL_ACCOUNT_TOOL_TYPES` in backend/src/core/tool_types.py
+ * (Issue #687 / #723).
+ */
+const ACCOUNT_TOOL_TYPES = new Set(["email", "calendar", "tasks", "github"]);
 
 const CATEGORY_ORDER: Record<string, number> = {
   financial: 1,

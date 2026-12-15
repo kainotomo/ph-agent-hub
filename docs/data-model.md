@@ -159,7 +159,7 @@ Users can mark tools as "always on" so they're automatically activated in new se
 
 ## 1.7 User Tool Credentials (Issue #312)
 
-Per-user credentials for tools that require personal authentication (email, calendar, tasks, erpnext). Each row represents one connected account — a user can have multiple accounts for the same tool type (e.g., Work Gmail + Personal Gmail).
+Per-user credentials for tools that require personal authentication (email, calendar, tasks, erpnext, github). Each row represents one connected account — a user can have multiple accounts for the same tool type (e.g., Work Gmail + Personal Gmail).
 
 Credentials and OAuth tokens are encrypted at rest via the `EncryptedString` ORM column type, using the same Fernet encryption as the `models.api_key` field.
 

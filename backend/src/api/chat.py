@@ -6763,7 +6763,8 @@ async def set_session_tool_account(
 ):
     """Bind (or unbind, with ``credential_id: null``) one account to a tool.
 
-    Only email, calendar and tasks tools support account selection.
+    Only tools of a personal-account type
+    (``session_service.PERSONAL_ACCOUNT_TOOL_TYPES``) support account selection.
     """
     data = await _load_session(db, session_id)
     await _require_session_owner(data, current_user)

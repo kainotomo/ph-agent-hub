@@ -3183,6 +3183,14 @@ async def _auto_select_tools(
             "delegate", "delegation", "subagent", "sub-agent",
             "sub agent", "another agent",
         ],
+        # Issue #723 — a repository/GitHub request should rank the github tool
+        # even before the credential force-include step.  The matcher is a
+        # substring test, so short tokens that hide inside ordinary words
+        # ("pr" in "prompt") are deliberately omitted.
+        "github": [
+            "github", "repo", "repository", "pull request", "pull_request",
+            "branch", "commit", "issue", "gitlab", "merge request",
+        ],
     }
 
     scored: list[tuple[Tool, float]] = []

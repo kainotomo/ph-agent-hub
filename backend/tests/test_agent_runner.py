@@ -2725,6 +2725,78 @@ class TestAutoSelectTools:
         # Should still have callables (session-active tool retained via DB fallback)
         assert len(result) >= 1
 
+    @pytest.mark.regression
+    async def test_github_intent_ranks_the_github_tool_into_the_shortlist(
+        self, db_session, test_tenant, test_session,
+    ):
+        """Issue #723 — repository vocabulary must rank the github tool even
+        when it has no prior selection boost and Top-K would otherwise cut it.
+
+        Ten filler tools score 0, so without the ``github`` intent group the
+        github tool would be dropped by the selection limit and the agent
+        would report that it has no GitHub tool.
+        """
+        import uuid
+        from unittest.mock import patch
+
+        from src.core.config import settings
+        from src.db.orm.tools import Tool
+
+        fillers = [
+            Tool(
+                id=str(uuid.uuid4()),
+                tenant_id=test_tenant.id,
+                name=f"Filler Calculator {i:02d}",
+                type="calculator",
+                category="general",
+                config=None,
+                enabled=True,
+                is_public=True,
+            )
+            for i in range(10)
+        ]
+        github_tool = Tool(
+            id=str(uuid.uuid4()),
+            tenant_id=test_tenant.id,
+            name="GitHub",
+            type="github",
+            category="devops",
+            config=None,
+            enabled=True,
+            is_public=True,
+        )
+        db_session.add_all(fillers + [github_tool])
+        await db_session.flush()
+
+        built: list[str] = []
+
+        async def _fake_build(db, built_tool, tenant_id, **kwargs):
+            built.append(built_tool.type)
+            return []
+
+        with patch("src.agents.runner._build_tool_callables", new=_fake_build):
+            await self.fn(
+                db_session,
+                {
+                    "id": test_session.id,
+                    "tenant_id": test_tenant.id,
+                    "auto_select_tools": True,
+                },
+                test_tenant.id,
+                "please open an issue on the repo",
+                [],
+                [],
+                None,
+                None,
+            )
+
+        top_k = getattr(settings, "AUTO_SELECT_TOOLS_TOP_K", 5)
+        assert "github" in built, (
+            "the github tool must be ranked into the shortlist for a "
+            "repository request"
+        )
+        assert len(built) == min(top_k, 11)
+
 
 # =============================================================================
 # Phase 5: Summarization tests

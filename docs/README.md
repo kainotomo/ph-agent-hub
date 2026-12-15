@@ -50,4 +50,4 @@ This folder contains role-based and architecture-focused documentation for PH Ag
 - [security-testing.md](security-testing.md)
 - [testing-guide.md](testing-guide.md)
 - [user-guide.md](user-guide.md)
-- [workspace-credentials.md](workspace-credentials.md) — credentials in a remote workspace (#705): what the helper can reach, the decision behind the current split, and which tool to use for which operation
+- [workspace-credentials.md](workspace-credentials.md) — credentials and network confinement in a remote workspace (#705, #712): what the helper can reach, the decision behind the current split, GitHub delivery preflight/errors, and which tool to use for which operation

@@ -12,6 +12,7 @@
 # =============================================================================
 
 import logging
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -26,6 +27,17 @@ logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT: float = 30.0
 GITHUB_API_BASE: str = "https://api.github.com"
 GITLAB_API_BASE: str = "https://gitlab.com/api/v4"
+LEGACY_NOT_FOUND: str = "Resource not found. Check the repository name and path."
+FALLBACK_NOTE: str = (
+    "Run these commands where you have git/gh credentials; the agent workspace "
+    "has neither network egress nor GitHub credentials."
+)
+
+_REF_404_RE = re.compile(
+    r"(?i)(no commit found for (the )?(ref|sha)|branch not found|"
+    r"reference does not exist|tree not found|no such ref|could not find ref)"
+)
+_REPO_404_RE = re.compile(r"(?i)(repository not found|not found.*repository)")
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +79,129 @@ def _check_repo_allowed(repo: str, allowed_repos: list[str] | None) -> bool:
     return False
 
 
+def _err(
+    kind: str,
+    message: str,
+    *,
+    http_status: int | None = None,
+    api_message: str = "",
+    request_id: str = "",
+    extra: dict | None = None,
+) -> dict:
+    """Build a structured, model-readable error result.
+
+    ``error`` stays present for every existing caller/test; ``error_kind`` is
+    the stable machine-readable distinction the agent can act on.
+    """
+    result: dict[str, Any] = {"error": message, "error_kind": kind}
+    if http_status is not None:
+        result["http_status"] = http_status
+    if api_message:
+        result["api_message"] = api_message[:500]
+    if request_id:
+        result["request_id"] = request_id
+    if extra:
+        for key, value in extra.items():
+            if value is not None:
+                result[key] = value
+    return result
+
+
+def _header(response: Any, name: str, default: str = "") -> str:
+    """Case-insensitive response-header read that tolerates dict mocks."""
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return default
+    try:
+        value = headers.get(name)
+    except Exception:
+        value = None
+    if value is None:
+        try:
+            value = headers.get(name.lower())
+        except Exception:
+            value = None
+    return str(value) if value is not None else default
+
+
+def _parse_scopes(value: str) -> list[str]:
+    return [scope.strip() for scope in value.split(",") if scope.strip()]
+
+
+def _parse_link(value: str) -> tuple[bool, str]:
+    """Return ``(has_more, next_url)`` from a GitHub ``Link`` header."""
+    next_url = ""
+    has_more = False
+    for match in re.finditer(r'<([^>]+)>\s*;\s*rel="([^"]+)"', value or ""):
+        url, rel = match.group(1), match.group(2)
+        if rel == "next":
+            has_more = True
+            next_url = url
+    return has_more, next_url
+
+
+def _response_json(response: Any) -> Any:
+    try:
+        return response.json()
+    except Exception:
+        return None
+
+
+def _api_message(response: Any) -> str:
+    body = _response_json(response)
+    if isinstance(body, dict):
+        message = body.get("message")
+        if isinstance(message, str) and message:
+            return message
+    try:
+        return (getattr(response, "text", "") or "")[:300]
+    except Exception:
+        return ""
+
+
+def _fallback_commands(
+    repo: str,
+    *,
+    branch: str = "",
+    base: str = "",
+    tag: str = "",
+    default_branch: str = "",
+) -> list[str]:
+    """Exact commands a user can run outside the agent to finish the flow."""
+    br = (branch or "").strip() or "<branch>"
+    bs = (base or "").strip() or (default_branch or "").strip() or "main"
+    tg = (tag or "").strip() or "<tag>"
+    return [
+        f"git push -u origin {br}",
+        f"gh pr create --repo {repo} --head {br} --base {bs} --fill",
+        f"gh pr merge <PR-number> --repo {repo} --merge",
+        f'git tag -a {tg} -m "{tg}" && git push origin {tg}',
+        f"gh release create {tg} --repo {repo} --title {tg} --generate-notes",
+    ]
+
+
+def _with_fallback(
+    result: dict,
+    repo: str,
+    *,
+    branch: str = "",
+    base: str = "",
+    tag: str = "",
+    default_branch: str = "",
+) -> dict:
+    if "error" in result and not result.get("fallback_commands"):
+        result["fallback_commands"] = _fallback_commands(
+            repo, branch=branch, base=base, tag=tag, default_branch=default_branch
+        )
+        result.setdefault("fallback_note", FALLBACK_NOTE)
+    return result
+
+
+def _error_from_response(response: Any, kind: str = "api_error") -> dict:
+    status = getattr(response, "status_code", 0)
+    return _err(kind, _api_message(response) or f"GitHub API returned HTTP {status}", http_status=status)
+
+
 async def _github_request(
     endpoint: str,
     token: str,
@@ -74,8 +209,18 @@ async def _github_request(
     json_data: dict | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     api_base: str = GITHUB_API_BASE,
+    *,
+    repo: str | None = None,
+    ref: str | None = None,
+    resource: str | None = None,
+    _probe: bool = False,
 ) -> dict:
-    """Make an authenticated request to the GitHub API."""
+    """Make an authenticated request to the GitHub API.
+
+    Failure results carry a stable ``error_kind`` (see ``_err``).  Callers
+    pass ``repo``/``ref``/``resource`` so a 404 can be attributed truthfully:
+    a missing branch is ``ref_not_found``, not “repository not found”.
+    """
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "ph-agent-hub/1.0",
@@ -84,6 +229,13 @@ async def _github_request(
         headers["Authorization"] = f"Bearer {token}"
 
     url = f"{api_base.rstrip('/')}{endpoint}"
+
+    if not token and method.upper() != "GET":
+        return _err(
+            "no_credentials",
+            "No GitHub token is configured for this tool (no connected account "
+            "and no tenant token). Writes cannot be delivered.",
+        )
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -101,21 +253,92 @@ async def _github_request(
                 return {"error": f"Unsupported HTTP method: {method}"}
 
             # Check rate limit
-            remaining = response.headers.get("X-RateLimit-Remaining", "unknown")
-            limit = response.headers.get("X-RateLimit-Limit", "unknown")
+            remaining = _header(response, "X-RateLimit-Remaining", "unknown")
+            request_id = _header(response, "X-GitHub-Request-Id")
+            status = int(getattr(response, "status_code", 0) or 0)
 
-            if response.status_code == 401:
-                return {"error": "Authentication failed. Check your access token.", "rate_limit_remaining": remaining}
-            elif response.status_code == 403:
-                if "rate limit" in response.text.lower():
-                    return {"error": "Rate limit exceeded. Please wait before making more requests.", "rate_limit_remaining": "0"}
-                return {"error": f"Access forbidden: {response.text[:300]}", "rate_limit_remaining": remaining}
-            elif response.status_code == 404:
-                return {"error": "Resource not found. Check the repository name and path.", "rate_limit_remaining": remaining}
-            elif response.status_code == 422:
+            if status == 401:
+                return _err(
+                    "invalid_credentials",
+                    "Authentication failed. Check your access token.",
+                    http_status=status,
+                    api_message=_api_message(response),
+                    request_id=request_id,
+                    extra={"rate_limit_remaining": remaining},
+                )
+            if status == 403:
+                if "rate limit" in (getattr(response, "text", "") or "").lower():
+                    return _err(
+                        "rate_limited",
+                        "Rate limit exceeded. Please wait before making more requests.",
+                        http_status=status,
+                        api_message=_api_message(response),
+                        request_id=request_id,
+                        extra={"rate_limit_remaining": "0"},
+                    )
+                accepted = _header(response, "X-Accepted-OAuth-Scopes")
+                actual = _header(response, "X-OAuth-Scopes")
+                scope_note = ""
+                if accepted:
+                    scope_note = f" Required scopes: {accepted}."
+                if actual:
+                    scope_note += f" Token scopes: {actual}."
+                return _err(
+                    "insufficient_permissions",
+                    "Access forbidden: the token authenticated but is not allowed "
+                    f"to perform this action ({(getattr(response, 'text', '') or '')[:300]})."
+                    f"{scope_note} This is a permissions problem, not a missing "
+                    "branch or repository.",
+                    http_status=status,
+                    api_message=_api_message(response),
+                    request_id=request_id,
+                    extra={"rate_limit_remaining": remaining},
+                )
+            if status == 404:
+                if not _probe:
+                    return await _not_found_result(
+                        response,
+                        token,
+                        timeout=timeout,
+                        api_base=api_base,
+                        repo=repo,
+                        ref=ref,
+                        resource=resource,
+                        request_id=request_id,
+                        remaining=remaining,
+                    )
+                return _err(
+                    "not_found",
+                    LEGACY_NOT_FOUND,
+                    http_status=status,
+                    api_message=_api_message(response),
+                    request_id=request_id,
+                    extra={"rate_limit_remaining": remaining},
+                )
+            if status == 405:
+                return _err(
+                    "not_mergeable",
+                    "GitHub refused the request (HTTP 405): "
+                    f"{_api_message(response) or LEGACY_NOT_FOUND}",
+                    http_status=status,
+                    api_message=_api_message(response),
+                    request_id=request_id,
+                    extra={"rate_limit_remaining": remaining},
+                )
+            if status == 409:
+                return _err(
+                    "conflict",
+                    "GitHub reported a conflict (HTTP 409): "
+                    f"{_api_message(response) or LEGACY_NOT_FOUND}",
+                    http_status=status,
+                    api_message=_api_message(response),
+                    request_id=request_id,
+                    extra={"rate_limit_remaining": remaining},
+                )
+            if status == 422:
                 details = ""
                 try:
-                    body = response.json()
+                    body = _response_json(response)
                     if isinstance(body, dict):
                         errors = body.get("errors", [])
                         if errors:
@@ -133,28 +356,224 @@ async def _github_request(
                             details = body.get("message", "")
                 except Exception:
                     pass
-                return {
-                    "error": f"GitHub API rejected the request (HTTP 422){details}",
-                    "rate_limit_remaining": remaining,
-                }
+                api_message = _api_message(response)
+                if not details and api_message:
+                    details = f" — {api_message}"
+                return _err(
+                    "validation_failed",
+                    f"GitHub API rejected the request (HTTP 422){details}",
+                    http_status=status,
+                    api_message=api_message,
+                    request_id=request_id,
+                    extra={"rate_limit_remaining": remaining},
+                )
+            if status >= 500:
+                return _err(
+                    "upstream_error",
+                    f"GitHub API returned HTTP {status}: "
+                    f"{_api_message(response) or 'upstream error'}",
+                    http_status=status,
+                    api_message=_api_message(response),
+                    request_id=request_id,
+                    extra={"rate_limit_remaining": remaining},
+                )
+            if status >= 400:
+                return _err(
+                    "api_error",
+                    f"GitHub API returned HTTP {status}: "
+                    f"{_api_message(response) or 'request failed'}",
+                    http_status=status,
+                    api_message=_api_message(response),
+                    request_id=request_id,
+                    extra={"rate_limit_remaining": remaining},
+                )
 
             response.raise_for_status()
-            data = response.json()
+            data = _response_json(response)
 
             # Add rate limit info to response
             if isinstance(data, dict):
                 data["_rate_limit_remaining"] = remaining
-            elif isinstance(data, list):
-                # Wrap list results
-                pass  # We'll add rate limit in the caller
-
-            return {"data": data, "rate_limit_remaining": remaining}
+            result: dict[str, Any] = {
+                "data": data,
+                "rate_limit_remaining": remaining,
+            }
+            if request_id:
+                result["request_id"] = request_id
+            raw_scopes = _header(response, "X-OAuth-Scopes")
+            if raw_scopes:
+                result["oauth_scopes"] = _parse_scopes(raw_scopes)
+            accepted = _header(response, "X-Accepted-OAuth-Scopes")
+            if accepted:
+                result["accepted_oauth_scopes"] = _parse_scopes(accepted)
+            has_more, next_url = _parse_link(_header(response, "Link"))
+            if has_more:
+                result["has_more"] = True
+                if next_url:
+                    result["next_url"] = next_url
+            return result
 
     except httpx.TimeoutException:
-        return {"error": "GitHub API request timed out"}
+        return _err(
+            "timeout",
+            "GitHub API request timed out. This is a network failure, not a "
+            "missing repository or branch.",
+        )
+    except httpx.ConnectError as exc:
+        return _err(
+            "network_unreachable",
+            f"Could not connect to GitHub API at {api_base}: {str(exc)[:300]}. "
+            "This is an egress/network failure; no credential or branch was checked.",
+        )
+    except httpx.NetworkError as exc:
+        return _err(
+            "network_unreachable",
+            f"Network error talking to GitHub API at {api_base}: {str(exc)[:300]}. "
+            "This is an egress/network failure; no credential or branch was checked.",
+        )
     except Exception as exc:
         logger.error("GitHub API request failed: %s", exc)
-        return {"error": f"GitHub API request failed: {str(exc)}"}
+        return _err("api_error", f"GitHub API request failed: {str(exc)}")
+
+
+async def _probe_github_status(
+    endpoint: str,
+    token: str,
+    *,
+    timeout: float,
+    api_base: str,
+) -> tuple[int | None, str]:
+    """Best-effort GET used only to disambiguate an ambiguous 404."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ph-agent-hub/1.0",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"{api_base.rstrip('/')}{endpoint}"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get(url, headers=headers)
+            return int(response.status_code), _api_message(response)
+    except httpx.TimeoutException:
+        return None, "timeout"
+    except httpx.NetworkError as exc:
+        return None, f"network: {str(exc)[:200]}"
+    except Exception as exc:
+        return None, f"error: {str(exc)[:200]}"
+
+
+async def _not_found_result(
+    response: Any,
+    token: str,
+    *,
+    timeout: float,
+    api_base: str,
+    repo: str | None,
+    ref: str | None,
+    resource: str | None,
+    request_id: str,
+    remaining: str,
+) -> dict:
+    """Classify a GitHub 404 as repo/ref/path instead of a generic guess."""
+    status = int(getattr(response, "status_code", 404) or 404)
+    api_message = _api_message(response)
+    extra = {"rate_limit_remaining": remaining}
+
+    def _reply(kind: str, message: str) -> dict:
+        return _err(
+            kind,
+            message,
+            http_status=status,
+            api_message=api_message,
+            request_id=request_id,
+            extra=extra,
+        )
+
+    if resource == "repository" or api_message and _REPO_404_RE.search(api_message):
+        return _reply(
+            "repo_not_found_or_no_access",
+            f"{LEGACY_NOT_FOUND} Repository '{repo or 'unknown'}' was not found "
+            "or the configured token cannot access it"
+            + (f" (GitHub: {api_message})." if api_message else "."),
+        )
+    if api_message and _REF_404_RE.search(api_message):
+        target = f"Branch/ref '{ref}'" if ref else "The requested branch/ref"
+        where = f" in '{repo}'" if repo else ""
+        return _reply(
+            "ref_not_found",
+            f"{target} does not exist{where} (GitHub: {api_message}). It may "
+            "not have been pushed yet. This is not a repository-name or "
+            "credential error.",
+        )
+
+    # A generic "Not Found" from a ref-aware endpoint is ambiguous. Probe the
+    # repository (and then the ref/commit) so the answer names the real cause.
+    if repo and ref and resource in (
+        "file", "branch", "tag", "ref", "contents", "commit",
+    ):
+        probe_status, probe_msg = await _probe_github_status(
+            f"/repos/{repo}", token, timeout=timeout, api_base=api_base
+        )
+        if probe_status is None:
+            kind = "timeout" if probe_msg == "timeout" else "network_unreachable"
+            return _reply(kind, f"GitHub probe failed: {probe_msg}")
+        if probe_status == 404:
+            return _reply(
+                "repo_not_found_or_no_access",
+                f"{LEGACY_NOT_FOUND} Repository '{repo}' was not found or the "
+                "configured token cannot access it.",
+            )
+        if probe_status == 401:
+            return _reply("invalid_credentials", "Authentication failed. Check your access token.")
+        if probe_status == 200:
+            ref_status, ref_msg = await _probe_github_status(
+                f"/repos/{repo}/commits/{quote(ref, safe='')}",
+                token,
+                timeout=timeout,
+                api_base=api_base,
+            )
+            if ref_status is None:
+                kind = "timeout" if ref_msg == "timeout" else "network_unreachable"
+                return _reply(kind, f"GitHub ref probe failed: {ref_msg}")
+            if ref_status == 404:
+                return _reply(
+                    "ref_not_found",
+                    f"Branch/ref '{ref}' does not exist in '{repo}' (GitHub: "
+                    f"{ref_msg or 'Not Found'}). It may not have been pushed yet. "
+                    "This is not a repository-name or credential error.",
+                )
+            if ref_status == 200 and resource in ("file", "contents"):
+                return _reply(
+                    "path_not_found",
+                    f"Path was not found in '{repo}' on ref '{ref}'. The ref "
+                    "exists; the file path is wrong.",
+                )
+            if ref_status == 200:
+                return _reply(
+                    "not_found",
+                    f"{LEGACY_NOT_FOUND} The ref '{ref}' exists, but the requested "
+                    "resource was not found.",
+                )
+            return _reply(
+                "not_found",
+                f"{LEGACY_NOT_FOUND} Ref probe returned HTTP {ref_status}"
+                + (f": {ref_msg}" if ref_msg else "."),
+            )
+        return _reply(
+            "not_found",
+            f"{LEGACY_NOT_FOUND} Repository probe returned HTTP {probe_status}"
+            + (f": {probe_msg}" if probe_msg else "."),
+        )
+
+    message = LEGACY_NOT_FOUND
+    if repo:
+        message += f" Repository: '{repo}'."
+    if ref:
+        message += f" Ref: '{ref}'."
+    if api_message and api_message.lower() != "not found":
+        message += f" GitHub said: {api_message}."
+    return _reply("not_found", message)
 
 
 async def _gitlab_request(
@@ -235,8 +654,8 @@ def build_github_tools(
     # ------------------------------------------------------------------
     # Per-user token resolution (Phase 1: user creds, Phase 2: tenant config)
     # ------------------------------------------------------------------
-    def _resolve_github_token() -> str:
-        """Return the effective token — per-user credential or tenant fallback."""
+    def _resolve_token_and_source() -> tuple[str, str]:
+        """Return ``(source, token)`` where source is user/tenant/none."""
         if user_credentials:
             import json as _json
 
@@ -252,10 +671,37 @@ def build_github_tools(
                     continue
                 access_token = parsed.get("access_token", "").strip()
                 if access_token:
-                    return access_token
+                    return "user", access_token
 
         # Fall back to tenant-level token (already resolved above)
-        return token
+        if token:
+            return "tenant", token
+        return "none", ""
+
+    def _resolve_github_token() -> str:
+        """Return the effective token — per-user credential or tenant fallback."""
+        return _resolve_token_and_source()[1]
+
+    def _delivery_error(
+        kind: str,
+        message: str,
+        *,
+        repo: str,
+        branch: str = "",
+        base: str = "",
+        tag: str = "",
+        default_branch: str = "",
+        **kwargs: Any,
+    ) -> dict:
+        result = _err(kind, message, **kwargs)
+        return _with_fallback(
+            result,
+            repo,
+            branch=branch,
+            base=base,
+            tag=tag,
+            default_branch=default_branch,
+        )
 
     # ------------------------------------------------------------------
     @tool
@@ -361,6 +807,8 @@ def build_github_tools(
                 _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
+                repo=repo,
+                resource="issue",
             )
 
         if "error" in result:
@@ -390,11 +838,23 @@ def build_github_tools(
                 ),
             })
 
-        return {
+        payload = {
             "total": len(issues),
+            "count": len(issues),
             "issues": issues,
+            "state": state,
+            "per_page": per_page,
             "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
         }
+        if result.get("has_more"):
+            payload["has_more"] = True
+        if not issues:
+            payload["note"] = (
+                f"GitHub returned no issues for state='{state}' on this page. "
+                "This is the API answer for this filter at this moment, not "
+                "proof that the repository has no issues."
+            )
+        return payload
 
     # ------------------------------------------------------------------
     @tool
@@ -443,6 +903,9 @@ def build_github_tools(
                 _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
+                repo=repo,
+                ref=ref,
+                resource="file",
             )
             if "error" in result:
                 return result
@@ -514,6 +977,8 @@ def build_github_tools(
                 _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
+                repo=repo,
+                resource="pull_request",
             )
 
         if "error" in result:
@@ -539,11 +1004,24 @@ def build_github_tools(
                 "draft": item.get("draft", item.get("work_in_progress", False)),
             })
 
-        return {
+        payload = {
             "total": len(prs),
+            "count": len(prs),
             "pull_requests": prs,
+            "state": state,
+            "per_page": per_page,
             "rate_limit_remaining": result.get("rate_limit_remaining", "unknown") if not is_gitlab else "",
         }
+        if result.get("has_more"):
+            payload["has_more"] = True
+        if not prs:
+            payload["note"] = (
+                f"GitHub returned no pull requests for state='{state}' on this "
+                "page. This is the API answer for this filter at this moment, "
+                "not proof that the repository has no pull requests; try "
+                "state='all' or re-check before concluding a PR is missing."
+            )
+        return payload
 
     # ------------------------------------------------------------------
     @tool
@@ -582,6 +1060,8 @@ def build_github_tools(
             json_data={"title": title, "body": body},
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="issue",
         )
 
         if "error" in result:
@@ -651,10 +1131,23 @@ def build_github_tools(
             json_data=payload,
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="pull_request",
         )
 
         if "error" in result:
-            return result
+            lowered = (result.get("error", "") + " " + result.get("api_message", "")).lower()
+            if "no commits between" in lowered:
+                return _delivery_error(
+                    "no_commits_between",
+                    "No commits between base and head: the head branch is "
+                    "missing or has no new commits. Push it first with "
+                    "create_branch/commit_files.",
+                    repo=repo,
+                    branch=head,
+                    base=base,
+                )
+            return _with_fallback(result, repo, branch=head, base=base)
 
         data = result.get("data", {})
         return {
@@ -706,6 +1199,8 @@ def build_github_tools(
             json_data={"body": body},
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="issue",
         )
 
         if "error" in result:
@@ -781,10 +1276,13 @@ def build_github_tools(
             json_data=payload,
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            ref=branch,
+            resource="file",
         )
 
         if "error" in result:
-            return result
+            return _with_fallback(result, repo, branch=branch)
 
         data = result.get("data", {})
         # GitHub returns 201 for creates and 200 for updates
@@ -848,10 +1346,12 @@ def build_github_tools(
             json_data=payload,
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="pull_request",
         )
 
         if "error" in result:
-            return result
+            return _with_fallback(result, repo)
 
         data = result.get("data", {})
         return {
@@ -905,6 +1405,8 @@ def build_github_tools(
             json_data={"labels": labels},
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="issue",
         )
 
         if "error" in result:
@@ -968,6 +1470,8 @@ def build_github_tools(
             _resolve_github_token(),
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="issue",
         )
 
         if "error" in result:
@@ -1066,6 +1570,8 @@ def build_github_tools(
             json_data=payload,
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="issue",
         )
 
         if "error" in result:
@@ -1128,6 +1634,9 @@ def build_github_tools(
             _resolve_github_token(),
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            ref=branch.strip() if branch and branch.strip() else None,
+            resource="ref" if branch and branch.strip() else "commit",
         )
 
         if "error" in result:
@@ -1197,6 +1706,8 @@ def build_github_tools(
             _resolve_github_token(),
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="pull_request",
         )
 
         if "error" in result:
@@ -1281,6 +1792,8 @@ def build_github_tools(
             _resolve_github_token(),
             timeout=timeout,
             api_base=api_base,
+            repo=repo,
+            resource="workflow_run",
         )
 
         if "error" in result:
@@ -1311,6 +1824,1178 @@ def build_github_tools(
             "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
         }
 
+    # ------------------------------------------------------------------
+    # Issue #712 — delivery preflight and write verbs
+    # ------------------------------------------------------------------
+    _DELIVERY_CAPABILITIES = (
+        "create_branch",
+        "commit_files",
+        "create_pull_request",
+        "merge_pull_request",
+        "create_tag",
+        "create_release",
+    )
+
+    def _normalize_ref_name(value: str, prefix: str) -> str:
+        name = (value or "").strip()
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+        return name
+
+    def _validation_error(message: str, repo: str, **kwargs: Any) -> dict:
+        return _delivery_error("validation_error", message, repo=repo, **kwargs)
+
+    async def _repo_default_branch(repo: str, token_value: str) -> tuple[str | None, dict]:
+        result = await _github_request(
+            f"/repos/{repo}",
+            token_value,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo,
+            resource="repository",
+        )
+        if "error" in result:
+            return None, result
+        data = result.get("data") or {}
+        if not isinstance(data, dict):
+            data = {}
+        return (data.get("default_branch") or "main"), result
+
+    async def _resolve_ref_sha(
+        repo: str, ref: str, token_value: str
+    ) -> tuple[str | None, dict]:
+        result = await _github_request(
+            f"/repos/{repo}/commits/{quote(ref, safe='')}",
+            token_value,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo,
+            ref=ref,
+            resource="ref",
+        )
+        if "error" in result:
+            return None, result
+        data = result.get("data") or {}
+        sha = data.get("sha", "") if isinstance(data, dict) else ""
+        if not sha:
+            return None, _err(
+                "upstream_error",
+                f"GitHub returned no commit SHA for ref '{ref}' in '{repo}'.",
+            )
+        return sha, result
+
+    # ------------------------------------------------------------------
+    @tool
+    async def get_repo_access(
+        repo: str,
+        branch: str = "",
+        base: str = "",
+        tag: str = "",
+    ) -> dict:
+        """Check whether the hub can deliver a GitHub branch, PR, tag or release for a repository.
+
+        Call this **once** before a GitHub delivery workflow (pushing a
+        branch, opening or merging a PR, creating a tag or a release).
+        It reports the effective token source, repository permissions,
+        which delivery verbs the hub can perform, and exact fallback
+        commands for the user when it cannot.
+
+        If ``can_deliver`` is true, use the hub tools listed in
+        ``hub_tools``. If it is false, tell the user once, plainly, which
+        step cannot be completed and repeat ``fallback_commands``; do not
+        retry or probe with the shell or other read tools.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            branch: Optional branch name to check and use in fallback commands.
+            base: Optional base branch for PR fallback commands.
+            tag: Optional tag name to check and use in fallback commands.
+
+        Returns:
+            A dict with ``can_deliver``, ``capabilities``, ``hub_tools``,
+            ``blockers`` (each with ``code``/``message``), ``warnings``,
+            ``token``, ``repository``, ``refs``, ``fallback_commands`` and
+            ``fallback_note``. Never contains the token value.
+        """
+        repo_clean = (repo or "").strip()
+        branch_clean = _normalize_ref_name(branch, "refs/heads/")
+        base_clean = (base or "").strip()
+        tag_clean = _normalize_ref_name(tag, "refs/tags/")
+        if not repo_clean:
+            return _err("validation_error", "No repository provided")
+
+        report: dict[str, Any] = {
+            "repo": repo_clean,
+            "provider": "gitlab" if is_gitlab else "github",
+            "can_deliver": False,
+            "authenticated": False,
+            "token": {"source": "none", "scopes": None, "valid": None},
+            "allowlisted": _check_repo_allowed(repo_clean, allowed_repos),
+            "repository": None,
+            "capabilities": {key: False for key in _DELIVERY_CAPABILITIES},
+            "hub_tools": {key: key for key in _DELIVERY_CAPABILITIES},
+            "blockers": [],
+            "warnings": [],
+            "refs": {},
+        }
+        default_branch = ""
+
+        def _finalize(d_branch: str = "") -> dict:
+            db = d_branch or default_branch
+            report["fallback_commands"] = _fallback_commands(
+                repo_clean,
+                branch=branch_clean,
+                base=base_clean,
+                tag=tag_clean,
+                default_branch=db,
+            )
+            report["fallback_note"] = FALLBACK_NOTE
+            if not report["can_deliver"]:
+                reason = (
+                    report["blockers"][0]["message"]
+                    if report["blockers"]
+                    else "the hub cannot complete delivery."
+                )
+                report["summary"] = (
+                    f"The hub cannot complete GitHub delivery for {repo_clean}: "
+                    f"{reason} Tell the user once and repeat the exact "
+                    "fallback_commands; do not retry or probe further."
+                )
+            else:
+                report["summary"] = (
+                    f"GitHub delivery is available for {repo_clean} through the "
+                    "hub tools in hub_tools. Do not use git push/gh in the "
+                    "workspace shell."
+                )
+            return report
+
+        if is_gitlab:
+            report["blockers"].append({
+                "code": "unsupported_provider",
+                "message": "The configured GitHub tool uses provider 'gitlab'; "
+                           "branch, commit, tag and release delivery verbs are GitHub-only.",
+            })
+            return _finalize()
+
+        if not report["allowlisted"]:
+            report["blockers"].append({
+                "code": "repo_not_allowed",
+                "message": f"Repository '{repo_clean}' is not in the allowed list.",
+            })
+            return _finalize()
+
+        source, token_value = _resolve_token_and_source()
+        report["token"]["source"] = source
+        if not token_value:
+            report["blockers"].append({
+                "code": "no_token",
+                "message": "No GitHub token is configured for this tool (no "
+                           "connected account and no tenant token). Public reads "
+                           "may work, but the hub cannot write to the repository.",
+            })
+            return _finalize()
+
+        report["authenticated"] = True
+        repo_result = await _github_request(
+            f"/repos/{repo_clean}",
+            token_value,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            resource="repository",
+        )
+        if "error" in repo_result:
+            kind = repo_result.get("error_kind", "api_error")
+            if kind == "invalid_credentials":
+                report["token"]["valid"] = False
+            report["blockers"].append({
+                "code": kind,
+                "message": repo_result.get("error", "GitHub request failed"),
+            })
+            if kind in ("ref_not_found",):
+                report["token"]["valid"] = None
+            return _finalize()
+
+        report["token"]["valid"] = True
+        scopes = repo_result.get("oauth_scopes")
+        report["token"]["scopes"] = scopes
+        data = repo_result.get("data") or {}
+        if not isinstance(data, dict):
+            data = {}
+        default_branch = data.get("default_branch") or ""
+        private = bool(data.get("private"))
+        archived = bool(data.get("archived"))
+        raw_perms = data.get("permissions")
+        perms: dict[str, bool] = {}
+        if isinstance(raw_perms, dict):
+            for key in ("admin", "maintain", "push", "triage", "pull"):
+                if key in raw_perms:
+                    perms[key] = bool(raw_perms.get(key))
+        merge_methods = {
+            "merge": bool(data.get("allow_merge_commit", True)),
+            "squash": bool(data.get("allow_squash_merge", True)),
+            "rebase": bool(data.get("allow_rebase_merge", True)),
+        }
+        report["repository"] = {
+            "default_branch": default_branch,
+            "private": private,
+            "archived": archived,
+            "permissions": perms,
+            "merge_methods": merge_methods,
+        }
+
+        push = bool(perms.get("push") or perms.get("admin") or perms.get("maintain"))
+        if not perms:
+            if isinstance(scopes, list):
+                if "repo" in scopes or (not private and "public_repo" in scopes):
+                    push = True
+                    report["warnings"].append(
+                        "GitHub did not report repository permissions; push was "
+                        "inferred from the token scopes."
+                    )
+                else:
+                    report["warnings"].append(
+                        "GitHub did not report repository permissions; push "
+                        "capability could not be confirmed."
+                    )
+            else:
+                report["warnings"].append(
+                    "GitHub did not report repository permissions; push "
+                    "capability could not be confirmed."
+                )
+
+        blockers = report["blockers"]
+        if archived:
+            blockers.append({
+                "code": "repository_archived",
+                "message": f"Repository '{repo_clean}' is archived; GitHub "
+                           "refuses writes to archived repositories.",
+            })
+        if isinstance(scopes, list) and private and "repo" not in scopes:
+            blockers.append({
+                "code": "token_missing_repo_scope",
+                "message": "The token's scopes do not include 'repo', which a "
+                           "classic token needs for a private repository.",
+            })
+        if not push and not archived:
+            blockers.append({
+                "code": "no_push_permission",
+                "message": "The token can read this repository but lacks push "
+                           "permission (branch, commit, PR, tag and release all "
+                           "need push). Grant Contents/Pull requests/Releases "
+                           "write or use a token with push access.",
+            })
+
+        can_write = push and not archived and not any(
+            b["code"] in ("repository_archived", "token_missing_repo_scope")
+            for b in blockers
+        )
+        if can_write:
+            for key in _DELIVERY_CAPABILITIES:
+                report["capabilities"][key] = True
+        report["can_deliver"] = all(report["capabilities"].values())
+
+        report["warnings"].append(
+            "Branch protection rules or required reviews may still reject "
+            "merge_pull_request, create_tag or create_release."
+        )
+        report["warnings"].append(
+            "commit_files creates commits attributed to the token's GitHub "
+            "identity, not the local git author; one call creates one commit."
+        )
+
+        if branch_clean:
+            branch_result = await _github_request(
+                f"/repos/{repo_clean}/git/ref/heads/{quote(branch_clean, safe='/')}",
+                token_value,
+                timeout=timeout,
+                api_base=api_base,
+                repo=repo_clean,
+                ref=branch_clean,
+                resource="branch",
+            )
+            if "error" in branch_result:
+                if branch_result.get("http_status") == 404 or branch_result.get("error_kind") in (
+                    "ref_not_found", "not_found", "repo_not_found_or_no_access",
+                ):
+                    report["refs"]["branch"] = {
+                        "name": branch_clean,
+                        "exists": False,
+                        "note": "Not on the remote yet; create it with create_branch/commit_files.",
+                    }
+                else:
+                    report["refs"]["branch"] = {"name": branch_clean, "exists": None}
+                    report["warnings"].append(
+                        f"Could not check branch '{branch_clean}': "
+                        f"{branch_result.get('error', 'request failed')}"
+                    )
+            else:
+                report["refs"]["branch"] = {"name": branch_clean, "exists": True}
+
+        if tag_clean:
+            tag_result = await _github_request(
+                f"/repos/{repo_clean}/git/ref/tags/{quote(tag_clean, safe='/')}",
+                token_value,
+                timeout=timeout,
+                api_base=api_base,
+                repo=repo_clean,
+                ref=tag_clean,
+                resource="tag",
+            )
+            if "error" in tag_result:
+                if tag_result.get("http_status") == 404 or tag_result.get("error_kind") in (
+                    "ref_not_found", "not_found", "repo_not_found_or_no_access",
+                ):
+                    report["refs"]["tag"] = {
+                        "name": tag_clean,
+                        "exists": False,
+                        "note": "Not on the remote yet; create it with create_tag or create_release(target=...).",
+                    }
+                else:
+                    report["refs"]["tag"] = {"name": tag_clean, "exists": None}
+                    report["warnings"].append(
+                        f"Could not check tag '{tag_clean}': "
+                        f"{tag_result.get('error', 'request failed')}"
+                    )
+            else:
+                report["refs"]["tag"] = {"name": tag_clean, "exists": True}
+
+        return _finalize(default_branch)
+
+    # ------------------------------------------------------------------
+    @tool
+    async def create_branch(repo: str, branch: str, from_ref: str = "") -> dict:
+        """Create a branch in a GitHub repository at an existing branch or commit.
+
+        Requires push permission (check ``get_repo_access`` first). If the
+        branch already exists the existing SHA is returned with
+        ``created: false`` — the branch is never force-updated.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            branch: New branch name (with or without ``refs/heads/``).
+            from_ref: Source branch, tag or commit SHA (default: the
+                repository's default branch).
+
+        Returns:
+            A dict with ``branch``, ``sha``, ``created``, ``already_existed``
+            (on existing branch), ``source``, ``rate_limit_remaining`` or
+            ``error``/``error_kind``.
+        """
+        repo_clean = (repo or "").strip()
+        branch_clean = _normalize_ref_name(branch, "refs/heads/")
+        from_clean = (from_ref or "").strip()
+        if not repo_clean:
+            return _err("validation_error", "No repository provided")
+        if not branch_clean:
+            return _validation_error("No branch name provided", repo_clean, branch=branch)
+        if not _check_repo_allowed(repo_clean, allowed_repos):
+            return _delivery_error(
+                "repo_not_allowed",
+                f"Repository '{repo_clean}' is not in the allowed list",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+        if is_gitlab:
+            return _delivery_error(
+                "unsupported_provider",
+                "Branch creation via GitLab is not yet supported",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+        token_value = _resolve_token_and_source()[1]
+        if not token_value:
+            return _delivery_error(
+                "no_credentials",
+                "No GitHub token is configured for this tool. The hub cannot "
+                "create a branch.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+
+        default_branch = ""
+        source = from_clean
+        if not source:
+            default_branch, repo_result = await _repo_default_branch(repo_clean, token_value)
+            if "error" in repo_result:
+                return _with_fallback(
+                    repo_result, repo_clean, branch=branch_clean, base=default_branch
+                )
+            source = default_branch or "main"
+        source_sha, ref_result = await _resolve_ref_sha(repo_clean, source, token_value)
+        if "error" in ref_result:
+            if ref_result.get("error_kind") == "ref_not_found":
+                ref_result["error"] = (
+                    f"Source branch/ref '{source}' does not exist in '{repo_clean}'. "
+                    "Check the name or omit from_ref to branch from the default branch."
+                )
+            return _with_fallback(
+                ref_result,
+                repo_clean,
+                branch=branch_clean,
+                base=default_branch or (source if not from_clean else ""),
+            )
+
+        create_result = await _github_request(
+            f"/repos/{repo_clean}/git/refs",
+            token_value,
+            method="POST",
+            json_data={"ref": f"refs/heads/{branch_clean}", "sha": source_sha},
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=branch_clean,
+            resource="branch",
+        )
+        if "error" in create_result:
+            lowered = (
+                create_result.get("error", "")
+                + " "
+                + create_result.get("api_message", "")
+            ).lower()
+            if ("already exists" in lowered or "reference already exists" in lowered) and (
+                create_result.get("http_status") == 422
+            ):
+                existing = await _github_request(
+                    f"/repos/{repo_clean}/git/ref/heads/{quote(branch_clean, safe='/')}",
+                    token_value,
+                    timeout=timeout,
+                    api_base=api_base,
+                    repo=repo_clean,
+                    ref=branch_clean,
+                    resource="branch",
+                )
+                if "error" not in existing:
+                    existing_data = existing.get("data") or {}
+                    obj = existing_data.get("object") if isinstance(existing_data, dict) else {}
+                    return {
+                        "branch": branch_clean,
+                        "sha": (obj or {}).get("sha", ""),
+                        "created": False,
+                        "already_existed": True,
+                        "source": source,
+                        "source_sha": source_sha,
+                        "note": "Branch already exists; no change made.",
+                        "rate_limit_remaining": existing.get("rate_limit_remaining", "unknown"),
+                    }
+                return _with_fallback(
+                    existing, repo_clean, branch=branch_clean, base=default_branch
+                )
+            return _with_fallback(
+                create_result, repo_clean, branch=branch_clean, base=default_branch
+            )
+
+        data = create_result.get("data") or {}
+        obj = data.get("object") if isinstance(data, dict) else {}
+        return {
+            "branch": branch_clean,
+            "sha": (obj or {}).get("sha", source_sha),
+            "created": True,
+            "source": source,
+            "source_sha": source_sha,
+            "rate_limit_remaining": create_result.get("rate_limit_remaining", "unknown"),
+        }
+
+    # ------------------------------------------------------------------
+    @tool
+    async def commit_files(
+        repo: str,
+        branch: str,
+        message: str,
+        files: list[dict],
+        expected_head_sha: str = "",
+    ) -> dict:
+        """Create one GitHub commit that writes or deletes multiple files on a branch.
+
+        Uses the Git Data API so the hub can deliver workspace changes with
+        no shell credentials or network. The branch must already exist (see
+        ``create_branch``). One call creates one commit attributed to the
+        token's GitHub identity; call it again for another commit. For exact
+        local commit history, signatures or authors, hand the fallback
+        commands to the user instead.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            branch: Existing branch to commit to.
+            message: Commit message.
+            files: List of objects: ``{"path": "...", "content": "..."}``
+                writes a file (``encoding`` defaults to ``utf-8``; set
+                ``base64`` for binary content and ``mode`` to ``100755`` for
+                an executable). ``{"path": "...", "delete": true}`` deletes
+                a path.
+            expected_head_sha: Optional branch head SHA; refuse with
+                ``head_mismatch`` if the branch moved.
+
+        Returns:
+            A dict with ``branch``, ``commit_sha``, ``parent_sha``,
+            ``files`` (path/action), ``committed: true`` or an error with
+            ``stage`` and ``ref_updated: false`` when the branch was not
+            changed.
+        """
+        repo_clean = (repo or "").strip()
+        branch_clean = _normalize_ref_name(branch, "refs/heads/")
+        message_clean = (message or "").strip()
+        expected = (expected_head_sha or "").strip()
+        if not repo_clean:
+            return _err("validation_error", "No repository provided")
+        if not branch_clean:
+            return _validation_error("No branch provided", repo_clean, branch=branch)
+        if not message_clean:
+            return _validation_error("No commit message provided", repo_clean, branch=branch_clean)
+        if not _check_repo_allowed(repo_clean, allowed_repos):
+            return _delivery_error(
+                "repo_not_allowed",
+                f"Repository '{repo_clean}' is not in the allowed list",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+        if is_gitlab:
+            return _delivery_error(
+                "unsupported_provider",
+                "File commits via GitLab are not yet supported",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+        if not isinstance(files, list) or not files:
+            return _validation_error(
+                "files must be a non-empty list of {path, content|delete} objects",
+                repo_clean,
+                branch=branch_clean,
+            )
+
+        entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for idx, item in enumerate(files):
+            if not isinstance(item, dict):
+                return _validation_error(
+                    f"files[{idx}] must be an object", repo_clean, branch=branch_clean
+                )
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return _validation_error(
+                    f"files[{idx}].path is required", repo_clean, branch=branch_clean
+                )
+            path = raw_path.strip()
+            parts = path.split("/")
+            if path.startswith("/") or path.endswith("/") or any(
+                part in ("", ".", "..") for part in parts
+            ):
+                return _validation_error(
+                    f"files[{idx}].path '{path}' is not a valid repository-relative path",
+                    repo_clean,
+                    branch=branch_clean,
+                )
+            if path in seen:
+                return _validation_error(
+                    f"Duplicate path '{path}' in files", repo_clean, branch=branch_clean
+                )
+            seen.add(path)
+            delete = bool(item.get("delete", False))
+            encoding = str(item.get("encoding", "utf-8") or "utf-8").lower()
+            mode = str(item.get("mode", "100644") or "100644")
+            content = item.get("content")
+            if not delete:
+                if content is None or not isinstance(content, str):
+                    return _validation_error(
+                        f"files[{idx}].content is required (string) unless delete is true",
+                        repo_clean,
+                        branch=branch_clean,
+                    )
+                if encoding not in ("utf-8", "base64"):
+                    return _validation_error(
+                        f"files[{idx}].encoding must be 'utf-8' or 'base64'",
+                        repo_clean,
+                        branch=branch_clean,
+                    )
+            if mode not in ("100644", "100755"):
+                return _validation_error(
+                    f"files[{idx}].mode must be '100644' or '100755'",
+                    repo_clean,
+                    branch=branch_clean,
+                )
+            entries.append({
+                "path": path,
+                "delete": delete,
+                "content": content if not delete else None,
+                "encoding": encoding,
+                "mode": mode,
+            })
+
+        token_value = _resolve_token_and_source()[1]
+        if not token_value:
+            return _delivery_error(
+                "no_credentials",
+                "No GitHub token is configured for this tool. The hub cannot "
+                "commit files.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+
+        ref_result = await _github_request(
+            f"/repos/{repo_clean}/git/ref/heads/{quote(branch_clean, safe='/')}",
+            token_value,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=branch_clean,
+            resource="branch",
+        )
+        if "error" in ref_result:
+            if ref_result.get("error_kind") == "ref_not_found":
+                ref_result["error"] = (
+                    f"Branch '{branch_clean}' does not exist in '{repo_clean}'. "
+                    "Create it first with create_branch, or use the default branch. "
+                    + ref_result.get("error", "")
+                ).strip()
+            return _with_fallback(
+                ref_result, repo_clean, branch=branch_clean
+            )
+        ref_data = ref_result.get("data") or {}
+        ref_obj = ref_data.get("object") if isinstance(ref_data, dict) else {}
+        head_sha = (ref_obj or {}).get("sha", "")
+        if not head_sha:
+            return _delivery_error(
+                "upstream_error",
+                f"GitHub returned no branch head SHA for '{branch_clean}' in '{repo_clean}'.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+        if expected and expected != head_sha:
+            return _delivery_error(
+                "head_mismatch",
+                f"Branch '{branch_clean}' is at {head_sha}, not expected {expected}. "
+                "No commit was created; check the latest commit first.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+
+        commit_get = await _github_request(
+            f"/repos/{repo_clean}/git/commits/{head_sha}",
+            token_value,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=head_sha,
+            resource="commit",
+        )
+        if "error" in commit_get:
+            return _with_fallback(commit_get, repo_clean, branch=branch_clean)
+        commit_data = commit_get.get("data") or {}
+        tree_obj = commit_data.get("tree") if isinstance(commit_data, dict) else {}
+        base_tree_sha = (tree_obj or {}).get("sha", "")
+        if not base_tree_sha:
+            return _delivery_error(
+                "upstream_error",
+                f"GitHub returned no tree SHA for commit {head_sha}.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+
+        tree_entries: list[dict[str, Any]] = []
+        written: list[dict[str, str]] = []
+        last_rate = commit_get.get("rate_limit_remaining", "unknown")
+        for entry in entries:
+            if entry["delete"]:
+                tree_entries.append({
+                    "path": entry["path"],
+                    "mode": entry["mode"],
+                    "type": "blob",
+                    "sha": None,
+                })
+                written.append({"path": entry["path"], "action": "deleted"})
+                continue
+            blob_result = await _github_request(
+                f"/repos/{repo_clean}/git/blobs",
+                token_value,
+                method="POST",
+                json_data={
+                    "content": entry["content"],
+                    "encoding": entry["encoding"],
+                },
+                timeout=timeout,
+                api_base=api_base,
+                repo=repo_clean,
+                resource="blob",
+            )
+            if "error" in blob_result:
+                blob_result["stage"] = "blob"
+                blob_result["path"] = entry["path"]
+                blob_result["ref_updated"] = False
+                return _with_fallback(
+                    blob_result, repo_clean, branch=branch_clean
+                )
+            blob_data = blob_result.get("data") or {}
+            blob_sha = blob_data.get("sha", "") if isinstance(blob_data, dict) else ""
+            if not blob_sha:
+                err = _delivery_error(
+                    "upstream_error",
+                    f"GitHub returned no blob SHA for '{entry['path']}'.",
+                    repo=repo_clean,
+                    branch=branch_clean,
+                )
+                err["stage"] = "blob"
+                err["path"] = entry["path"]
+                err["ref_updated"] = False
+                return err
+            tree_entries.append({
+                "path": entry["path"],
+                "mode": entry["mode"],
+                "type": "blob",
+                "sha": blob_sha,
+            })
+            written.append({"path": entry["path"], "action": "written"})
+            last_rate = blob_result.get("rate_limit_remaining", last_rate)
+
+        tree_result = await _github_request(
+            f"/repos/{repo_clean}/git/trees",
+            token_value,
+            method="POST",
+            json_data={"base_tree": base_tree_sha, "tree": tree_entries},
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            resource="tree",
+        )
+        if "error" in tree_result:
+            tree_result["stage"] = "tree"
+            tree_result["ref_updated"] = False
+            return _with_fallback(tree_result, repo_clean, branch=branch_clean)
+        tree_data = tree_result.get("data") or {}
+        new_tree_sha = tree_data.get("sha", "") if isinstance(tree_data, dict) else ""
+        if not new_tree_sha:
+            err = _delivery_error(
+                "upstream_error",
+                "GitHub returned no tree SHA for the new tree.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+            err["stage"] = "tree"
+            err["ref_updated"] = False
+            return err
+
+        commit_result = await _github_request(
+            f"/repos/{repo_clean}/git/commits",
+            token_value,
+            method="POST",
+            json_data={
+                "message": message_clean,
+                "tree": new_tree_sha,
+                "parents": [head_sha],
+            },
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            resource="commit",
+        )
+        if "error" in commit_result:
+            commit_result["stage"] = "commit"
+            commit_result["ref_updated"] = False
+            return _with_fallback(commit_result, repo_clean, branch=branch_clean)
+        commit_body = commit_result.get("data") or {}
+        new_commit_sha = commit_body.get("sha", "") if isinstance(commit_body, dict) else ""
+        if not new_commit_sha:
+            err = _delivery_error(
+                "upstream_error",
+                "GitHub returned no commit SHA for the new commit.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+            err["stage"] = "commit"
+            err["ref_updated"] = False
+            return err
+
+        patch_result = await _github_request(
+            f"/repos/{repo_clean}/git/refs/heads/{quote(branch_clean, safe='/')}",
+            token_value,
+            method="PATCH",
+            json_data={"sha": new_commit_sha, "force": False},
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=branch_clean,
+            resource="branch",
+        )
+        if "error" in patch_result:
+            patch_result["stage"] = "update_ref"
+            patch_result["ref_updated"] = False
+            lowered = (
+                patch_result.get("error", "")
+                + " "
+                + patch_result.get("api_message", "")
+            ).lower()
+            if "fast forward" in lowered or "non-fast" in lowered:
+                patch_result["error_kind"] = "non_fast_forward"
+                patch_result["error"] = (
+                    f"Branch '{branch_clean}' moved or rejected a non-fast-forward "
+                    "update; no ref was changed. Re-read the branch head and retry. "
+                    + patch_result.get("error", "")
+                ).strip()
+            return _with_fallback(patch_result, repo_clean, branch=branch_clean)
+
+        return {
+            "branch": branch_clean,
+            "commit_sha": new_commit_sha,
+            "parent_sha": head_sha,
+            "files": written,
+            "count": len(written),
+            "committed": True,
+            "message": message_clean,
+            "rate_limit_remaining": patch_result.get("rate_limit_remaining", last_rate),
+        }
+
+    # ------------------------------------------------------------------
+    @tool
+    async def create_tag(
+        repo: str,
+        tag: str,
+        target: str = "",
+        message: str = "",
+    ) -> dict:
+        """Create a lightweight or annotated tag in a GitHub repository.
+
+        Requires push permission. If the tag already exists its SHA is
+        returned with ``created: false`` — tags are never force-updated.
+        With no ``target`` the repository's default branch head is tagged.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            tag: Tag name (with or without ``refs/tags/``).
+            target: Branch, tag or commit SHA to tag (default: default branch).
+            message: If provided, creates an annotated tag with this message;
+                otherwise a lightweight tag.
+
+        Returns:
+            A dict with ``tag``, ``created``, ``target_sha``, ``ref_sha``,
+            ``annotated`` and ``rate_limit_remaining``, or an error.
+        """
+        repo_clean = (repo or "").strip()
+        tag_clean = _normalize_ref_name(tag, "refs/tags/")
+        target_clean = (target or "").strip()
+        message_clean = (message or "").strip()
+        if not repo_clean:
+            return _err("validation_error", "No repository provided")
+        if not tag_clean:
+            return _validation_error("No tag name provided", repo_clean, tag=tag)
+        if not _check_repo_allowed(repo_clean, allowed_repos):
+            return _delivery_error(
+                "repo_not_allowed",
+                f"Repository '{repo_clean}' is not in the allowed list",
+                repo=repo_clean,
+                tag=tag_clean,
+            )
+        if is_gitlab:
+            return _delivery_error(
+                "unsupported_provider",
+                "Tag creation via GitLab is not yet supported",
+                repo=repo_clean,
+                tag=tag_clean,
+            )
+        token_value = _resolve_token_and_source()[1]
+        if not token_value:
+            return _delivery_error(
+                "no_credentials",
+                "No GitHub token is configured for this tool. The hub cannot "
+                "create a tag.",
+                repo=repo_clean,
+                tag=tag_clean,
+            )
+
+        existing = await _github_request(
+            f"/repos/{repo_clean}/git/ref/tags/{quote(tag_clean, safe='/')}",
+            token_value,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=tag_clean,
+            resource="tag",
+        )
+        if "error" not in existing:
+            existing_data = existing.get("data") or {}
+            obj = existing_data.get("object") if isinstance(existing_data, dict) else {}
+            return {
+                "tag": tag_clean,
+                "created": False,
+                "already_existed": True,
+                "ref_sha": (obj or {}).get("sha", ""),
+                "target_sha": None,
+                "annotated": None,
+                "note": "Tag already exists; no change made.",
+                "rate_limit_remaining": existing.get("rate_limit_remaining", "unknown"),
+            }
+        if existing.get("error_kind") not in ("ref_not_found", "not_found"):
+            return _with_fallback(existing, repo_clean, tag=tag_clean)
+
+        target_sha = None
+        default_branch = ""
+        if target_clean:
+            target_sha, resolved = await _resolve_ref_sha(repo_clean, target_clean, token_value)
+            if target_sha is None:
+                if resolved.get("error_kind") == "ref_not_found":
+                    resolved["error"] = (
+                        f"Target '{target_clean}' does not exist in '{repo_clean}'. "
+                        "Pass an existing branch, tag or commit SHA."
+                    )
+                return _with_fallback(resolved, repo_clean, tag=tag_clean)
+        else:
+            default_branch, repo_result = await _repo_default_branch(repo_clean, token_value)
+            if "error" in repo_result:
+                return _with_fallback(repo_result, repo_clean, tag=tag_clean)
+            default_branch = default_branch or "main"
+            target_sha, resolved = await _resolve_ref_sha(
+                repo_clean, default_branch, token_value
+            )
+            if target_sha is None:
+                return _with_fallback(resolved, repo_clean, tag=tag_clean)
+
+        if message_clean:
+            tag_obj = await _github_request(
+                f"/repos/{repo_clean}/git/tags",
+                token_value,
+                method="POST",
+                json_data={
+                    "tag": tag_clean,
+                    "message": message_clean,
+                    "object": target_sha,
+                    "type": "commit",
+                },
+                timeout=timeout,
+                api_base=api_base,
+                repo=repo_clean,
+                ref=tag_clean,
+                resource="tag",
+            )
+            if "error" in tag_obj:
+                return _with_fallback(tag_obj, repo_clean, tag=tag_clean)
+            tag_obj_data = tag_obj.get("data") or {}
+            ref_sha = (
+                tag_obj_data.get("sha", "") if isinstance(tag_obj_data, dict) else ""
+            )
+            if not ref_sha:
+                return _delivery_error(
+                    "upstream_error",
+                    "GitHub returned no annotated tag object SHA.",
+                    repo=repo_clean,
+                    tag=tag_clean,
+                )
+        else:
+            ref_sha = target_sha
+
+        create_result = await _github_request(
+            f"/repos/{repo_clean}/git/refs",
+            token_value,
+            method="POST",
+            json_data={"ref": f"refs/tags/{tag_clean}", "sha": ref_sha},
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=tag_clean,
+            resource="tag",
+        )
+        if "error" in create_result:
+            lowered = (
+                create_result.get("error", "")
+                + " "
+                + create_result.get("api_message", "")
+            ).lower()
+            if ("already exists" in lowered or "reference already exists" in lowered) and (
+                create_result.get("http_status") == 422
+            ):
+                raced = await _github_request(
+                    f"/repos/{repo_clean}/git/ref/tags/{quote(tag_clean, safe='/')}",
+                    token_value,
+                    timeout=timeout,
+                    api_base=api_base,
+                    repo=repo_clean,
+                    ref=tag_clean,
+                    resource="tag",
+                )
+                if "error" not in raced:
+                    raced_data = raced.get("data") or {}
+                    obj = raced_data.get("object") if isinstance(raced_data, dict) else {}
+                    return {
+                        "tag": tag_clean,
+                        "created": False,
+                        "already_existed": True,
+                        "ref_sha": (obj or {}).get("sha", ""),
+                        "target_sha": target_sha,
+                        "annotated": bool(message_clean),
+                        "note": "Tag already exists; no change made.",
+                        "rate_limit_remaining": raced.get("rate_limit_remaining", "unknown"),
+                    }
+            return _with_fallback(create_result, repo_clean, tag=tag_clean)
+
+        create_data = create_result.get("data") or {}
+        obj = create_data.get("object") if isinstance(create_data, dict) else {}
+        return {
+            "tag": tag_clean,
+            "created": True,
+            "annotated": bool(message_clean),
+            "target_sha": target_sha,
+            "ref_sha": (obj or {}).get("sha", ref_sha),
+            "rate_limit_remaining": create_result.get("rate_limit_remaining", "unknown"),
+        }
+
+    # ------------------------------------------------------------------
+    @tool
+    async def create_release(
+        repo: str,
+        tag: str,
+        name: str = "",
+        body: str = "",
+        target: str = "",
+        draft: bool = False,
+        prerelease: bool = False,
+    ) -> dict:
+        """Create a GitHub release for a tag (or create the tag from target).
+
+        Requires push permission. The tag must already exist unless
+        ``target`` is passed, in which case GitHub creates the tag at that
+        commit. An existing release for the tag is returned with
+        ``created: false`` instead of erroring.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            tag: Release tag name (with or without ``refs/tags/``).
+            name: Release title (default: the tag name).
+            body: Release notes (Markdown).
+            target: Optional commit/branch/tag used to create a missing tag.
+            draft: Create as a draft release.
+            prerelease: Mark as a prerelease.
+
+        Returns:
+            A dict with ``release_id``, ``tag_name``, ``name``, ``html_url``,
+            ``created``, ``draft``, ``prerelease`` and
+            ``tag_created_by_release``, or an error.
+        """
+        repo_clean = (repo or "").strip()
+        tag_clean = _normalize_ref_name(tag, "refs/tags/")
+        name_clean = (name or "").strip() or tag_clean
+        body_clean = body or ""
+        target_clean = (target or "").strip()
+        if not repo_clean:
+            return _err("validation_error", "No repository provided")
+        if not tag_clean:
+            return _validation_error("No tag name provided", repo_clean, tag=tag)
+        if not _check_repo_allowed(repo_clean, allowed_repos):
+            return _delivery_error(
+                "repo_not_allowed",
+                f"Repository '{repo_clean}' is not in the allowed list",
+                repo=repo_clean,
+                tag=tag_clean,
+            )
+        if is_gitlab:
+            return _delivery_error(
+                "unsupported_provider",
+                "Release creation via GitLab is not yet supported",
+                repo=repo_clean,
+                tag=tag_clean,
+            )
+        token_value = _resolve_token_and_source()[1]
+        if not token_value:
+            return _delivery_error(
+                "no_credentials",
+                "No GitHub token is configured for this tool. The hub cannot "
+                "create a release.",
+                repo=repo_clean,
+                tag=tag_clean,
+            )
+
+        tag_ref = await _github_request(
+            f"/repos/{repo_clean}/git/ref/tags/{quote(tag_clean, safe='/')}",
+            token_value,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=tag_clean,
+            resource="tag",
+        )
+        tag_exists = "error" not in tag_ref
+        if not tag_exists:
+            if tag_ref.get("error_kind") not in ("ref_not_found", "not_found"):
+                return _with_fallback(tag_ref, repo_clean, tag=tag_clean)
+            if not target_clean:
+                return _delivery_error(
+                    "tag_not_found",
+                    f"Tag '{tag_clean}' does not exist in '{repo_clean}'. Create "
+                    "it first with create_tag, or pass target to create the tag "
+                    "at that commit.",
+                    repo=repo_clean,
+                    tag=tag_clean,
+                )
+
+        payload: dict[str, Any] = {
+            "tag_name": tag_clean,
+            "name": name_clean,
+            "body": body_clean,
+            "draft": bool(draft),
+            "prerelease": bool(prerelease),
+        }
+        if not tag_exists and target_clean:
+            payload["target_commitish"] = target_clean
+
+        result = await _github_request(
+            f"/repos/{repo_clean}/releases",
+            token_value,
+            method="POST",
+            json_data=payload,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=tag_clean,
+            resource="release",
+        )
+        if "error" in result:
+            lowered = (
+                result.get("error", "")
+                + " "
+                + result.get("api_message", "")
+            ).lower()
+            if "already_exists" in lowered or "already exists" in lowered:
+                existing = await _github_request(
+                    f"/repos/{repo_clean}/releases/tags/{quote(tag_clean, safe='/')}",
+                    token_value,
+                    timeout=timeout,
+                    api_base=api_base,
+                    repo=repo_clean,
+                    ref=tag_clean,
+                    resource="release",
+                )
+                if "error" not in existing:
+                    data = existing.get("data") or {}
+                    if isinstance(data, dict):
+                        return {
+                            "release_id": data.get("id"),
+                            "tag_name": data.get("tag_name", tag_clean),
+                            "name": data.get("name", name_clean),
+                            "html_url": data.get("html_url", ""),
+                            "created": False,
+                            "already_existed": True,
+                            "draft": bool(data.get("draft", draft)),
+                            "prerelease": bool(data.get("prerelease", prerelease)),
+                            "tag_created_by_release": False,
+                            "note": "A release for this tag already exists; no change made.",
+                            "rate_limit_remaining": existing.get(
+                                "rate_limit_remaining", "unknown"
+                            ),
+                        }
+                return _with_fallback(result, repo_clean, tag=tag_clean)
+            return _with_fallback(result, repo_clean, tag=tag_clean)
+
+        data = result.get("data") or {}
+        if not isinstance(data, dict):
+            data = {}
+        return {
+            "release_id": data.get("id"),
+            "tag_name": data.get("tag_name", tag_clean),
+            "name": data.get("name", name_clean),
+            "html_url": data.get("html_url", ""),
+            "created": True,
+            "draft": bool(data.get("draft", draft)),
+            "prerelease": bool(data.get("prerelease", prerelease)),
+            "tag_created_by_release": bool(not tag_exists and target_clean),
+            "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
+        }
+
     return [
         search_code,
         list_issues,
@@ -1328,4 +3013,10 @@ def build_github_tools(
         list_commits,
         get_pull_request,
         list_workflow_runs,
+        # Issue #712 additions — appended so existing positions stay stable.
+        get_repo_access,
+        create_branch,
+        commit_files,
+        create_tag,
+        create_release,
     ]

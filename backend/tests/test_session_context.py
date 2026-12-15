@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from src.agents.runner import (
     _build_session_context_block,
     _build_system_prompt,
+    _build_workspace_delivery_block,
     _seed_invocation_kwargs,
     _session_url,
     _substitute_session_placeholders,
@@ -185,6 +186,34 @@ class TestSessionBlockInSystemPrompt:
             user=None,
         )
         assert "## Current Session" not in prompt
+
+
+@pytest.mark.unit
+class TestWorkspaceDeliveryBlock:
+    """Remote-workspace GitHub delivery guidance injected into the prompt."""
+
+    def test_bound_workspace_returns_guidance(self):
+        block = _build_workspace_delivery_block(
+            _session(workspace_connection_id="conn-1")
+        )
+        assert block is not None
+        assert "## Remote Workspace Delivery" in block
+        assert "get_repo_access" in block
+        assert "Landlock" in block
+        assert "fallback_commands" in block
+        assert "ref_not_found" in block
+
+    def test_no_workspace_connection_returns_none(self):
+        assert _build_workspace_delivery_block(_session()) is None
+
+    @pytest.mark.parametrize("value", ["", None])
+    def test_empty_workspace_connection_returns_none(self, value):
+        assert (
+            _build_workspace_delivery_block(
+                _session(workspace_connection_id=value)
+            )
+            is None
+        )
 
 
 # ===========================================================================

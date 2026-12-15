@@ -2104,6 +2104,37 @@ def _build_session_context_block(session_data: dict) -> str | None:
     return "\n".join(lines)
 
 
+def _build_workspace_delivery_block(session_data: dict) -> str | None:
+    """Return the remote-workspace GitHub delivery guidance, or None.
+
+    Only injected when the session has a bound workspace connection: that
+    shell is Landlock-confined (no outbound network, no credential stores),
+    so GitHub delivery must go through the hub tools or be handed back to the
+    user once.
+    """
+    if not session_data.get("workspace_connection_id"):
+        return None
+    return "\n".join([
+        "## Remote Workspace Delivery",
+        "",
+        "Your bound workspace shell is confined by Landlock: it has no outbound "
+        "network and cannot read GitHub credentials (`~/.ssh`, `~/.config/gh`). "
+        "Do not test or retry `git push`, `gh` or `curl` there.",
+        "",
+        "For GitHub delivery (push a branch, open or merge a PR, create a tag or "
+        "release):",
+        "1. Call `get_repo_access` once with the repository (and branch/base/tag "
+        "when known).",
+        "2. If `can_deliver` is true, use the hub GitHub tools listed in `hub_tools`.",
+        "3. If the GitHub tool is unavailable or `can_deliver` is false, tell the "
+        "user once, plainly, which step the hub cannot complete and repeat the "
+        "returned `fallback_commands`; then stop probing.",
+        "4. `ref_not_found` means the branch/tag/commit is missing on the remote "
+        "(often not pushed yet); `no_credentials` or `network_unreachable` means "
+        "the hub itself cannot act.",
+    ])
+
+
 def _substitute_session_placeholders(prompt: str, session_data: dict) -> str:
     """Expand ``{{SESSION_ID}}`` / ``{{SESSION_URL}}`` in an assembled prompt.
 
@@ -2205,6 +2236,10 @@ async def _build_system_prompt(
     _session_block = _build_session_context_block(session_data)
     if _session_block:
         parts.append(_session_block)
+
+    _workspace_delivery_block = _build_workspace_delivery_block(session_data)
+    if _workspace_delivery_block:
+        parts.append(_workspace_delivery_block)
 
     # Template system prompt
     if template_id:

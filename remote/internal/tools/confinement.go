@@ -22,9 +22,23 @@ import (
 // exactly as the command produced them.
 const confinementNoteText = "note: path is outside the workspace root (Landlock confinement, not file permissions); credentials must be supplied by the hub"
 
+// networkNoteText is the line appended to a failed command whose output looks
+// like a network denial or connection failure on a host that denies network
+// access.
+const networkNoteText = "note: network access is denied in this workspace (Landlock confinement), so commands cannot reach a remote; repository delivery must use the hub tools or run outside the agent"
+
 var (
 	// deniedRe matches the two errno spellings a denial can surface as.
 	deniedRe = regexp.MustCompile(`(?i)permission denied|operation not permitted`)
+	// networkDeniedRe matches a network denial or a connection failure.  A
+	// bare "permission denied" is not enough: it must accompany a connect,
+	// socket or network mention somewhere in the output.  The denial and the
+	// network word may appear in either order and on different lines.
+	networkDeniedRe = regexp.MustCompile(`(?is)` +
+		`(?:permission denied|operation not permitted).*(?:connect|socket|network)` +
+		`|(?:connect|socket|network).*(?:permission denied|operation not permitted)` +
+		`|couldn't connect to server|failed to connect to|connection refused` +
+		`|network is unreachable|temporary failure in name resolution|no route to host`)
 	// pathRe captures an absolute or home-relative path. Only characters that
 	// cannot start a path in free text are excluded, so a trailing ": " or
 	// quote from the error message never ends up in the path. The tilde is a
@@ -64,7 +78,32 @@ func (d *Deps) noteFor(exitCode int, output string) string {
 	if d.Root == nil {
 		return ""
 	}
-	return confinementNote(exitCode, d.Root.Path(), output)
+	if note := confinementNote(exitCode, d.Root.Path(), output); note != "" {
+		return note
+	}
+	if d.NetworkDenied {
+		return networkConfinementNote(exitCode, output)
+	}
+	return ""
+}
+
+// networkConfinementNote returns "" or "\n" followed by networkNoteText.
+//
+// It fires only when the command failed, the output matches a network denial
+// or connection failure pattern, and the note is not already present.  The
+// filesystem confinement note takes precedence: noteFor checks it first and
+// returns at most one note.
+func networkConfinementNote(exitCode int, output string) string {
+	if exitCode == 0 || output == "" {
+		return ""
+	}
+	if strings.Contains(output, networkNoteText) {
+		return ""
+	}
+	if !networkDeniedRe.MatchString(output) {
+		return ""
+	}
+	return "\n" + networkNoteText
 }
 
 // confinementNote returns "" or "\n" followed by confinementNoteText.

@@ -33,6 +33,42 @@ def _client(response):
     return client
 
 
+def _seq_client(*, get=None, post=None, put=None, patch=None, delete=None):
+    """AsyncClient mock whose methods can be given response sequences."""
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    for method, responses in (
+        ("get", get),
+        ("post", post),
+        ("put", put),
+        ("patch", patch),
+        ("delete", delete),
+    ):
+        mock_method = AsyncMock()
+        if isinstance(responses, (list, tuple)):
+            mock_method.side_effect = list(responses)
+        elif isinstance(responses, BaseException):
+            mock_method.side_effect = responses
+        elif responses is not None:
+            mock_method.return_value = responses
+        setattr(client, method, mock_method)
+    return client
+
+
+def _repo_response(**overrides):
+    data = {
+        "default_branch": "main",
+        "private": False,
+        "archived": False,
+        "permissions": {"push": True, "pull": True, "admin": False},
+        "allow_merge_commit": True,
+        "allow_squash_merge": True,
+        "allow_rebase_merge": True,
+    }
+    data.update(overrides)
+    return _resp(json_data=data, headers={"X-OAuth-Scopes": "repo"})
+
+
 @pytest.fixture
 def tools():
     from src.tools.github import build_github_tools
@@ -309,3 +345,624 @@ async def test_401_maps_to_authentication_error(tools):
     with patch("src.tools.github.httpx.AsyncClient", return_value=client):
         result = await tools["list_commits"](repo="owner/repo")
     assert "Authentication failed" in result["error"]
+
+
+# ------------------------------------------------- Issue #712 delivery tools
+
+
+def test_delivery_verbs_are_registered_after_existing_ones(tools):
+    names = list(tools)
+    for name in (
+        "get_repo_access",
+        "create_branch",
+        "commit_files",
+        "create_tag",
+        "create_release",
+    ):
+        assert name in tools
+    # Appended after the pre-existing 15 verbs.
+    assert names[-5:] == [
+        "get_repo_access",
+        "create_branch",
+        "commit_files",
+        "create_tag",
+        "create_release",
+    ]
+
+
+async def test_get_repo_access_reports_delivery_capability(tools):
+    client = _seq_client(get=_repo_response())
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["get_repo_access"](
+            repo="owner/repo", branch="issue/701", base="main", tag="v4.1.2"
+        )
+
+    assert result["can_deliver"] is True
+    assert all(result["capabilities"].values())
+    assert result["blockers"] == []
+    assert result["token"]["source"] == "tenant"
+    assert result["token"]["scopes"] == ["repo"]
+    assert result["repository"]["default_branch"] == "main"
+    assert result["hub_tools"]["create_release"] == "create_release"
+    assert "git push -u origin issue/701" in result["fallback_commands"]
+    assert (
+        "gh pr create --repo owner/repo --head issue/701 --base main --fill"
+        in result["fallback_commands"]
+    )
+    assert any("v4.1.2" in command for command in result["fallback_commands"])
+    assert "mock-tenant-token" not in str(result)
+
+
+async def test_get_repo_access_reports_missing_push_permission(tools):
+    client = _seq_client(
+        get=_repo_response(permissions={"push": False, "pull": True, "admin": False})
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["get_repo_access"](repo="owner/repo")
+
+    assert result["can_deliver"] is False
+    assert all(value is False for value in result["capabilities"].values())
+    codes = {blocker["code"] for blocker in result["blockers"]}
+    assert "no_push_permission" in codes
+    assert result["fallback_commands"]
+    assert "cannot complete" in result["summary"].lower()
+
+
+async def test_get_repo_access_no_token_does_not_call_github():
+    from src.tools.github import build_github_tools
+
+    no_token = {
+        tool.name: tool
+        for tool in build_github_tools({"allowed_repos": ["owner/repo"]})
+    }
+    with patch("src.tools.github.httpx.AsyncClient") as mock_client:
+        result = await no_token["get_repo_access"](repo="owner/repo")
+
+    mock_client.assert_not_called()
+    assert result["can_deliver"] is False
+    assert result["blockers"][0]["code"] == "no_token"
+    assert result["token"] == {"source": "none", "scopes": None, "valid": None}
+
+
+async def test_get_repo_access_reports_user_token_without_leaking_it():
+    import json
+
+    from src.tools.github import build_github_tools
+
+    cred = Mock()
+    cred.status = "active"
+    cred.credentials = json.dumps({"access_token": "user-secret-token"})
+    tools = {
+        tool.name: tool
+        for tool in build_github_tools(
+            {"allowed_repos": ["owner/repo"]}, user_credentials=[cred]
+        )
+    }
+    client = _seq_client(get=_repo_response())
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["get_repo_access"](repo="owner/repo")
+
+    assert result["can_deliver"] is True
+    assert result["token"]["source"] == "user"
+    assert "user-secret-token" not in str(result)
+    headers = client.get.await_args.kwargs["headers"]
+    assert headers["Authorization"] == "Bearer user-secret-token"
+
+
+async def test_get_repo_access_rejects_unlisted_repo(tools):
+    result = await tools["get_repo_access"](repo="other/repo")
+    assert result["can_deliver"] is False
+    assert result["blockers"][0]["code"] == "repo_not_allowed"
+
+
+async def test_get_repo_access_network_failure_is_not_a_branch_error(tools):
+    import httpx
+
+    client = _seq_client(get=httpx.ConnectError("no route"))
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["get_repo_access"](repo="owner/repo")
+    assert result["can_deliver"] is False
+    network = [b for b in result["blockers"] if b["code"] == "network_unreachable"]
+    assert len(network) == 1
+    assert "egress/network failure" in network[0]["message"]
+
+
+async def test_get_repo_access_archived_repository_blocks_delivery(tools):
+    client = _seq_client(get=_repo_response(archived=True))
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["get_repo_access"](repo="owner/repo")
+    assert result["can_deliver"] is False
+    assert any(b["code"] == "repository_archived" for b in result["blockers"])
+
+
+async def test_get_repo_access_gitlab_reports_unsupported():
+    from src.tools.github import build_github_tools
+
+    gitlab = {
+        tool.name: tool
+        for tool in build_github_tools(
+            {"token": "t", "provider": "gitlab", "allowed_repos": ["owner/repo"]}
+        )
+    }
+    result = await gitlab["get_repo_access"](repo="owner/repo")
+    assert result["can_deliver"] is False
+    assert result["blockers"][0]["code"] == "unsupported_provider"
+
+
+async def test_get_file_content_missing_ref_is_ref_not_found(tools):
+    client = _seq_client(
+        get=_resp(
+            status_code=404,
+            json_data={"message": "No commit found for the ref issue/701"},
+        )
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["get_file_content"](
+            repo="owner/repo", path="README.md", ref="issue/701"
+        )
+    assert result["error_kind"] == "ref_not_found"
+    assert "issue/701" in result["error"]
+    assert "not have been pushed" in result["error"]
+    assert "not a repository-name or credential error" in result["error"]
+
+
+async def test_generic_404_probes_repo_and_ref(tools):
+    client = _seq_client(
+        get=[
+            _resp(status_code=404, json_data={"message": "Not Found"}),
+            _repo_response(),
+            _resp(
+                status_code=404,
+                json_data={"message": "No commit found for SHA: issue/701"},
+            ),
+        ]
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["get_file_content"](
+            repo="owner/repo", path="README.md", ref="issue/701"
+        )
+    assert result["error_kind"] == "ref_not_found"
+    assert "issue/701" in result["error"]
+
+
+async def test_generic_404_with_missing_repo_is_repo_error(tools):
+    client = _seq_client(
+        get=[
+            _resp(status_code=404, json_data={"message": "Not Found"}),
+            _resp(status_code=404, json_data={"message": "Not Found"}),
+        ]
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["get_file_content"](
+            repo="owner/repo", path="README.md", ref="issue/701"
+        )
+    assert result["error_kind"] == "repo_not_found_or_no_access"
+    assert "Repository 'owner/repo'" in result["error"]
+
+
+async def test_403_permission_error_is_not_rate_limit(tools):
+    client = _seq_client(
+        get=_resp(
+            status_code=403,
+            json_data={"message": "Resource not accessible by personal access token"},
+            text='{"message":"Resource not accessible by personal access token"}',
+            headers={
+                "X-Accepted-OAuth-Scopes": "repo",
+                "X-OAuth-Scopes": "public_repo",
+            },
+        )
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["list_commits"](repo="owner/repo")
+    assert result["error_kind"] == "insufficient_permissions"
+    assert "permissions problem" in result["error"]
+    assert "Required scopes: repo" in result["error"]
+
+
+async def test_network_error_maps_to_network_unreachable(tools):
+    import httpx
+
+    client = _seq_client(get=httpx.ConnectError("connection blocked"))
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["list_commits"](repo="owner/repo")
+    assert result["error_kind"] == "network_unreachable"
+    assert "egress/network failure" in result["error"]
+
+
+async def test_timeout_maps_to_timeout_kind(tools):
+    import httpx
+
+    client = _seq_client(get=httpx.TimeoutException("Timed out"))
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["list_commits"](repo="owner/repo")
+    assert result["error_kind"] == "timeout"
+
+
+async def test_list_pull_requests_empty_has_honest_metadata(tools):
+    client = _seq_client(get=_resp(json_data=[]))
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["list_pull_requests"](repo="owner/repo")
+    assert result["total"] == 0
+    assert result["count"] == 0
+    assert result["state"] == "open"
+    assert "not proof" in result["note"]
+
+
+# ------------------------------------------------------------ create_branch
+
+
+async def test_create_branch_success(tools):
+    client = _seq_client(
+        get=_resp(json_data={"sha": "source-sha"}),
+        post=_resp(
+            status_code=201,
+            json_data={"ref": "refs/heads/issue/712", "object": {"sha": "source-sha"}},
+        ),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_branch"](
+            repo="owner/repo", branch="issue/712", from_ref="main"
+        )
+    assert result["created"] is True
+    assert result["sha"] == "source-sha"
+    assert result["source"] == "main"
+    post_call = client.post.await_args
+    assert post_call.kwargs["json"] == {
+        "ref": "refs/heads/issue/712",
+        "sha": "source-sha",
+    }
+
+
+async def test_create_branch_existing_is_idempotent(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"sha": "source-sha"}),
+            _resp(
+                json_data={
+                    "ref": "refs/heads/issue/712",
+                    "object": {"sha": "existing-sha"},
+                }
+            ),
+        ],
+        post=_resp(
+            status_code=422,
+            json_data={"message": "Reference already exists"},
+        ),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_branch"](
+            repo="owner/repo", branch="issue/712", from_ref="main"
+        )
+    assert result["created"] is False
+    assert result["already_existed"] is True
+    assert result["sha"] == "existing-sha"
+
+
+async def test_create_branch_missing_source_is_ref_not_found(tools):
+    client = _seq_client(
+        get=_resp(
+            status_code=404,
+            json_data={"message": "No commit found for SHA: missing"},
+        )
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_branch"](
+            repo="owner/repo", branch="issue/712", from_ref="missing"
+        )
+    assert result["error_kind"] == "ref_not_found"
+    assert "missing" in result["error"]
+
+
+async def test_create_branch_without_token_returns_no_credentials():
+    from src.tools.github import build_github_tools
+
+    no_token = {
+        tool.name: tool
+        for tool in build_github_tools({"allowed_repos": ["owner/repo"]})
+    }
+    result = await no_token["create_branch"](
+        repo="owner/repo", branch="issue/712", from_ref="main"
+    )
+    assert result["error_kind"] == "no_credentials"
+    assert result["fallback_commands"]
+
+
+# -------------------------------------------------------------- commit_files
+
+
+async def test_commit_files_success(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+        ],
+        post=[
+            _resp(status_code=201, json_data={"sha": "blob-sha"}),
+            _resp(status_code=201, json_data={"sha": "new-tree"}),
+            _resp(status_code=201, json_data={"sha": "new-commit"}),
+        ],
+        patch=_resp(
+            json_data={"ref": "refs/heads/issue/712", "object": {"sha": "new-commit"}}
+        ),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/712",
+            message="fix: thing",
+            files=[
+                {"path": "src/a.py", "content": "print('hi')\n"},
+                {"path": "old.txt", "delete": True},
+            ],
+            expected_head_sha="head-sha",
+        )
+    assert result["committed"] is True
+    assert result["commit_sha"] == "new-commit"
+    assert result["parent_sha"] == "head-sha"
+    assert result["files"] == [
+        {"path": "src/a.py", "action": "written"},
+        {"path": "old.txt", "action": "deleted"},
+    ]
+    # exactly one blob: the deleted file needs no blob
+    assert client.post.await_count == 3
+    tree_payload = client.post.await_args_list[1].kwargs["json"]
+    assert tree_payload["base_tree"] == "base-tree"
+    assert tree_payload["tree"][1]["sha"] is None
+    patch_payload = client.patch.await_args.kwargs["json"]
+    assert patch_payload == {"sha": "new-commit", "force": False}
+
+
+async def test_commit_files_missing_branch_is_ref_not_found(tools):
+    client = _seq_client(
+        get=_resp(status_code=404, json_data={"message": "Branch not found"})
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/712",
+            message="fix: thing",
+            files=[{"path": "a.txt", "content": "x"}],
+        )
+    assert result["error_kind"] == "ref_not_found"
+    assert "create_branch" in result["error"]
+
+
+async def test_commit_files_head_mismatch_creates_nothing(tools):
+    client = _seq_client(
+        get=_resp(json_data={"object": {"sha": "head-sha"}}),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/712",
+            message="fix: thing",
+            files=[{"path": "a.txt", "content": "x"}],
+            expected_head_sha="other-sha",
+        )
+    assert result["error_kind"] == "head_mismatch"
+    assert client.post.await_count == 0
+
+
+async def test_commit_files_failure_before_ref_update_leaves_ref_untouched(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+        ],
+        post=_resp(
+            status_code=500,
+            json_data={"message": "upstream boom"},
+            text='{"message":"upstream boom"}',
+        ),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/712",
+            message="fix: thing",
+            files=[{"path": "a.txt", "content": "x"}],
+        )
+    assert result["stage"] == "blob"
+    assert result["ref_updated"] is False
+    assert client.patch.await_count == 0
+
+
+async def test_commit_files_validates_paths(tools):
+    result = await tools["commit_files"](
+        repo="owner/repo",
+        branch="issue/712",
+        message="fix",
+        files=[{"path": "../escape.txt", "content": "x"}],
+    )
+    assert result["error_kind"] == "validation_error"
+
+    result = await tools["commit_files"](
+        repo="owner/repo",
+        branch="issue/712",
+        message="fix",
+        files=[],
+    )
+    assert result["error_kind"] == "validation_error"
+
+
+# ---------------------------------------------------------------- create_tag
+
+
+async def test_create_tag_existing_returns_existing(tools):
+    client = _seq_client(
+        get=_resp(json_data={"object": {"sha": "tag-ref-sha"}}),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_tag"](repo="owner/repo", tag="v4.1.2")
+    assert result["created"] is False
+    assert result["already_existed"] is True
+    assert result["ref_sha"] == "tag-ref-sha"
+    assert client.post.await_count == 0
+
+
+async def test_create_tag_annotated_success(tools):
+    client = _seq_client(
+        get=[
+            _resp(status_code=404, json_data={"message": "Not Found"}),
+            _repo_response(),
+            _resp(
+                status_code=404,
+                json_data={"message": "No commit found for SHA: v4.1.2"},
+            ),
+            _resp(json_data={"sha": "target-sha"}),
+        ],
+        post=[
+            _resp(status_code=201, json_data={"sha": "tag-object-sha"}),
+            _resp(
+                status_code=201,
+                json_data={"ref": "refs/tags/v4.1.2", "object": {"sha": "tag-object-sha"}},
+            ),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_tag"](
+            repo="owner/repo", tag="v4.1.2", target="main", message="release"
+        )
+    assert result["created"] is True
+    assert result["annotated"] is True
+    assert result["target_sha"] == "target-sha"
+    assert result["ref_sha"] == "tag-object-sha"
+    tag_object_payload = client.post.await_args_list[0].kwargs["json"]
+    assert tag_object_payload["tag"] == "v4.1.2"
+    assert tag_object_payload["object"] == "target-sha"
+    ref_payload = client.post.await_args_list[1].kwargs["json"]
+    assert ref_payload == {"ref": "refs/tags/v4.1.2", "sha": "tag-object-sha"}
+
+
+# ------------------------------------------------------------ create_release
+
+
+async def test_create_release_existing_tag(tools):
+    client = _seq_client(
+        get=_resp(json_data={"object": {"sha": "tag-sha"}}),
+        post=_resp(
+            status_code=201,
+            json_data={
+                "id": 99,
+                "tag_name": "v4.1.2",
+                "name": "v4.1.2",
+                "html_url": "https://github.com/owner/repo/releases/tag/v4.1.2",
+                "draft": False,
+                "prerelease": False,
+            },
+        ),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_release"](
+            repo="owner/repo", tag="v4.1.2", name="v4.1.2", body="notes"
+        )
+    assert result["created"] is True
+    assert result["release_id"] == 99
+    assert result["tag_created_by_release"] is False
+    payload = client.post.await_args.kwargs["json"]
+    assert payload["tag_name"] == "v4.1.2"
+    assert "target_commitish" not in payload
+
+
+async def test_create_release_missing_tag_without_target_refuses(tools):
+    client = _seq_client(
+        get=[
+            _resp(status_code=404, json_data={"message": "Not Found"}),
+            _repo_response(),
+            _resp(
+                status_code=404,
+                json_data={"message": "No commit found for SHA: v4.1.2"},
+            ),
+        ]
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_release"](repo="owner/repo", tag="v4.1.2")
+    assert result["error_kind"] == "tag_not_found"
+    assert "create_tag" in result["error"]
+    assert client.post.await_count == 0
+
+
+async def test_create_release_missing_tag_with_target_sets_commitish(tools):
+    client = _seq_client(
+        get=[
+            _resp(status_code=404, json_data={"message": "Not Found"}),
+            _repo_response(),
+            _resp(
+                status_code=404,
+                json_data={"message": "No commit found for SHA: v4.1.2"},
+            ),
+        ],
+        post=_resp(
+            status_code=201,
+            json_data={
+                "id": 100,
+                "tag_name": "v4.1.2",
+                "name": "v4.1.2",
+                "html_url": "https://github.com/owner/repo/releases/tag/v4.1.2",
+                "draft": False,
+                "prerelease": False,
+            },
+        ),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_release"](
+            repo="owner/repo", tag="v4.1.2", target="main"
+        )
+    assert result["created"] is True
+    assert result["tag_created_by_release"] is True
+    assert client.post.await_args.kwargs["json"]["target_commitish"] == "main"
+
+
+async def test_create_release_already_exists_returns_existing(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "tag-sha"}}),
+            _resp(
+                json_data={
+                    "id": 77,
+                    "tag_name": "v4.1.2",
+                    "name": "v4.1.2",
+                    "html_url": "https://github.com/owner/repo/releases/tag/v4.1.2",
+                    "draft": False,
+                    "prerelease": False,
+                }
+            ),
+        ],
+        post=_resp(
+            status_code=422,
+            json_data={
+                "message": "Validation Failed",
+                "errors": [
+                    {
+                        "resource": "Release",
+                        "code": "already_exists",
+                        "field": "tag_name",
+                    }
+                ],
+            },
+        ),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["create_release"](repo="owner/repo", tag="v4.1.2")
+    assert result["created"] is False
+    assert result["already_existed"] is True
+    assert result["release_id"] == 77
+
+
+async def test_new_write_verbs_reject_gitlab():
+    from src.tools.github import build_github_tools
+
+    gitlab = {
+        tool.name: tool
+        for tool in build_github_tools(
+            {"token": "t", "provider": "gitlab", "allowed_repos": ["owner/repo"]}
+        )
+    }
+    branch = await gitlab["create_branch"](
+        repo="owner/repo", branch="issue/712", from_ref="main"
+    )
+    tag = await gitlab["create_tag"](repo="owner/repo", tag="v1")
+    release = await gitlab["create_release"](repo="owner/repo", tag="v1")
+    for result in (branch, tag, release):
+        assert result["error_kind"] == "unsupported_provider"
+        assert "GitLab" in result["error"]

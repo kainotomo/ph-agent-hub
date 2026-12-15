@@ -44,12 +44,16 @@ func New(deps *tools.Deps, info sandbox.Info, logger *slog.Logger) *mcp.Server {
 	caps.Experimental = map[string]any{version.Protocol: extension}
 	caps.AddExtension(version.Protocol, extension)
 
+	instructions := "Remote workspace helper. Paths are relative to the bound workspace root; commands run with Landlock confinement and a persistent cwd/env."
+	if info.NetworkDenied {
+		instructions += " Network access is denied: commands cannot reach a remote; repository delivery belongs to the hub tools or must run outside the agent."
+	}
 	s := mcp.NewServer(
 		&mcp.Implementation{Name: version.Name, Version: version.Version},
 		&mcp.ServerOptions{
 			Capabilities: caps,
 			Logger:       logger,
-			Instructions: "Remote workspace helper. Paths are relative to the bound workspace root; commands run with Landlock confinement and a persistent cwd/env.",
+			Instructions: instructions,
 		},
 	)
 	tools.Register(s, deps)

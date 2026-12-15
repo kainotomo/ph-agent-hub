@@ -397,7 +397,7 @@ Tools extend agent capabilities — they can call external APIs, query ERPNext i
 | **erpnext** | Enterprise | ERPNext full CRUD, file upload, doctype metadata. Supports tenant-level config (admin) **and** per-user connected accounts (users connect their own ERPNext site via Account Settings). | `base_url`, `api_key`, `api_secret` (tenant-level) OR per-user credentials via Account Settings |
 | **etf_data** | Financial | ETF holdings and profiles (yfinance) | None |
 | **fetch_url** | Web | HTTP GET fetching with HTML→text conversion | `timeout`, `user_agent`, `sec_user_agent` |
-| **github** | DevOps | GitHub/GitLab — search code, list issues/PRs, read files, create issues/PRs, comment on issues/PRs, create/update files, merge PRs, and set issue labels. Supports tenant-level PAT (admin) **and** per-user connected accounts (users connect their own GitHub PAT via Account Settings). | `provider`, `token`, `api_base`, `allowed_repos` (tenant-level) OR per-user PAT via Account Settings |
+| **github** | DevOps | GitHub/GitLab — search code, list issues/PRs, read files, create issues/PRs, comment on issues/PRs, create/update files, merge PRs, and set issue labels. GitHub-only delivery verbs: `get_repo_access` preflight, `create_branch`, `commit_files`, `create_tag` and `create_release`. Supports tenant-level PAT (admin) **and** per-user connected accounts (users connect their own GitHub PAT via Account Settings). | `provider`, `token`, `api_base`, `allowed_repos` (tenant-level) OR per-user PAT via Account Settings |
 | **image_generation** | Creative | DALL·E 3 / Stable Diffusion — text prompt → image (stored in MinIO/S3) | `provider`, `api_key`, `model`, `default_size`, `default_quality` |
 | **market_overview** | Financial | Global index quotes, market movers (yfinance) | None |
 | **membrane** | Enterprise | Membrane framework integration | (provider-specific) |
@@ -446,6 +446,18 @@ Tools extend agent capabilities — they can call external APIs, query ERPNext i
 ```json
 {"provider": "github", "token": "ghp_...", "allowed_repos": ["myorg/*"]}
 ```
+
+> **GitHub delivery permissions (Issue #712).** The delivery verbs
+> (`create_branch`, `commit_files`, `create_tag`, `create_release`, and the
+> pull-request verbs) need a token with push permission. A classic PAT needs
+> the `repo` scope for private repositories (`public_repo` for public-only
+> access); a fine-grained PAT needs **Contents: write**, **Pull requests:
+> write** and **Releases: write**, plus **Issues: write** for the issue and
+> comment verbs. `get_repo_access` is the agent's preflight: it reports
+> missing push permission honestly (`no_push_permission`) together with
+> exact fallback commands. The delivery verbs are GitHub-only — with
+> `provider: "gitlab"` they return an explicit unsupported error
+> (`unsupported_provider`) rather than failing obscurely.
 
 **Image Generation example:**
 ```json

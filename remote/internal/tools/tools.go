@@ -34,15 +34,18 @@ import (
 
 // Deps is the shared tool state.
 type Deps struct {
-	Root         *safefs.Root
-	Store        *state.Store
-	Runner       *execx.Runner
-	Runs         *runs.Registry
-	Plans        *plan.Store
-	SandboxErr   string
-	ConnectionID string
-	RunID        string
-	ReviewMode   string
+	Root       *safefs.Root
+	Store      *state.Store
+	Runner     *execx.Runner
+	Runs       *runs.Registry
+	Plans      *plan.Store
+	SandboxErr string
+	// NetworkDenied reports that the sandbox denies network access, so the
+	// command tools can warn up front and explain connection failures.
+	NetworkDenied bool
+	ConnectionID  string
+	RunID         string
+	ReviewMode    string
 	// Workspace (Issue #711) is the absolute path of the session's directory
 	// inside Root.  It is the starting cwd of a reset state and the default
 	// path of search and git; empty means Root itself.
@@ -94,7 +97,7 @@ func (d *Deps) guard() error {
 
 // Register adds every tool to the MCP server.
 func Register(s *mcp.Server, d *Deps) {
-	addTool(s, "exec", "Run a shell command in the bound workspace. Output is combined stdout/stderr; the exit code is returned. The working directory and exported environment persist between calls.", d.exec)
+	addTool(s, "exec", d.execDescription("Run a shell command in the bound workspace. Output is combined stdout/stderr; the exit code is returned. The working directory and exported environment persist between calls."), d.exec)
 	addTool(s, "read_file", "Read a UTF-8 text file relative to the workspace root, with optional line paging. The header returns the full file sha256; pass it as expected_sha256 to write_file, edit_file or delete_file.", d.readFile)
 	addTool(s, "write_file", "Atomically write a text file relative to the workspace root. Overwriting an existing file requires expected_sha256 from read_file; a changed file is refused with stale_patch. Review mode may pause the write for approval.", d.writeFile)
 	addTool(s, "edit_file", "Replace one unique literal string in a UTF-8 file. Requires expected_sha256 from read_file; a changed file is refused with stale_patch.", d.editFile)
@@ -103,10 +106,19 @@ func Register(s *mcp.Server, d *Deps) {
 	addTool(s, "search", "Search regular text files under the workspace root with a Go regular expression.", d.search)
 	addTool(s, "git_status", "Run git status --porcelain inside the workspace root (read-only).", d.gitStatus)
 	addTool(s, "git_diff", "Run git diff inside the workspace root (read-only).", d.gitDiff)
-	addTool(s, "run_start", "Start a long-running command in the background. Use run_output and run_cancel with the returned handle.", d.runStart)
+	addTool(s, "run_start", d.execDescription("Start a long-running command in the background. Use run_output and run_cancel with the returned handle."), d.runStart)
 	addTool(s, "run_output", "Read output from a background run, optionally waiting for new output.", d.runOutput)
 	addTool(s, "run_cancel", "Cancel a background run and kill its process group.", d.runCancel)
 	addTool(s, "state_reset", "Reset the persistent working directory and exported environment to the workspace root.", d.stateReset)
+}
+
+// execDescription appends the network warning to the command tools when the
+// sandbox denies network access.
+func (d *Deps) execDescription(base string) string {
+	if !d.NetworkDenied {
+		return base
+	}
+	return base + " Network access is denied by the sandbox on this host: git push, gh, curl and package installs cannot reach a remote. Repository delivery belongs to the hub GitHub tools or to commands run outside the agent."
 }
 
 type toolFunc[T any] func(context.Context, *mcp.CallToolRequest, T) *mcp.CallToolResult

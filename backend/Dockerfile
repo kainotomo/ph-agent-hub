@@ -34,21 +34,33 @@ RUN pip install --no-cache-dir --timeout=1000 --retries=5 \
 # automatic install is then inert and reports helper_artifact_missing.
 # The release tag may be v-prefixed (`v4.1.2`) or bare (`4.1.2`): both tag
 # forms are accepted and the matching helper release assets are located first.
+# Each distinct form is tried, and named in the error, exactly once (Issue
+# #719): the candidate list is deduplicated before the download loop, so a
+# v-prefixed PHUB_REMOTE_VERSION no longer logs the same URL twice.
 ARG PHUB_REMOTE_VERSION=""
 RUN set -eux; \
     mkdir -p /opt/phub-remote; \
     if [ -n "${PHUB_REMOTE_VERSION}" ]; then \
         version="${PHUB_REMOTE_VERSION#v}"; \
         base_root="https://github.com/kainotomo/ph-agent-hub/releases/download"; \
+        candidates=""; \
+        for candidate in "${PHUB_REMOTE_VERSION}" "v${version}" "${version}"; do \
+            case " ${candidates} " in *" ${candidate} "*) continue ;; esac; \
+            candidates="${candidates:+${candidates} }${candidate}"; \
+        done; \
+        tried=""; \
+        for candidate in ${candidates}; do \
+            tried="${tried:+${tried} and }'${candidate}'"; \
+        done; \
         chosen=""; \
-        for tag in "${PHUB_REMOTE_VERSION}" "v${version}" "${version}"; do \
+        for tag in ${candidates}; do \
             if curl -fsSL "${base_root}/${tag}/SHA256SUMS" -o /tmp/phub-remote-SHA256SUMS 2>/dev/null; then \
                 chosen="${tag}"; \
                 break; \
             fi; \
         done; \
         if [ -z "${chosen}" ]; then \
-            echo "ERROR: no phub-remote helper assets found for release '${PHUB_REMOTE_VERSION}' (tried '${PHUB_REMOTE_VERSION}', 'v${version}' and '${version}')." >&2; \
+            echo "ERROR: no phub-remote helper assets found for release '${PHUB_REMOTE_VERSION}' (tried ${tried})." >&2; \
             echo "Publish them with the Remote Helper Release workflow (gh workflow run remote-release.yml -f tag=${version}) or rebuild with PHUB_REMOTE_VERSION= to skip helper artifacts." >&2; \
             exit 1; \
         fi; \

@@ -77,6 +77,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`./build.sh` preflights the helper release before Docker, and no longer
+  reports the same tag twice (Issue #719)** — when the `phub-remote` helper
+  assets for the version being built were not published yet (a tag pushed
+  seconds before, with `Remote Helper Release` still running), `build.sh` only
+  found out inside the builder stage of `docker build`, after the `apt-get`
+  and `pip` layers, and the message suggested the workflow that was already
+  running. `build.sh` now probes `releases/download/<tag>/SHA256SUMS` for each
+  distinct tag form before the first `docker build` and exits non-zero in about
+  a second, naming the tags it tried and printing the `gh run list` check and
+  the exact `gh workflow run remote-release.yml --repo
+  kainotomo/ph-agent-hub -f tag=<version>` command. A non-404 answer (rate
+  limit, 5xx, no network) is a warning and the build continues — the in-image
+  lookup stays the authority — and the probe is skipped when
+  `PHUB_REMOTE_VERSION=` opts out of helper artifacts or when `curl` is not
+  installed. The backend Dockerfile deduplicates the candidate list the same
+  way, so a v-prefixed `PHUB_REMOTE_VERSION` (the `build.sh` default) no longer
+  downloads the same URL twice and no longer reports
+  `(tried 'v4.2.1', 'v4.2.1' and '4.2.1')`. Guardrail tests in
+  `backend/tests/test_release_path.py` execute the Dockerfile's dedupe
+  statements and drive the real `build.sh` with stub `curl`/`docker` binaries.
+
 - **Backend image no longer re-pushes apt-get and Playwright layers on every
   version bump (Issue #717)** — since Issue #697 the final build stage copied
   the version-dependent `phub-remote` helper artifacts first, right after

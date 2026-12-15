@@ -1,8 +1,8 @@
 # =============================================================================
 # PH Agent Hub — Document Generation Tool Factory
 # =============================================================================
-# Markdown → PDF (weasyprint), list-of-dicts → Excel (openpyxl),
-# CSV export. Output artifacts to MinIO/S3.
+# Markdown → PDF (weasyprint), markdown → .md (verbatim), list-of-dicts →
+# Excel (openpyxl), CSV export. Output artifacts to MinIO/S3.
 #
 # Dependencies: weasyprint, markdown, openpyxl (already installed)
 # =============================================================================
@@ -69,7 +69,7 @@ def build_document_generation_tools(
     Args:
         tool_config: Optional ``Tool.config`` JSON dict.  May include:
             - ``company_logo_url`` (str): URL of company logo for PDF header
-            - ``default_format`` (str): default output format ("pdf", "excel", "csv")
+            - ``default_format`` (str): default output format ("pdf", "excel", "csv", "markdown")
         tenant_id: The tenant ID for MinIO bucket resolution.
 
     Returns:
@@ -404,4 +404,62 @@ def build_document_generation_tools(
             logger.error("Failed to upload generated CSV: %s", exc)
             return {"error": f"Failed to store generated CSV: {str(exc)}"}
 
-    return [generate_pdf, generate_excel, generate_csv]
+    # ------------------------------------------------------------------
+    @tool
+    async def generate_markdown(markdown: str, filename: str = "document.md") -> dict:
+        """Store Markdown content as a downloadable ``.md`` file.
+
+        The content is stored byte-for-byte as UTF-8 — nothing is converted.
+        Use ``generate_pdf`` when the user wants a typeset document to read or
+        print; use this tool only when the user wants the raw Markdown source
+        to edit, paste into a repository, or download as plain text.
+
+        Args:
+            markdown: The Markdown content to store.
+            filename: Suggested download filename. ``.md`` is appended when
+                missing; characters other than letters, digits, spaces, ``_``,
+                ``-`` and ``.`` are removed.
+
+        Returns:
+            A dict with:
+            - ``url``: presigned download URL for the stored Markdown file
+            - ``filename``: suggested filename (always ends with ``.md``)
+            - ``size_bytes``: size of the stored file in bytes
+            - ``error``: error message if generation failed
+        """
+        if not markdown or not markdown.strip():
+            return {"error": "No markdown content provided to generate Markdown file"}
+
+        md_bytes = markdown.encode("utf-8")
+
+        # Upload to MinIO/S3
+        if not tenant_id:
+            return {"error": "Tenant ID not available for file storage"}
+
+        try:
+            bucket = _get_bucket(tenant_id)
+            file_id = str(uuid.uuid4())
+            key = f"generated/{file_id}.md"
+            url = await _upload_and_get_url(
+                bucket, key, md_bytes, "text/markdown; charset=utf-8"
+            )
+
+            safe_name = "".join(
+                c for c in (filename or "") if c.isalnum() or c in " _-."
+            )[:80].lstrip(". ")
+            if not safe_name:
+                safe_name = "document"
+            if not safe_name.lower().endswith(".md"):
+                safe_name += ".md"
+
+            logger.info("Generated Markdown: %s (%d bytes)", key, len(md_bytes))
+            return {
+                "url": url,
+                "filename": safe_name,
+                "size_bytes": len(md_bytes),
+            }
+        except Exception as exc:
+            logger.error("Failed to upload generated Markdown: %s", exc)
+            return {"error": f"Failed to store generated Markdown: {str(exc)}"}
+
+    return [generate_pdf, generate_excel, generate_csv, generate_markdown]

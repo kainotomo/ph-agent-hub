@@ -762,18 +762,24 @@ class TestDocumentGeneration:
     - ``generate_pdf`` — Markdown → PDF via weasyprint
     - ``generate_excel`` — list-of-dicts → Excel via openpyxl
     - ``generate_csv`` — list-of-dicts → CSV
+    - ``generate_markdown`` — Markdown → .md, stored verbatim
     - S3 upload integration
     """
 
     @pytest.fixture
     def tools(self):
-        """Build the three document generation tools with a tenant ID."""
+        """Build the four document generation tools with a tenant ID."""
         from src.tools.document_generation import build_document_generation_tools
-        pdf, excel, csv_tool = build_document_generation_tools(
+        pdf, excel, csv_tool, markdown_tool = build_document_generation_tools(
             {"company_logo_url": "https://example.com/logo.png"},
             tenant_id="test-tenant-123",
         )
-        return {"pdf": pdf, "excel": excel, "csv": csv_tool}
+        return {
+            "pdf": pdf,
+            "excel": excel,
+            "csv": csv_tool,
+            "markdown": markdown_tool,
+        }
 
     # ------------------------------------------------------------------
     # generate_pdf
@@ -1026,6 +1032,99 @@ class TestDocumentGeneration:
         with patch("src.tools.document_generation._upload_and_get_url",
                    AsyncMock(side_effect=Exception("S3 error"))):
             result = await tools["csv"](data=[{"x": 1}])
+
+        assert "error" in result
+
+    # ------------------------------------------------------------------
+    # generate_markdown
+    # ------------------------------------------------------------------
+
+    #: Markdown sample with front matter, a table and non-ASCII text.
+    MD_SAMPLE = (
+        "---\ntitle: Έκθεση\n---\n\n# Τίτλος\n\n"
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nx = 1\n```\n"
+    )
+
+    async def test_generate_markdown_success(self, tools):
+        """Markdown is stored and a presigned URL is returned."""
+        with _mock_s3_upload(url="https://fake.s3/md-url"):
+            result = await tools["markdown"](markdown="# Hello\nWorld")
+
+        assert "error" not in result, result.get("error")
+        assert result["url"] == "https://fake.s3/md-url"
+        assert result["filename"] == "document.md"
+        assert result["size_bytes"] == len(b"# Hello\nWorld")
+
+    async def test_generate_markdown_keeps_given_filename(self, tools):
+        """A filename that already ends in .md is left alone."""
+        with _mock_s3_upload():
+            result = await tools["markdown"](
+                markdown="# Hello", filename="release-notes.md",
+            )
+
+        assert "error" not in result, result.get("error")
+        assert result["filename"] == "release-notes.md"
+
+    async def test_generate_markdown_appends_md_suffix(self, tools):
+        """A filename without .md gets the suffix appended."""
+        with _mock_s3_upload():
+            result = await tools["markdown"](markdown="# Hello", filename="notes")
+
+        assert "error" not in result, result.get("error")
+        assert result["filename"] == "notes.md"
+
+    async def test_generate_markdown_filename_sanitization(self, tools):
+        """Unsafe characters are stripped and an empty name falls back."""
+        with _mock_s3_upload():
+            dirty = await tools["markdown"](
+                markdown="# Hello", filename="../../etc/passwd",
+            )
+            blank = await tools["markdown"](markdown="# Hello", filename="///")
+
+        assert "error" not in dirty, dirty.get("error")
+        assert "/" not in dirty["filename"]
+        assert ".." not in dirty["filename"]
+        assert dirty["filename"].endswith(".md")
+        assert blank["filename"] == "document.md"
+
+    async def test_generate_markdown_bytes_stored_verbatim(self, tools):
+        """Content is uploaded unchanged (UTF-8) as text/markdown."""
+        upload = AsyncMock()
+        with patch("src.storage.s3.ensure_bucket_exists", AsyncMock()), \
+             patch("src.storage.s3.upload_object", upload), \
+             patch("src.storage.s3.generate_presigned_url",
+                   AsyncMock(return_value="https://fake.s3/md-url")):
+            result = await tools["markdown"](markdown=self.MD_SAMPLE)
+
+        assert "error" not in result, result.get("error")
+        upload.assert_awaited_once()
+        bucket, key, data, content_type = upload.await_args.args
+        assert bucket.endswith("test-tenant-123")
+        assert key.startswith("generated/") and key.endswith(".md")
+        assert data == self.MD_SAMPLE.encode("utf-8")
+        assert content_type.startswith("text/markdown")
+        assert result["size_bytes"] == len(data)
+
+    async def test_generate_markdown_empty_markdown(self, tools):
+        """Empty or whitespace-only content returns error."""
+        assert "error" in await tools["markdown"](markdown="")
+        assert "error" in await tools["markdown"](markdown="   \n\t ")
+
+    async def test_generate_markdown_no_tenant_id(self):
+        """Without a tenant ID the upload is refused."""
+        from src.tools.document_generation import build_document_generation_tools
+        markdown_tool = build_document_generation_tools({})[3]
+
+        result = await markdown_tool(markdown="# Hello")
+
+        assert "error" in result
+        assert "Tenant ID" in result["error"]
+
+    async def test_generate_markdown_s3_failure(self, tools):
+        """When S3 upload fails, returns error."""
+        with patch("src.tools.document_generation._upload_and_get_url",
+                   AsyncMock(side_effect=Exception("S3 error"))):
+            result = await tools["markdown"](markdown="# Hello")
 
         assert "error" in result
 

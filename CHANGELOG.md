@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`generate_markdown` in the document_generation tool (Issue #715)** — the
+  `document_generation` factory (`backend/src/tools/document_generation.py`)
+  gains a fourth tool: `generate_markdown(markdown, filename="document.md")`
+  stores the Markdown content byte-for-byte as UTF-8 under
+  `generated/<uuid>.md` in the tenant bucket with content type
+  `text/markdown; charset=utf-8`, and returns the same
+  `url` / `filename` / `size_bytes` shape as the PDF, Excel and CSV tools
+  (presigned URL TTL 1 hour). The suggested filename is sanitised and gets
+  `.md` appended when missing; empty content, a missing tenant ID and a
+  storage failure each return an `error` dict instead of raising. The
+  docstring steers the model towards `generate_pdf` for a typeset document and
+  to `generate_markdown` only for the raw source. No enum, migration or admin
+  UI change is needed — the factory is built dynamically in
+  `backend/src/agents/runner.py` and the advertised capability list is derived
+  from the module's `@tool` docstrings. Tests in
+  `backend/tests/test_tools_code_docs.py`.
+
 - **GitHub repository delivery and preflight (Issue #712)** — the `github`
   tool gains `get_repo_access`, `create_branch`, `commit_files`, `create_tag`
   and `create_release`, all bound to the existing tenant/per-user PAT and

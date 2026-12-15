@@ -498,8 +498,17 @@ gh run watch --repo kainotomo/ph-agent-hub
 ./build.sh
 ```
 
-When neither tag form has assets, the backend image build stops with the tags
-it tried and the same dispatch command instead of a bare `curl` 404.
+`build.sh` checks that the helper assets exist **before** it starts Docker
+(Issue #719): it probes `releases/download/<tag>/SHA256SUMS` for each distinct
+tag form, once each, and when neither has assets it exits in about a second
+with the tags it tried, the `gh run list` command to see whether
+`Remote Helper Release` is still running and the same `gh workflow run`
+command — instead of a bare `curl` 404 a minute later, deep inside the builder
+stage. A non-404 answer (rate limit, 5xx, no network) is reported as a warning
+and the build continues, because the in-image lookup in `backend/Dockerfile`
+remains the authority; the preflight is skipped entirely when
+`PHUB_REMOTE_VERSION=` opts out of helper artifacts or when `curl` is not
+installed on the host.
 
 **Layer ordering (Issue #717).** The helper `COPY --from=builder /opt/phub-remote`
 is the *last* filesystem instruction of the final build stage, after `COPY . .`

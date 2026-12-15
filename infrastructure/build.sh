@@ -76,6 +76,65 @@ done
 PHUB_REMOTE_VERSION="${PHUB_REMOTE_VERSION-v${TAG#v}}"
 echo "Detected helper release: ${PHUB_REMOTE_VERSION:-none}"
 
+# Issue #719 — preflight the helper release BEFORE the first docker build.
+# Without it the missing-assets failure only surfaces inside the builder stage
+# of `docker build`, a minute of apt-get/pip output away from the actionable
+# message.  The probe is a hint, not the authority: backend/Dockerfile repeats
+# the same lookup inside the image build, so a release published between this
+# check and the build still succeeds and a host that cannot reach github.com
+# is only warned (see the 404 vs. other-status split below).
+#
+# Skipped when there is nothing to check: PHUB_REMOTE_VERSION= (the documented
+# no-artifacts opt-out) or a host without curl.
+if [[ -n "${PHUB_REMOTE_VERSION}" ]] && command -v curl >/dev/null 2>&1; then
+  helper_version="${PHUB_REMOTE_VERSION#v}"
+  # At most two distinct candidates, in the order the Dockerfile tries them:
+  # the tag as supplied, then the other tag form (v-prefixed / bare).
+  helper_candidates=""
+  for candidate in "${PHUB_REMOTE_VERSION}" "v${helper_version}" "${helper_version}"; do
+    case " ${helper_candidates} " in
+      *" ${candidate} "*) continue ;;
+    esac
+    helper_candidates="${helper_candidates:+${helper_candidates} }${candidate}"
+  done
+  helper_tried=""
+  for candidate in ${helper_candidates}; do
+    helper_tried="${helper_tried:+${helper_tried} and }'${candidate}'"
+  done
+  echo "Helper release candidates: ${helper_tried}"
+
+  helper_found=""
+  helper_unconfirmed=""
+  for candidate in ${helper_candidates}; do
+    # Probe the HTTP status instead of curl's exit status: a 403 rate limit or
+    # a 5xx says nothing about whether the assets are published, and must not
+    # be reported as "not published".
+    helper_status="$(curl -sS -o /dev/null -w '%{http_code}' \
+      --connect-timeout 5 --max-time 10 \
+      "https://github.com/kainotomo/ph-agent-hub/releases/download/${candidate}/SHA256SUMS" \
+      2>/dev/null || true)"
+    case "${helper_status:-000}" in
+      200) helper_found="${candidate}"; break ;;
+      404) : ;;
+      *) helper_unconfirmed="${helper_unconfirmed:+${helper_unconfirmed}, }${candidate} (HTTP ${helper_status:-000})" ;;
+    esac
+  done
+
+  if [[ -n "${helper_found}" ]]; then
+    echo "Helper release assets found: ${helper_found}"
+  elif [[ -n "${helper_unconfirmed}" ]]; then
+    echo "WARNING: could not confirm the phub-remote helper assets for '${PHUB_REMOTE_VERSION}' (${helper_unconfirmed})." >&2
+    echo "WARNING: continuing — the Docker build will download them and fail if they are really missing." >&2
+  else
+    echo "ERROR: no phub-remote helper assets found for release '${PHUB_REMOTE_VERSION}' (tried ${helper_tried})." >&2
+    echo "The Remote Helper Release workflow may still be running after the tag push." >&2
+    echo "Check: gh run list --repo kainotomo/ph-agent-hub --workflow remote-release.yml" >&2
+    echo "Or publish them: gh workflow run remote-release.yml --repo kainotomo/ph-agent-hub -f tag=${helper_version}" >&2
+    echo "Or rebuild without helper artifacts: PHUB_REMOTE_VERSION= ./build.sh" >&2
+    exit 1
+  fi
+fi
+
 # ── Build backend ──────────────────────────────────────────────────────────
 echo "========================================"
 echo " Building backend: ${BACKEND_IMAGE}:${TAG}"

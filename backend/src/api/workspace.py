@@ -737,6 +737,18 @@ class WorkspaceFileReadResponse(BaseModel):
     size: int = 0
 
 
+class WorkspaceFileSearchMatchResponse(BaseModel):
+    path: str
+    type: Literal["file", "directory"]
+
+
+class WorkspaceFileSearchResponse(BaseModel):
+    matches: list[WorkspaceFileSearchMatchResponse] = Field(default_factory=list)
+    truncated: bool = False
+    incomplete: bool = False
+    limit: int
+
+
 async def _session_workspace(
     db: AsyncSession, user: UserORM, session_id: str
 ) -> tuple[WorkspaceConnection, WorkspaceConnectionCredential, str]:
@@ -999,4 +1011,58 @@ async def read_session_file_bytes(
             "Content-Security-Policy": "sandbox",
             "Cache-Control": "no-store",
         },
+    )
+
+
+@router.get(
+    "/sessions/{session_id}/files/search",
+    response_model=WorkspaceFileSearchResponse,
+)
+@limiter.limit(settings.WORKSPACE_FILES_RATE_LIMIT)
+async def search_session_files(
+    session_id: str,
+    request: Request,
+    q: str = "",
+    include_hidden: bool = False,
+    respect_gitignore: bool = True,
+    exclude: list[str] | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """Search entries inside the session workspace root by name or path.
+
+    A query with ``/`` matches workspace-relative paths, one without matches
+    entry names; both are case-insensitive substrings.  The walk applies the
+    repeated ``exclude`` rules (newest first as the client sends them; order
+    does not change matching) and, unless ``respect_gitignore=false``, the
+    ignore files.  Results are flat workspace-relative paths with
+    ``type: file|directory``; ancestor directories are left for the client to
+    derive.  ``truncated`` and ``incomplete`` are separate honesty flags, and
+    ``limit`` is the applied result cap.
+    """
+
+    connection, credential, root = await _session_workspace(
+        db, current_user, session_id
+    )
+    result = await _run_file_operation(
+        db,
+        connection,
+        lambda: workspace_files.search_files(
+            connection=connection,
+            credential=credential,
+            root_path=root,
+            query=q,
+            include_hidden=include_hidden,
+            respect_gitignore=respect_gitignore,
+            exclude=exclude or (),
+        ),
+    )
+    return WorkspaceFileSearchResponse(
+        matches=[
+            WorkspaceFileSearchMatchResponse(path=match.path, type=match.type)
+            for match in result.matches
+        ],
+        truncated=result.truncated,
+        incomplete=result.incomplete,
+        limit=result.limit,
     )

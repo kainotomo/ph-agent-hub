@@ -20,7 +20,7 @@ import {
   subscribeWorkspaceTabs,
   tabIdentityParams,
 } from "./registry";
-import { tabInstanceId } from "./paramsKey";
+import { paramsKey, tabInstanceId } from "./paramsKey";
 import type {
   WorkspaceRailSnapshot,
   WorkspaceTabInstance,
@@ -118,10 +118,29 @@ function createStore(sessionId: string): SessionRailStore {
     const id = tabInstanceId(kind, tabIdentityParams(kind, params));
     const existing = tabs.find((tab) => tab.id === id);
     if (existing) {
-      // Same (kind, params) => focus, never duplicate.
+      // Same (kind, params) => focus, never duplicate.  New params are merged
+      // into the live tab (Issue #736: line/navigation revisions delivered to
+      // an already-open preview), while omitted params keep their old value so
+      // opening Files with `{}` never clears its expanded directories.
+      const merged = { ...existing.params, ...params };
+      const paramsChanged =
+        paramsKey(merged) !== paramsKey(existing.params);
+      let changed = false;
+      if (paramsChanged) {
+        const title = existing.titlePinned
+          ? existing.title
+          : safeTabTitle(definition, merged);
+        tabs = tabs.map((tab) =>
+          tab.id === id ? { ...tab, params: merged, title } : tab,
+        );
+        changed = true;
+      }
       if (activeTabId !== id || !expanded) {
         activeTabId = id;
         expanded = true;
+        changed = true;
+      }
+      if (changed) {
         persist();
         emit();
       }
@@ -132,7 +151,7 @@ function createStore(sessionId: string): SessionRailStore {
       id,
       kind,
       params: { ...params },
-      title: safeTabTitle(definition),
+      title: safeTabTitle(definition, params),
       titlePinned: false,
     };
     tabs = [...tabs, tab];
@@ -184,7 +203,7 @@ function createStore(sessionId: string): SessionRailStore {
     const title = current.titlePinned
       ? current.title
       : definition
-        ? safeTabTitle(definition)
+        ? safeTabTitle(definition, params)
         : current.title;
 
     const nextTabs = tabs.slice();
@@ -212,7 +231,9 @@ function createStore(sessionId: string): SessionRailStore {
       ? { ...current, title: trimmed, titlePinned: true }
       : {
           ...current,
-          title: definition ? safeTabTitle(definition) : current.title,
+          title: definition
+            ? safeTabTitle(definition, current.params)
+            : current.title,
           titlePinned: false,
         };
     if (next.title === current.title && next.titlePinned === current.titlePinned) {

@@ -27,6 +27,9 @@ export const filesTabDefinition: WorkspaceTabDefinition<FilesTabParams> = {
     const identity = { ...params };
     delete identity.expanded;
     delete identity.showHidden;
+    // Issue #736 — the preview's directory hand-off opens the same Files tab
+    // at a folder; the path is view state, not a new tab identity.
+    delete identity.path;
     return identity;
   },
   render: () => createElement(FilesTab),

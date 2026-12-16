@@ -2,7 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { ProcessSteps } from "./ProcessSteps";
+import { ProcessSteps, toolCallFileReference } from "./ProcessSteps";
+import { registerWorkspaceTab } from "../../workspace/rail/registry";
+import { getSessionRailStore } from "../../workspace/rail/store";
 
 // --- Mock module --------------------------------------------------------
 // vi.mock is hoisted, so we use vi.hoisted for the shared state.
@@ -523,5 +525,76 @@ describe("ProcessSteps — guest mode (Issue #622)", () => {
     expect(getMessageStep).not.toHaveBeenCalled();
     // The summary/fallback text is still shown without the fetch.
     expect(screen.getAllByText("Guest preview").length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #736 — a tool call's file path opens the workspace preview
+// ---------------------------------------------------------------------------
+
+describe("ProcessSteps — tool-call file references (Issue #736)", () => {
+  it.each([
+    [{ path: "src/app.ts", line: 7 }, { path: "src/app.ts", line: 7 }],
+    [{ file_path: "src/app.ts", start_line: 7 }, { path: "src/app.ts", line: 7 }],
+    [{ filePath: "src/app.ts", offset: 3 }, { path: "src/app.ts", line: 3 }],
+    [{ path: "src/app.ts" }, { path: "src/app.ts", line: null }],
+    [{ path: "/src/app.ts", line: 0 }, { path: "/src/app.ts", line: null }],
+    [{ query: "src/app.ts" }, null],
+    [{ path: 42 }, null],
+    [undefined, null],
+  ])("recognises %j as %j", (args, expected) => {
+    expect(
+      toolCallFileReference(args as Record<string, unknown> | undefined),
+    ).toEqual(expected);
+  });
+
+  it("renders an accessible file link that opens the preview at its line and keeps the JSON args", async () => {
+    const user = userEvent.setup();
+    const unregister = registerWorkspaceTab({
+      id: "@test/process-preview",
+      kind: "preview",
+      title: () => "Preview",
+      icon: null,
+      guide: { order: 0, description: "test preview" },
+      render: () => null,
+    });
+    const sessionId = "process-file-link-session";
+    try {
+      const steps = [
+        {
+          kind: "tool_call" as const,
+          key: "tool_call:0",
+          index: 0,
+          name: "read_file",
+          args: { path: "src/app.ts", line: 7 },
+        },
+      ];
+      renderProcessSteps({ steps, sessionId });
+
+      await user.click(screen.getByRole("button"));
+      await user.click(screen.getByTestId("step-row-tool_call"));
+      const link = await screen.findByTestId("process-file-link");
+      expect(link).toHaveTextContent("src/app.ts:7");
+      expect(link.tagName).toBe("BUTTON");
+      expect(link).toHaveAccessibleName(/src\/app\.ts:7/);
+      // The JSON args display is still rendered.
+      expect(screen.getByText(/"path": "src\/app\.ts"/)).toBeInTheDocument();
+      expect(screen.getByText(/"line": 7/)).toBeInTheDocument();
+
+      await user.click(link);
+      const store = getSessionRailStore(sessionId);
+      const tabs = store
+        .getSnapshot()
+        .tabs.filter((tab) => tab.kind === "preview");
+      expect(tabs).toHaveLength(1);
+      expect(tabs[0].params).toMatchObject({
+        path: "src/app.ts",
+        line: 7,
+      });
+      expect(typeof tabs[0].params.nav).toBe("number");
+    } finally {
+      unregister();
+      localStorage.clear();
+    }
   });
 });

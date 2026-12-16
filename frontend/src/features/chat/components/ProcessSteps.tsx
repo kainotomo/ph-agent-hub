@@ -55,6 +55,85 @@ import { getMessageStep } from "../services/chat";
 import { useQuery } from "@tanstack/react-query";
 import { extractDiffBlock } from "../utils/diff";
 import { WorkspaceDiff } from "./WorkspaceDiff";
+import { openWorkspacePreview } from "../../workspace/preview/navigation";
+
+// ---------------------------------------------------------------------------
+// Internal: tool-call file references (Issue #736)
+// ---------------------------------------------------------------------------
+
+interface ToolFileReference {
+  path: string;
+  line: number | null;
+}
+
+/** The line a tool call points at, when it is a positive integer. */
+function toolCallLine(args: Record<string, unknown>): number | null {
+  for (const key of ["line", "start_line", "offset"]) {
+    const value = args[key];
+    if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * The file a tool call targets, from the argument names the built-in tools
+ * use.  The workspace preview opens the path and, when present, the line.
+ */
+export function toolCallFileReference(
+  args: Record<string, unknown> | undefined,
+): ToolFileReference | null {
+  if (!args || typeof args !== "object") return null;
+  for (const key of ["path", "file_path", "filePath"]) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) {
+      return { path: value, line: toolCallLine(args) };
+    }
+  }
+  return null;
+}
+
+function ToolFileLink({
+  reference,
+  sessionId,
+}: {
+  reference: ToolFileReference;
+  sessionId: string;
+}) {
+  const label = `${reference.path}${
+    reference.line === null ? "" : `:${reference.line}`
+  }`;
+  return (
+    <button
+      type="button"
+      data-testid="process-file-link"
+      title={`Open ${label} in the workspace preview`}
+      onClick={() =>
+        openWorkspacePreview(sessionId, reference.path, reference.line)
+      }
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 4,
+        marginBottom: 4,
+        padding: 0,
+        border: "none",
+        background: "transparent",
+        color: "#1677ff",
+        cursor: "pointer",
+        fontFamily: "inherit",
+        fontSize: 12,
+        textAlign: "left",
+        maxWidth: "100%",
+        overflowWrap: "anywhere",
+      }}
+    >
+      <FileTextOutlined style={{ fontSize: 12 }} />
+      <span>{label}</span>
+    </button>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Internal: StepRow (lazy-fetch)
@@ -77,6 +156,9 @@ function StepRow({
 }) {
   const [open, setOpen] = useState(false);
   const toggle = () => setOpen((v) => !v);
+
+  const fileReference =
+    step.kind === "tool_call" ? toolCallFileReference(step.args) : null;
 
   // Headers always show summary preview from the compact content.
 
@@ -269,20 +351,28 @@ function StepRow({
                 </div>
               )}
               {step.kind === "tool_call" && (
-                <pre
-                  style={{
-                    fontSize: 12,
-                    margin: 0,
-                    maxHeight: 200,
-                    overflow: "auto",
-                    whiteSpace: "pre-wrap",
-                    color: "#333",
-                  }}
-                >
-                  {step.args
-                    ? JSON.stringify(step.args, null, 2)
-                    : "(no arguments)"}
-                </pre>
+                <>
+                  {fileReference && sessionId && (
+                    <ToolFileLink
+                      reference={fileReference}
+                      sessionId={sessionId}
+                    />
+                  )}
+                  <pre
+                    style={{
+                      fontSize: 12,
+                      margin: 0,
+                      maxHeight: 200,
+                      overflow: "auto",
+                      whiteSpace: "pre-wrap",
+                      color: "#333",
+                    }}
+                  >
+                    {step.args
+                      ? JSON.stringify(step.args, null, 2)
+                      : "(no arguments)"}
+                  </pre>
+                </>
               )}
               {step.kind === "tool_result" && (
                 <div
@@ -344,7 +434,13 @@ function StepRow({
 // inherited/omitted tool chips, and the child's nested timeline.
 // ---------------------------------------------------------------------------
 
-function SubagentRow({ step }: { step: ProcessStep }) {
+function SubagentRow({
+  step,
+  sessionId,
+}: {
+  step: ProcessStep;
+  sessionId: string;
+}) {
   const [open, setOpen] = useState(false);
   const sub = step.subagent;
   if (!sub) return null;
@@ -484,7 +580,7 @@ function SubagentRow({ step }: { step: ProcessStep }) {
                   <StepRow
                     key={row.step.key}
                     step={row.step}
-                    sessionId=""
+                    sessionId={sessionId}
                     messageId=""
                     nested
                   />
@@ -497,7 +593,7 @@ function SubagentRow({ step }: { step: ProcessStep }) {
                     <StepRow
                       key={s.key}
                       step={s}
-                      sessionId=""
+                      sessionId={sessionId}
                       messageId=""
                       nested
                     />
@@ -579,7 +675,13 @@ export function ProcessSteps({
             if (row.type === "step") {
               // Delegated sub-agent results render as their own nested fold.
               if (row.step.kind === "tool_result" && row.step.subagent) {
-                return <SubagentRow key={row.step.key} step={row.step} />;
+                return (
+                  <SubagentRow
+                    key={row.step.key}
+                    step={row.step}
+                    sessionId={sessionId}
+                  />
+                );
               }
               return (
                 <StepRow
@@ -608,7 +710,11 @@ export function ProcessSteps({
                 )}
                 {batch.steps.map((s) =>
                   s.kind === "tool_result" && s.subagent ? (
-                    <SubagentRow key={s.key} step={s} />
+                    <SubagentRow
+                      key={s.key}
+                      step={s}
+                      sessionId={sessionId}
+                    />
                   ) : (
                     <StepRow
                       key={s.key}

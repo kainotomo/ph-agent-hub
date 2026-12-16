@@ -10,7 +10,11 @@
 //   Issue #738  terminal   — SSH PTY terminal
 //
 // WorkspaceRail imports this module for its side effects, so a new tab never
-// needs an edit to the shell.  Nothing registers yet in #732.
+// needs an edit to the shell.
+//
+// #734 files — registered below; #735/#736/#738 add their imports here.
 // =============================================================================
+
+import "../files";
 
 export {};

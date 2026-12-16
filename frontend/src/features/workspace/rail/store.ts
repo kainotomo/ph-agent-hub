@@ -18,6 +18,7 @@ import {
   getWorkspaceTabByKind,
   safeTabTitle,
   subscribeWorkspaceTabs,
+  tabIdentityParams,
 } from "./registry";
 import { tabInstanceId } from "./paramsKey";
 import type {
@@ -114,7 +115,7 @@ function createStore(sessionId: string): SessionRailStore {
     const definition = getWorkspaceTabByKind(kind);
     if (!definition) return null;
 
-    const id = tabInstanceId(kind, params);
+    const id = tabInstanceId(kind, tabIdentityParams(kind, params));
     const existing = tabs.find((tab) => tab.id === id);
     if (existing) {
       // Same (kind, params) => focus, never duplicate.
@@ -161,7 +162,10 @@ function createStore(sessionId: string): SessionRailStore {
     if (index === -1) return;
     const current = tabs[index];
     const params = { ...current.params, ...patch };
-    const nextId = tabInstanceId(current.kind, params);
+    const nextId = tabInstanceId(
+      current.kind,
+      tabIdentityParams(current.kind, params),
+    );
 
     if (nextId !== current.id) {
       const existing = tabs.find((tab) => tab.id === nextId);

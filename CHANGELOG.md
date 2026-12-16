@@ -11,6 +11,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspace right rail: Files tab (Issue #734)** — a session bound to a
+  remote workspace now has a **Files** tab in the right rail: a lazy tree
+  rooted at that session's workspace root (never above it), listing one
+  directory level per expansion through the #733 API and re-listing on reload
+  — no file watching, no polling.  The tab header names the workspace root and
+  reserves the search slot for #735; it also carries the reload control and an
+  eye toggle (`aria-pressed`) for hidden entries.  Dotfiles come from an
+  `include_hidden=true` listing filtered in the client, so toggling needs no
+  request and an **all-hidden** directory can say so; an **empty** directory
+  says that, a capped listing draws its truncation marker while keeping the
+  entries it got, and every failure is one visible line under its directory
+  (`not_found` / `outside_workspace` / `not_directory` / other #733 codes get
+  per-code wording that still names the code, anything else falls back to the
+  transport message; connection-disabled / host-unreachable lines carry a
+  Retry that re-lists the root).  Directories toggle on click and
+  Enter/Space, files open a `kind: "preview"` tab through the shell's
+  `openTab` hook (registered now; a no-op until #736 registers the preview
+  tab), `other` entries are greyed and non-clickable, and the tree supports
+  arrow-key row navigation with the current row marked `aria-current`.
+  Expanded levels and the hidden toggle persist in the tab's params, while
+  the current row and scroll position live in not-persisted tab state across
+  tab switches and rail collapse; a page reload restores the tab and
+  re-lists the visible levels.  To keep view-state params from changing tab
+  identity, `WorkspaceTabDefinition` gained an optional `identityParams`
+  mapping (#732 behaviour unchanged otherwise), and tab bodies can read
+  session facts and `openTab` through the new `useWorkspaceSession()` context.
+  The frontend API client gained typed `listSessionFiles`,
+  `statSessionFile`, `readSessionFile` and `readSessionFileBytes` functions,
+  with `ApiError` now carrying the server's named `code` (and parsed body) so
+  path failures can be worded per code.  Tests:
+  `frontend/src/features/workspace/files/FilesTab.test.tsx` (lazy request
+  counts, nested named errors, hidden toggle, in-place reload, truncation,
+  empty / all-hidden lines, persistence, rail gating, keyboard, preview hook).
+  No backend change, no migration, no version bump (epic #731 defers 4.4.0
+  to #739).
 - **Session workspace file API (Issue #733)** — four read-only HTTP routes let
   the browser list, stat and read files inside **one session's** workspace
   root, over the hub's own verified SSH/SFTP path (`workspace_ssh`, pinned host

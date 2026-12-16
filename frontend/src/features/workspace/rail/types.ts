@@ -6,6 +6,24 @@ import type { ReactNode } from "react";
 
 export type WorkspaceTabParams = Record<string, unknown>;
 
+/**
+ * Session facts a tab body can read through `useWorkspaceSession()`.  The
+ * shell owns these; a tab never has to receive them as its own params.
+ */
+export interface WorkspaceSessionInfo {
+  sessionId: string;
+  connectionId: string;
+  connectionName: string | null;
+  /** The session folder relative to the connection root (`null` = root). */
+  workspacePath: string | null;
+  /**
+   * Open (or focus) a tab in this session's rail.  Returns the tab id, or
+   * `null` when no definition is registered for `kind` — callers that open a
+   * future tab kind (e.g. preview, #736) may call this safely before it exists.
+   */
+  openTab: (kind: string, params?: WorkspaceTabParams) => string | null;
+}
+
 export interface WorkspaceTabGuide {
   /** Start-page order; lower comes first. */
   order: number;
@@ -44,6 +62,14 @@ export interface WorkspaceTabDefinition<
   guide?: WorkspaceTabGuide;
   render: (params: P, tab: WorkspaceTabHandle<P>) => ReactNode;
   keepMounted?: boolean;
+  /**
+   * Params that identify a tab instance.  Defaults to the full params object
+   * (#732 behaviour).  A definition whose params also carry persisted view
+   * state (e.g. the Files tab's expanded directories) returns only the fields
+   * that name the tab, so changing that view state never mints a second tab
+   * or remounts the body.
+   */
+  identityParams?: (params: P) => WorkspaceTabParams;
 }
 
 /** A definition once registered — its param type is erased. */

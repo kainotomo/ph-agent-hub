@@ -13,12 +13,15 @@ export {
   getWorkspaceTabByKind,
   subscribeWorkspaceTabs,
   safeTabTitle,
+  tabIdentityParams,
 } from "./registry";
 export {
   useSessionRail,
   useRegisteredTabs,
   useWorkspaceTab,
+  useWorkspaceSession,
   WorkspaceTabContext,
+  WorkspaceSessionContext,
   type SessionRail,
 } from "./useWorkspaceRail";
 export {
@@ -56,6 +59,7 @@ export type {
   WorkspaceTabHandle,
   WorkspaceTabInstance,
   WorkspaceTabParams,
+  WorkspaceSessionInfo,
   WorkspaceRailSnapshot,
   RegisteredWorkspaceTab,
   PersistedRailLayout,

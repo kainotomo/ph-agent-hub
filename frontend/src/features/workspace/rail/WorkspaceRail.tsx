@@ -119,6 +119,7 @@ export function WorkspaceRail({
         <WorkspaceRailPanel
           snapshot={snapshot}
           actions={actions}
+          sessionId={sessionId}
           connectionId={workspaceConnectionId}
           connectionName={workspaceName}
           workspacePath={workspacePath}

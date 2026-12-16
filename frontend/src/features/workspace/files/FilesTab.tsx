@@ -49,7 +49,7 @@ import {
   type SessionFileListing,
   type SessionFileSearchResult,
 } from "../../../services/workspaces";
-import { getWorkspaceTabByKind } from "../rail/registry";
+import { openWorkspacePreview } from "../preview/navigation";
 import { useWorkspaceSession, useWorkspaceTab } from "../rail/useWorkspaceRail";
 import {
   describeFileFailure,
@@ -57,8 +57,10 @@ import {
   type FileFailure,
 } from "./fileErrors";
 import {
+  ancestorsOf,
   expandedDescendants,
   joinRelative,
+  normaliseRelativePath,
   readExpandedParams,
   visibleExpandedPaths,
 } from "./paths";
@@ -112,9 +114,25 @@ export function FilesTab() {
   const tab = useWorkspaceTab<FilesTabParams>();
   const session = useWorkspaceSession();
 
-  const [expanded, setExpanded] = useState<string[]>(() =>
-    readExpandedParams(tab.params.expanded),
-  );
+  // Issue #736 — the preview hands a directory address to the Files tab
+  // through `params.path`.  It is view state (not identity): expand its
+  // ancestor chain (and the folder itself), list the needed levels, then mark
+  // and scroll to that row.  A malformed or absolute path is ignored.
+  const requestedPath =
+    typeof tab.params.path === "string"
+      ? normaliseRelativePath(tab.params.path)
+      : null;
+  const initialExpandedState = (() => {
+    const base = readExpandedParams(tab.params.expanded);
+    if (!requestedPath) return base;
+    const chain = [...ancestorsOf(requestedPath), requestedPath];
+    const next = base.slice();
+    for (const item of chain) {
+      if (!next.includes(item)) next.push(item);
+    }
+    return next;
+  })();
+  const [expanded, setExpanded] = useState<string[]>(initialExpandedState);
   const [listings, setListings] = useState<Record<string, ListingState>>({});
   // The search field's text and whether the field is expanded live in the
   // tab's in-memory state (kept across tab switches and rail collapse, never
@@ -138,7 +156,9 @@ export function FilesTab() {
   );
   const [backendRuleError, setBackendRuleError] = useState<string | null>(null);
   const initialCurrentPath =
-    typeof tab.state.currentPath === "string" ? tab.state.currentPath : null;
+    typeof tab.state.currentPath === "string"
+      ? tab.state.currentPath
+      : requestedPath;
   const [currentPath, setCurrentPath] = useState<string | null>(
     initialCurrentPath,
   );
@@ -154,6 +174,9 @@ export function FilesTab() {
   const searchAbort = useRef<AbortController | null>(null);
   const latestRequest = useRef<Record<string, number>>({});
   const initialExpanded = useRef(expanded);
+  const initialRequestedPath = useRef(requestedPath);
+  const lastHandledPath = useRef(requestedPath);
+  const pendingScrollPath = useRef<string | null>(requestedPath);
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const rulesOpenRef = useRef(rulesOpen);
@@ -283,7 +306,48 @@ export function FilesTab() {
     for (const path of visibleExpandedPaths(initialExpanded.current)) {
       fetchDirectory(path);
     }
+    if (initialRequestedPath.current) {
+      // Persist the chain the directory hand-off opened, so a reload keeps it.
+      tabRef.current.setParams({ expanded: initialExpanded.current });
+    }
   }, [fetchDirectory]);
+
+  // A later `path` param (an existing Files tab focused by the preview's
+  // directory hand-off) expands/lists only the levels it newly needs, marks
+  // the target row and scrolls it into view once drawn.
+  useEffect(() => {
+    if (requestedPath === lastHandledPath.current) return;
+    lastHandledPath.current = requestedPath;
+    if (!requestedPath) return;
+    const chain = [...ancestorsOf(requestedPath), requestedPath];
+    const next = expanded.slice();
+    const added: string[] = [];
+    for (const item of chain) {
+      if (!next.includes(item)) {
+        next.push(item);
+        added.push(item);
+      }
+    }
+    if (added.length > 0) {
+      setExpanded(next);
+      tab.setParams({ expanded: next });
+      for (const item of added) fetchDirectory(item);
+    }
+    setCurrentPath(requestedPath);
+    pendingScrollPath.current = requestedPath;
+  }, [requestedPath, expanded, fetchDirectory, tab]);
+
+  // Bring the folder the preview handed over into view after its row exists.
+  useEffect(() => {
+    const target = pendingScrollPath.current;
+    if (!target) return;
+    const row = rowRefs.current.get(target);
+    if (!row) return;
+    pendingScrollPath.current = null;
+    if (typeof row.scrollIntoView === "function") {
+      row.scrollIntoView({ block: "nearest" });
+    }
+  }, [listings, expanded, currentPath, showHidden]);
 
   const toggleDirectory = useCallback(
     (path: string) => {
@@ -324,12 +388,12 @@ export function FilesTab() {
 
   const openPreview = useCallback(
     (path: string) => {
-      // The preview tab is Issue #736.  Until it registers, opening a file is
-      // a deliberate no-op, never a crash.
-      if (!getWorkspaceTabByKind("preview")) return;
-      session.openTab("preview", { path });
+      // The shared helper bumps the preview navigation revision so the same
+      // file opened again is still delivered to its existing tab.  When no
+      // preview tab is registered the shell's openTab is a deliberate no-op.
+      openWorkspacePreview(session.sessionId, path);
     },
-    [session],
+    [session.sessionId],
   );
 
   // Keep the search text and expansion flag in live tab state (never params).

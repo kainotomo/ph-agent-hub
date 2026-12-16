@@ -71,10 +71,20 @@ export default defineConfig({
             id.includes("node_modules/@ant-design/")
           )
             return "vendor-antd";
+          // Issue #736 — react-syntax-highlighter is lazy-imported by the
+          // chat and the preview through its Prism entry (not the root barrel
+          // with the async variants, whose dynamic imports would drag the
+          // preload helper into this chunk).  Group the package and refractor
+          // into one on-demand chunk; the entry never imports it.
+          if (
+            id.includes("node_modules/react-syntax-highlighter/") ||
+            id.includes("node_modules/refractor/") ||
+            id.includes("node_modules/prismjs/")
+          )
+            return "vendor-syntax";
           if (
             id.includes("node_modules/react-markdown/") ||
-            id.includes("node_modules/remark-gfm/") ||
-            id.includes("node_modules/react-syntax-highlighter/")
+            id.includes("node_modules/remark-gfm/")
           )
             return "vendor-markdown";
           if (

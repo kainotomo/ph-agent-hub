@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { WorkspaceRail } from "../rail/WorkspaceRail";
 import { registerWorkspaceTab } from "../rail/registry";
+import { unregisterPreviewTab } from "../preview";
 import { getSessionRailStore } from "../rail/store";
 import type { WorkspaceTabDefinition } from "../rail/types";
 import type {
@@ -129,7 +130,7 @@ function registerPreviewTab() {
     kind: "preview",
     title: () => "Preview",
     icon: <FileOutlined />,
-    guide: { order: 20, description: "Read a file without editing it" },
+    guide: { order: 19, description: "Read a file without editing it" },
     render: (params) => (
       <div data-testid="preview-body">{String(params.path ?? "")}</div>
     ),
@@ -173,6 +174,18 @@ beforeEach(() => {
   });
   workspaceMocks.statSessionFile.mockReset();
   workspaceMocks.readSessionFile.mockReset();
+  // The real Preview tab (#736) can now open when a file row is clicked; a
+  // safe empty page keeps these Files-tab tests from tripping over it.
+  workspaceMocks.readSessionFile.mockResolvedValue({
+    path: "",
+    offset: 1,
+    text: "",
+    lines: 0,
+    eof: true,
+    version: "v1",
+    total_lines: 0,
+    size: 0,
+  });
   workspaceMocks.readSessionFileBytes.mockReset();
 });
 
@@ -654,19 +667,26 @@ describe("FilesTab — keyboard and preview hook", () => {
   });
 
   it("no-ops gracefully when no preview tab is registered", async () => {
-    const user = userEvent.setup();
-    const sessionId = newSessionId();
-    useListings({ "": listing("", [file("README.md")]) });
-    const store = openFilesTab(sessionId);
-    renderRail(sessionId);
+    // Issue #736 registers the real Preview tab, so this Files-tab guard is
+    // pinned by temporarily removing that definition (restored afterwards).
+    const restorePreview = unregisterPreviewTab();
+    try {
+      const user = userEvent.setup();
+      const sessionId = newSessionId();
+      useListings({ "": listing("", [file("README.md")]) });
+      const store = openFilesTab(sessionId);
+      renderRail(sessionId);
 
-    const row = await screen.findByTestId("workspace-files-row-README.md");
-    await user.click(row);
+      const row = await screen.findByTestId("workspace-files-row-README.md");
+      await user.click(row);
 
-    expect(
-      store.getSnapshot().tabs.filter((tab) => tab.kind === "preview"),
-    ).toHaveLength(0);
-    expect(screen.getByTestId("workspace-files-tree")).toBeInTheDocument();
-    expect(row).toHaveAttribute("aria-current", "true");
+      expect(
+        store.getSnapshot().tabs.filter((tab) => tab.kind === "preview"),
+      ).toHaveLength(0);
+      expect(screen.getByTestId("workspace-files-tree")).toBeInTheDocument();
+      expect(row).toHaveAttribute("aria-current", "true");
+    } finally {
+      restorePreview();
+    }
   });
 });

@@ -11,6 +11,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspace right rail: file preview tab (code, Markdown, text, image, PDF)
+  (Issue #736)** — a session bound to a remote workspace now has a read-only
+  **Preview** tab (kind `preview`, id `@phub/preview`, guide order 20,
+  `keepMounted`) whose title is the opened file's basename; the workspace
+  relative `path` is the only tab identity, so the same file opened twice
+  (with or without a line) focuses the existing tab while two files with one
+  basename in different directories are two tabs.  Renderers are chosen by
+  suffix case-insensitively: `.md`/`.markdown` use `react-markdown` +
+  `remark-gfm` with a leading YAML frontmatter block rendered above the body
+  as a key/value list (string values resolved; lists/mappings keep authored
+  YAML), invalid YAML or a non-mapping block shown verbatim, and an
+  unterminated block left as Markdown — the new `yaml` dependency is
+  lazy-loaded only when frontmatter exists; known code suffixes use
+  `react-syntax-highlighter` with line numbers, a language label (for example
+  TypeScript/Python/YAML) and a copy control that copies the source **without**
+  line numbers; `.txt` and unknown suffixes are plain text with the same font
+  size/line height as code; images (`.png .jpg .jpeg .gif .webp .bmp .ico
+  .svg`) render through `GET …/files/bytes` and Blob URLs in an `<img>` (SVG
+  is never injected as markup/object/iframe, so its scripts cannot execute),
+  fit width by default with zoom and drag-pan when scaled content overflows;
+  `.pdf` reads the same bytes endpoint and is shown in the browser's native
+  PDF viewer in an iframe over the Blob URL — paged, selectable text and the
+  browser's zoom come from the viewer, and the toolbar zoom scales the
+  embedded viewer (a lazy `pdfjs-dist` renderer was considered but not added
+  for this issue, so no pdfjs package is bundled); a known binary suffix
+  with no renderer (`.zip`, `.exe`, archives, media, Office documents, fonts,
+  `.sqlite`, …) shows the file-type icon and `Unsupported preview` **without
+  any read/stat/bytes request**.  Text-compatible sources offer **Plain
+  text** alongside their default renderer (`.md` Markdown/Plain text, code
+  Code/Plain text, `.svg` Image/Plain text); binary images and PDF offer only
+  their renderer, and a single renderer shows no picker.  The choice is
+  remembered per tab in the tab's live state.
+  Text sources are **paged** through `GET …/files/read`: page 1 on mount,
+  incremental accumulation of the prefix, a **Load more** control while not
+  `eof`, and scrolling near the bottom requests the next page until `eof`; a
+  newer `version` on a page past the first restarts from page 1 instead of
+  mixing versions.  Images/PDF are complete bytes under the server cap
+  (`too_large` shows the state, never a partial image).  **Reload** re-reads
+  only this tab, keeps its scroll offset, and retires older in-flight requests
+  (late answers never paint); Blob URLs are revoked on reload, mode change
+  and unmount.  No automatic refresh or file watching.  One ongoing indicator
+  carries an accessible `role="status"`; a failure before content replaces
+  the body with the explanation plus Retry when retrying can help, a failure
+  after content keeps the content and adds Retry below it.  Failure states:
+  `not_text`/`too_large` (naming the byte limit from the server detail)/
+  `not_found`/`outside_workspace`/`not_file` explain without Retry; transport
+  failures explain with Retry.  A directory address (`not_file` whose detail
+  says directory) is not previewed: the preview opens the **Files** tab with
+  `{ path }` and closes itself; the Files tab accepts that `path` as
+  non-identity view state, expands the ancestor chain and the target folder,
+  lists the needed levels, marks the row `aria-current` and scrolls it into
+  view.
+  The header shows the workspace-relative path with directories subdued and
+  the full path on hover; controls are renderer picker (when >1), wrap toggle
+  (Code/Plain text only), image/PDF zoom, reload, and copy (Code only).  Chat
+  deep links: a new shared `openWorkspacePreview(sessionId, path, line?)`
+  bumps a navigation revision and opens `{ path, line, nav }`; the rail store
+  `openTab` now merges newly supplied params into an existing tab (so a
+  focused preview receives the new line/nav revision while view-state params
+  such as the Files tab's expanded directories are never cleared by opening
+  with `{}`), and `safeTabTitle` now passes the opened params to a title
+  definition so the Preview chip shows the basename.  `FilesTab`'s
+  `openPreview` goes through the helper, and `ProcessSteps` renders a subtle
+  accessible file link for a tool call's `path`/`file_path`/`filePath` (with
+  an integer `line`/`start_line`/`offset` appended) that calls the helper
+  without disturbing the JSON args display.  A line navigation stays pending
+  while pages load, pages until the line is present or `eof`, then scrolls
+  the line into view and marks it (`data-line-revealed`, a fading band);
+  Markdown/image/PDF answer it without moving, each revision is consumed
+  once, a new revision clears the old reveal, and reload/newer navigation
+  cancels an older pending one.  Lazy loading/build: the chat and preview
+  import `react-syntax-highlighter` through its Prism entry, which Vite groups
+  (with `refractor`/`prismjs`) into a `vendor-syntax` chunk that the entry
+  does not import (the old manual grouping in `vendor-markdown` made the
+  entry statically load it; the entry's chunks are now `index`, `vendor-antd`,
+  `vendor-codemirror`, `vendor-core` and `runtime`); `yaml` and the syntax
+  highlighter are loaded only on demand and are absent from the entry chunk.
+  Tests: `frontend/src/features/workspace/preview/PreviewTab.test.tsx`
+  (renderer selection/alternatives/per-tab choice and titles, binary
+  no-request state, Load more/scroll paging and `eof`, version restart,
+  reload retirement and scroll restore, copy without line numbers, every
+  failure state and Retry rules, accessible loading, pending/partial
+  `file:line` reveal and new revisions, directory hand-off to Files, SVG
+  `<img>` safety, PDF/image bytes, Blob URL revocation, frontmatter
+  valid/invalid/unterminated), `renderers.test.ts` (all suffix mappings and
+  code languages), `frontmatter.test.ts` (split/parse), plus the tool-call
+  path link tests in `ProcessSteps.test.tsx`; existing #732/#734/#735 suites
+  pass.
 - **Workspace terminal transport: SSH PTY over WebSocket (backend, Issue #737)**
   — a session bound to an enabled workspace connection can now open a real
   interactive shell at

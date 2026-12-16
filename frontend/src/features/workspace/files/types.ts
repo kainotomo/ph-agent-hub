@@ -13,4 +13,9 @@ export type FilesTabParams = WorkspaceTabParams & {
   /** Expanded directory paths, relative to the session workspace root. */
   expanded?: string[];
   showHidden?: boolean;
+  /**
+   * A folder the preview tab handed to Files (Issue #736 — a directory
+   * address is not previewed).  View state, not tab identity.
+   */
+  path?: string;
 };

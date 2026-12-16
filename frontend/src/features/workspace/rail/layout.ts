@@ -114,7 +114,7 @@ function normalisePersistedTab(raw: unknown): WorkspaceTabInstance | null {
     id: tabInstanceId(kind, tabIdentityParams(kind, params)),
     kind,
     params,
-    title: storedTitle ?? safeTabTitle(definition),
+    title: storedTitle ?? safeTabTitle(definition, params),
     titlePinned: record.titlePinned === true && storedTitle !== null,
   };
 }

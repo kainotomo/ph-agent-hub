@@ -77,10 +77,10 @@ function CodeBlock({ language, children }: { language: string; children: string 
 
   useEffect(() => {
     Promise.all([
-      import("react-syntax-highlighter") as Promise<typeof import("react-syntax-highlighter")>,
+      import("react-syntax-highlighter/dist/esm/prism") as Promise<typeof import("react-syntax-highlighter/dist/esm/prism")>,
       import("react-syntax-highlighter/dist/esm/styles/prism") as Promise<typeof import("react-syntax-highlighter/dist/esm/styles/prism")>,
     ]).then(([hl, styleMod]) => {
-      setHighlighter(() => (hl as any).Prism);
+      setHighlighter(() => (hl as any).default);
       setStyle((styleMod as any).oneDark);
     });
   }, []);

@@ -157,13 +157,19 @@ export function tabIdentityParams(
 }
 
 /**
- * `title({})` when it produces a non-empty string, `kind` when it throws or
- * returns anything else — a future title that assumes `params.filePath` must
- * never break the strip, the start page or the add menu.
+ * `title(params)` when it produces a non-empty string, `kind` when it throws
+ * or returns anything else — a future title that assumes `params.filePath`
+ * must never break the strip, the start page or the add menu.  The params
+ * argument is optional because guide/start-page labels call a definition
+ * without an instance (Issue #736: the Preview tab's title is the basename of
+ * the opened path).
  */
-export function safeTabTitle(definition: RegisteredWorkspaceTab): string {
+export function safeTabTitle(
+  definition: RegisteredWorkspaceTab,
+  params: WorkspaceTabParams = {},
+): string {
   try {
-    const title = definition.title({});
+    const title = definition.title(params);
     if (typeof title === "string" && title.trim()) return title;
   } catch {
     // fall through to the kind

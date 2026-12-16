@@ -171,7 +171,7 @@ function registerPreviewTab() {
     kind: "preview",
     title: () => "Preview",
     icon: <FileOutlined />,
-    guide: { order: 20, description: "Read a file without editing it" },
+    guide: { order: 19, description: "Read a file without editing it" },
     render: (params) => (
       <div data-testid="preview-body">{String(params.path ?? "")}</div>
     ),
@@ -222,6 +222,17 @@ beforeEach(() => {
   workspaceMocks.statSessionFile.mockReset();
   workspaceMocks.readSessionFile.mockReset();
   workspaceMocks.readSessionFileBytes.mockReset();
+  // The real Preview tab (#736) can now open when a result row is opened.
+  workspaceMocks.readSessionFile.mockResolvedValue({
+    path: "",
+    offset: 1,
+    text: "",
+    lines: 0,
+    eof: true,
+    version: "v1",
+    total_lines: 0,
+    size: 0,
+  });
 });
 
 afterEach(() => {

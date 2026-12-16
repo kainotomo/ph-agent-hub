@@ -28,6 +28,9 @@ function registerKind(kind: string) {
     kind,
     title: () => kind,
     icon: null,
+    // Win over the real tab definition of this kind (and its identityParams):
+    // this file pins the #732 default "every param is identity" contract.
+    guide: { order: 0, description: "test kind" },
     render: () => null,
   });
   unregisters.push(off);

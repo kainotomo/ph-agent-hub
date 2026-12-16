@@ -12,6 +12,11 @@
 # approval-gated workspace tools a delegated child receives; the child runs
 # in a non-pausable workspace context and failure paths return its partial
 # work instead of discarding the whole delegation.
+# Issue #730.  The grant defaults to ``inherit``: the child runs at the
+# session's own access level (capped by it), so a session the human already
+# allowed to write or run commands delegates seamlessly.  The grant is
+# resolved once, before the child's tool pool is built, so the pool, the
+# child's capability instructions and the executed grant always agree.
 # =============================================================================
 
 from dataclasses import dataclass
@@ -110,6 +115,11 @@ def _build_child_pool(
     Operator-denied tools, statically approval-gated tools and workspace-gate
     tools not covered by *grant* are dropped and recorded so the transcript
     and the child's instructions can explain what the child did not receive.
+
+    Issue #730 — *grant* must be the value already resolved by
+    ``workspace_gate.resolve_child_grant`` (``off``/``write``/``full``), never
+    ``inherit``: filtering with one value and executing with another is what
+    handed a child tools every call of which was then refused.
     """
 
     from ..agents.workspace_gate import (
@@ -207,7 +217,11 @@ def _capability_block(
     tool_deny: Any,
     child_pool: list,
 ) -> str:
-    """Instructions describing what this delegated child may do (Issue #706)."""
+    """Instructions describing what this delegated child may do (Issue #706).
+
+    Issue #730 — *grant* is the resolved value the child runs under, so the
+    instructions describe exactly the tools that survived the pool filter.
+    """
 
     from ..agents.workspace_gate import (
         GRANT_FULL,
@@ -317,9 +331,10 @@ def _failure_guidance(
     if reason == "approval_outside_grant":
         return (
             "The sub-agent's workspace grant does not cover the tool it tried "
-            "to use. Its partial work is in `partial_output`. Set "
-            "`workspace_grant` to `full` on the persona, or do the action "
-            "yourself."
+            "to use. Its partial work is in `partial_output`. Give the session "
+            "the access it needs (a `workspace` session caps a delegation at "
+            "file edits), set `workspace_grant` to `full` on the persona, or "
+            "do the action yourself."
         )
     if reason == "timeout":
         return (
@@ -539,6 +554,9 @@ async def _run_child(
     reason: str | None = None
     used_tools: list[str] = []
 
+    # Issue #730 — *grant* is already resolved; begin_child_run resolves it
+    # again against the parent level, which is idempotent for off/write/full,
+    # so the executed grant can never be wider than the one that chose the pool.
     child_token = workspace_gate.begin_child_run(grant)
     iterator = None
 
@@ -762,7 +780,8 @@ def build_subagent_delegate(
 
     The child's tool set is the parent session's already-resolved *pool* minus
     delegated tools, minus an operator deny list, minus approval-gated tools
-    the persona's ``workspace_grant`` does not cover.
+    the persona's ``workspace_grant`` — default ``inherit``, resolved against
+    the session's access level (Issue #730) — does not cover.
     """
     name = build_delegate_tool_name(
         getattr(tool, "name", "") or "",
@@ -788,9 +807,17 @@ def build_subagent_delegate(
         this session.  Use it to offload focused work that would otherwise
         consume this conversation's context.
         """
+        from ..agents import workspace_gate
+
         config = dict(tool.config or {})
         parent_call_id = str((ctx.metadata or {}).get("call_id") or "")
-        grant = config.get("workspace_grant") or "off"
+        # Issue #730 — resolve once against the live parent run's access level:
+        # the pool, the capability instructions and the grant the child later
+        # executes under must all be the same value.
+        grant = workspace_gate.resolve_child_grant_for_context(
+            config.get("workspace_grant")
+            or workspace_gate.DEFAULT_SUBAGENT_GRANT
+        )
         selection = _build_child_pool(pool, config.get("tool_deny"), grant)
         partial: list[str] = []
         bus = get_bus(session_id)

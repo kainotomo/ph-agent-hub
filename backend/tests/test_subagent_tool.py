@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import src.tools.subagent as subagent_mod
 from src.tools.subagent import (
     _build_child_pool,
     _slugify,
@@ -238,3 +239,129 @@ def test_build_delegate_registers_name_in_used_names():
 def test_build_delegate_no_config_is_tolerated():
     obj = _delegate_for(tool=_tool("Researcher", config=None))
     assert obj.name == "delegate_to_researcher"
+
+
+# ---------------------------------------------------------------------------
+# Issue #730 — the delegate resolves workspace_grant against the session
+# ---------------------------------------------------------------------------
+
+
+def _session_ctx(access):
+    from src.agents import workspace_gate
+
+    return workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="s1",
+        user_id="user-1",
+        tenant_id="t1",
+        is_temporary=False,
+        user_message="edit the file",
+        access=access,
+    )
+
+
+async def _delegate_capture(monkeypatch, *, access, persona_grant=None):
+    """Run one delegate call under *access*; return what ``_run_child`` got."""
+    from src.agents import workspace_gate
+
+    captured: dict = {}
+
+    async def _fake_run_child(**kwargs):
+        captured.update(kwargs)
+        return "ok", {"tokens_in": 0, "tokens_out": 0}
+
+    monkeypatch.setattr(subagent_mod, "_run_child", _fake_run_child)
+
+    config = {"instructions": "i", "model_role": "@general"}
+    if persona_grant is not None:
+        config["workspace_grant"] = persona_grant
+    delegate = _delegate_for(
+        tool=_tool("Researcher", config=config),
+        pool=_workspace_pool(),
+    )
+    token = _session_ctx(access)
+    try:
+        await delegate.func(SimpleNamespace(metadata={"call_id": "c"}), task="t")
+    finally:
+        workspace_gate.reset_run_context(token)
+    return captured
+
+
+async def test_delegate_inherit_follows_workspace_session(monkeypatch):
+    """Absent workspace_grant = inherit: a workspace session delegates file
+    edits, and shell tools stay withheld."""
+    captured = await _delegate_capture(monkeypatch, access="workspace")
+    assert captured["grant"] == "write"
+    assert [t.name for t in captured["child_pool"]] == [
+        "workspace_read_file",
+        "workspace_write_file",
+    ]
+    assert captured["approval_withheld"] == ["workspace_exec"]
+    assert captured["omitted"] == ["workspace_exec"]
+
+
+async def test_delegate_inherit_follows_full_session(monkeypatch):
+    captured = await _delegate_capture(monkeypatch, access="full")
+    assert captured["grant"] == "full"
+    assert [t.name for t in captured["child_pool"]] == [
+        "workspace_read_file",
+        "workspace_write_file",
+        "workspace_exec",
+    ]
+    assert captured["approval_withheld"] == []
+
+
+async def test_delegate_inherit_is_read_only_in_ask_session(monkeypatch):
+    captured = await _delegate_capture(monkeypatch, access="ask")
+    assert captured["grant"] == "off"
+    assert [t.name for t in captured["child_pool"]] == ["workspace_read_file"]
+
+
+async def test_delegate_inherit_is_read_only_in_read_only_session(monkeypatch):
+    captured = await _delegate_capture(monkeypatch, access="read_only")
+    assert captured["grant"] == "off"
+    assert [t.name for t in captured["child_pool"]] == ["workspace_read_file"]
+
+
+async def test_delegate_clamps_persona_full_grant_in_workspace_session(monkeypatch):
+    """Issue #730 regression — the pool filter and the executed grant are one
+    value: persona ``full`` in a ``workspace`` session used to hand the child
+    ``exec`` and refuse every call with approval_outside_grant."""
+    captured = await _delegate_capture(
+        monkeypatch, access="workspace", persona_grant="full"
+    )
+    assert captured["grant"] == "write"
+    names = [t.name for t in captured["child_pool"]]
+    assert "workspace_exec" not in names
+    assert captured["approval_withheld"] == ["workspace_exec"]
+
+
+async def test_delegate_persona_off_is_not_widened_by_a_full_session(monkeypatch):
+    """An explicit ``off`` is the operator's restriction and stays read-only."""
+    captured = await _delegate_capture(
+        monkeypatch, access="full", persona_grant="off"
+    )
+    assert captured["grant"] == "off"
+    assert [t.name for t in captured["child_pool"]] == ["workspace_read_file"]
+
+
+async def test_delegate_inherit_without_a_run_context_is_read_only(monkeypatch):
+    """No parent run context (bare unit test) resolves inherit to ``off``."""
+    from src.agents import workspace_gate
+
+    assert workspace_gate.current_context() is None
+    captured: dict = {}
+
+    async def _fake_run_child(**kwargs):
+        captured.update(kwargs)
+        return "ok", {"tokens_in": 0, "tokens_out": 0}
+
+    monkeypatch.setattr(subagent_mod, "_run_child", _fake_run_child)
+    delegate = _delegate_for(
+        tool=_tool("Researcher", config={
+            "instructions": "i", "model_role": "@general",
+        }),
+        pool=_workspace_pool(),
+    )
+    await delegate.func(SimpleNamespace(metadata={"call_id": "c"}), task="t")
+    assert captured["grant"] == "off"

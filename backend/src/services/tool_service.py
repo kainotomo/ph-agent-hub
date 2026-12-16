@@ -217,9 +217,12 @@ def _validate_subagent_config(config: dict | None) -> None:
 
     workspace_grant = config.get("workspace_grant")
     if workspace_grant is not None:
-        if workspace_grant not in ("off", "write", "full"):
+        # Issue #730 — ``inherit`` (the default when the key is absent) runs
+        # the child at the session's own access level, capped by it.
+        if workspace_grant not in ("inherit", "off", "write", "full"):
             raise ValidationError(
-                "Subagent 'workspace_grant' must be one of: off, write, full."
+                "Subagent 'workspace_grant' must be one of: "
+                "inherit, off, write, full."
             )
 
     max_steps = config.get("max_steps")

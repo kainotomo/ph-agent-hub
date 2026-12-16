@@ -367,6 +367,12 @@ async def lifespan(app: FastAPI):
         _scheduler_task = None
         logger.info("Scheduler disabled (TESTING=True)")
 
+    # Issue #737 — idle reaper for detached workspace terminals.  The
+    # manager itself never crashes startup; a sweep failure is logged.
+    from .services.workspace_terminals import terminal_manager
+
+    terminal_manager.start_reaper()
+
     yield
 
     orphan_cleanup_task.cancel()
@@ -378,6 +384,15 @@ async def lifespan(app: FastAPI):
         _approval_sweep_task.cancel()
     if _scheduler_task is not None:
         _scheduler_task.cancel()
+
+    # Issue #737 — close every live PTY shell on shutdown so no remote
+    # process tree is left behind by a hub restart and no hub task survives.
+    try:
+        await terminal_manager.shutdown()
+    except Exception:
+        logger.warning(
+            "Failed to close workspace terminals on shutdown", exc_info=True
+        )
 
     # Issue #632 — stop this process's run heartbeats *before* releasing the
     # leases.  A heartbeat tick after the release would re-acquire the lease

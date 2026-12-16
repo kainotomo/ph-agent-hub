@@ -11,6 +11,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspace right rail: terminal tab (xterm.js, exit code, rename,
+  reconnect) (Issue #738)** — a session bound to a workspace now has a
+  **Terminal** tab (kind `terminal`, id `@phub/terminal`, guide order 30,
+  `keepMounted`) that opens the connection's login shell over #737's
+  WebSocket.  `@xterm/xterm` 6 + `@xterm/addon-fit` are **lazy-loaded** when a
+  terminal body mounts: the build emits separate `xterm`/`addon-fit` chunks
+  and an xterm CSS asset, and the entry `index.html` still loads only
+  `index`, `vendor-antd`, `vendor-codemirror`, `vendor-core` and the runtime
+  (no xterm code); the screen uses scrollback 1000, font size 13, the
+  monospace stack and antd `theme.useToken()` colours that update in place.
+  A new tab mints its UUID **before allocation** through the rail shell's new
+  `initialParams` hook (`create=1` with that id), while the persisted
+  `terminalId` is the only identity, so `openTab("terminal", { terminalId })`
+  focuses an existing tab and adding from the strip, add menu or start page
+  always opens a fresh one.  A reloaded page (module state empty) reconnects
+  the saved id **without create** and a missing/reclaimed target
+  (`terminal_not_found`) shows the **unavailable** panel with **New
+  terminal** and never allocates automatically; **New terminal** replaces the
+  tab in place with a fresh UUID.  The tab shows a themed accessible status
+  for connecting, a named #737 error message (never raw transport text) with
+  **Retry** where retry can help, the **exit code** with **New terminal** and
+  the screen retained, a temporary-disconnect banner with **Reconnect**
+  (reattach-only, no auto-reconnect) that keeps the screen, and on a
+  non-fatal `not_writer` frame a **Take control** banner while output keeps
+  flowing; input is not sent while another attachment owns the terminal, and
+  **Take control** reattaches attach-only so this window becomes newest
+  owner.  Output binary frames are written to xterm in order (ArrayBuffer,
+  typed-array and Blob), input (including Tab, Ctrl-C, escapes and IME
+  commits) is base64 of the raw UTF-8 bytes, and a container resize sends
+  `resize` via FitAddon/ResizeObserver.  The xterm instance, screen DOM and
+  socket belong to a module-level session, not to the React body: collapsing
+  the rail, switching tabs or remounting only detaches the pane and never
+  sends `close`, so the process and screen survive; an explicit tab close
+  (new optional `onClose` shell hook) sends `{"type":"close"}`, disposes the
+  screen and shows an error notice if the cleanup frame cannot be sent.
+  Double-clicking any tab chip title opens an inline rename input
+  (Enter/blur commits, Escape cancels, empty clears to the derived title;
+  `WorkspaceTabStrip` now has `onRename`, wired to `store.setTitle`), and the
+  shell's `openTab`/`closeTab` gained `initialParams`/`onClose` while existing
+  #732/#734/#735/#736 behaviour stays intact.  Tests:
+  `frontend/src/features/workspace/terminal/TerminalTab.test.tsx`
+  (pre-allocation UUID + create=1, input base64, ordered binary replay,
+  resize, exit code + New terminal, reload reattach/no-create/unavailable/no
+  auto-allocation, close frame, no-token error, cleanup failure notice,
+  not_writer input blocking + Take control reattach, named errors + Retry,
+  terminal_limit, unexpected close/Reconnect, rail collapse survival, rename)
+  and `WorkspaceRailExtensions.test.tsx` (initialParams, onClose, inline
+  rename), with the full frontend suite passing.
 - **Workspace right rail: file preview tab (code, Markdown, text, image, PDF)
   (Issue #736)** — a session bound to a remote workspace now has a read-only
   **Preview** tab (kind `preview`, id `@phub/preview`, guide order 20,

@@ -17,5 +17,6 @@
 
 import "../files";
 import "../preview";
+import "../terminal";
 
 export {};

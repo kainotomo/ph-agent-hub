@@ -115,14 +115,35 @@ function createStore(sessionId: string): SessionRailStore {
     const definition = getWorkspaceTabByKind(kind);
     if (!definition) return null;
 
-    const id = tabInstanceId(kind, tabIdentityParams(kind, params));
+    let effectiveParams = params;
+    if (
+      definition.initialParams &&
+      params &&
+      typeof params === "object" &&
+      Object.keys(params).length === 0
+    ) {
+      try {
+        const initial = definition.initialParams();
+        if (
+          initial &&
+          typeof initial === "object" &&
+          !Array.isArray(initial)
+        ) {
+          effectiveParams = initial;
+        }
+      } catch {
+        // A broken initialParams falls back to the (empty) params object.
+      }
+    }
+
+    const id = tabInstanceId(kind, tabIdentityParams(kind, effectiveParams));
     const existing = tabs.find((tab) => tab.id === id);
     if (existing) {
       // Same (kind, params) => focus, never duplicate.  New params are merged
       // into the live tab (Issue #736: line/navigation revisions delivered to
       // an already-open preview), while omitted params keep their old value so
       // opening Files with `{}` never clears its expanded directories.
-      const merged = { ...existing.params, ...params };
+      const merged = { ...existing.params, ...effectiveParams };
       const paramsChanged =
         paramsKey(merged) !== paramsKey(existing.params);
       let changed = false;
@@ -150,8 +171,8 @@ function createStore(sessionId: string): SessionRailStore {
     const tab: WorkspaceTabInstance = {
       id,
       kind,
-      params: { ...params },
-      title: safeTabTitle(definition, params),
+      params: { ...effectiveParams },
+      title: safeTabTitle(definition, effectiveParams),
       titlePinned: false,
     };
     tabs = [...tabs, tab];
@@ -165,6 +186,15 @@ function createStore(sessionId: string): SessionRailStore {
   function closeTab(id: string): void {
     const index = tabs.findIndex((tab) => tab.id === id);
     if (index === -1) return;
+    const closing = tabs[index];
+    const definition = getWorkspaceTabByKind(closing.kind);
+    if (definition?.onClose) {
+      try {
+        definition.onClose(closing.params, closing);
+      } catch {
+        // A failed close hook must never keep a closed tab in the rail.
+      }
+    }
     tabs = tabs.filter((tab) => tab.id !== id);
     delete tabState[id];
     if (activeTabId === id) {

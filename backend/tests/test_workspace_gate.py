@@ -1618,3 +1618,372 @@ async def test_runner_emits_warning_event_for_gate_warnings():
         ) == []
     finally:
         workspace_gate.reset_run_context(token)
+
+
+# ---------------------------------------------------------------------------
+# Issue #741 — a persist failure says whether a retry can ever work
+# ---------------------------------------------------------------------------
+
+
+def _sa_error(factory: str, errno: int, message: str):
+    """Build the SQLAlchemy error the driver really raises for *errno*."""
+
+    from sqlalchemy.exc import DataError, OperationalError, ProgrammingError
+
+    classes = {
+        "operational": OperationalError,
+        "programming": ProgrammingError,
+        "data": DataError,
+    }
+    return classes[factory](
+        "INSERT INTO chat_run_approvals ...", {}, Exception(errno, message)
+    )
+
+
+def test_classify_persist_error_deterministic_causes():
+    cases = [
+        (
+            "operational",
+            1054,
+            "Unknown column 'diff_truncated' in 'field list'",
+            workspace_gate.KIND_SCHEMA_DRIFT,
+        ),
+        (
+            "programming",
+            1146,
+            "Table 'phagent_hub.chat_run_approvals' doesn't exist",
+            workspace_gate.KIND_SCHEMA_DRIFT,
+        ),
+        (
+            "data",
+            1406,
+            "Data too long for column 'diff'",
+            workspace_gate.KIND_DATA_INVALID,
+        ),
+        (
+            "operational",
+            1062,
+            "Duplicate entry 'req-1' for key 'PRIMARY'",
+            workspace_gate.KIND_CONSTRAINT,
+        ),
+    ]
+    for factory, errno, message, expected in cases:
+        kind, retryable = workspace_gate._classify_persist_error(
+            _sa_error(factory, errno, message)
+        )
+        assert kind == expected
+        assert retryable is False
+
+
+def test_classify_persist_error_transient_causes_stay_retryable():
+    assert workspace_gate._classify_persist_error(
+        _sa_error("operational", 1213, "Deadlock found when trying to get lock")
+    ) == (workspace_gate.KIND_LOCK, True)
+    assert workspace_gate._classify_persist_error(
+        _sa_error("operational", 2003, "Can't connect to MySQL server")
+    ) == (workspace_gate.KIND_CONNECTION, True)
+    # An unclassified failure keeps the Issue #721 behaviour.
+    assert workspace_gate._classify_persist_error(
+        RuntimeError("db down")
+    ) == (workspace_gate.KIND_UNKNOWN, True)
+
+
+def test_classify_persist_error_names_encryption_failure():
+    class InvalidToken(Exception):
+        pass
+
+    kind, retryable = workspace_gate._classify_persist_error(
+        InvalidToken("token")
+    )
+    assert kind == workspace_gate.KIND_ENCRYPTION
+    assert retryable is False
+
+
+async def test_pending_persist_deterministic_failure_is_not_retryable(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(
+                side_effect=_sa_error(
+                    "operational",
+                    1054,
+                    "Unknown column 'diff_truncated' in 'field list'",
+                )
+            ),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+        warnings = workspace_gate.drain_warnings()
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert isinstance(result, str)
+    assert "approval_state_error" in result
+    assert "retryable=false" in result
+    assert "retryable=true" not in result
+    assert "do not retry" in result
+    assert "schema_drift" in result
+    assert "OperationalError" in result
+    assert "Unknown column" in result
+    # The retry-once + idempotency probe behaviour is unchanged (#721).
+    assert create_pending.await_count == 2
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "approval_state_error"
+    assert "Unknown column" in audit.await_args.kwargs["error_detail"]
+
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["code"] == "workspace_approval_state_error"
+    assert warning["stage"] == "persist"
+    assert warning["retryable"] is False
+    assert warning["terminal"] is True
+    assert warning["error_kind"] == "schema_drift"
+    assert warning["error_type"] == "OperationalError"
+    assert "deterministic hub error" in warning["message"]
+    assert "transient hub error" not in warning["message"]
+    assert "OperationalError" in warning["message"]
+    assert "Unknown column" in warning["message"]
+
+
+async def test_pending_persist_transient_failure_keeps_retryable_true(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(
+                side_effect=_sa_error(
+                    "operational",
+                    1213,
+                    "Deadlock found when trying to get lock",
+                )
+            ),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ):
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+        warnings = workspace_gate.drain_warnings()
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert create_pending.await_count == 2
+    assert "approval_state_error" in result
+    assert "retryable=true" in result
+    assert "retryable=false" not in result
+    assert "OperationalError" in result
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["retryable"] is True
+    assert warning["terminal"] is False
+    assert warning["error_kind"] == "lock"
+    assert warning["error_type"] == "OperationalError"
+    assert "transient hub error" in warning["message"]
+    assert "OperationalError" in warning["message"]
+
+
+async def test_second_persist_failure_for_same_action_is_terminal(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(
+                side_effect=_sa_error(
+                    "operational", 1213, "Deadlock found when trying to get lock"
+                )
+            ),
+        ), patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ):
+            first = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+            workspace_gate.drain_warnings()
+            second = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+        warnings = workspace_gate.drain_warnings()
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    # The first failure was transient and said so; the second is terminal.
+    assert "retryable=true" in first
+    assert "retryable=false" in second
+    assert "retryable=true" not in second
+    assert "do not retry" in second
+    assert len(warnings) == 1
+    assert warnings[0]["retryable"] is False
+    assert warnings[0]["terminal"] is True
+    assert "do not retry" in warnings[0]["message"]
+
+
+async def test_persist_failure_for_a_different_action_stays_retryable(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
+    async def destructive(ctx=None, **kwargs):
+        command = (getattr(ctx, "arguments", None) or {}).get("command", "")
+        hash_ = "a" * 64 if command == "rm -rf x" else "b" * 64
+        raise _approval_error(hash_=hash_)
+
+    fn = _fn(func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(
+                side_effect=_sa_error(
+                    "operational", 1213, "Deadlock found when trying to get lock"
+                )
+            ),
+        ), patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ):
+            await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+            workspace_gate.drain_warnings()
+            second = await fn.func(ctx=_ctx({"command": "rm -rf y"}))
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert "retryable=true" in second
+    assert "retryable=false" not in second
+
+
+async def test_child_run_shares_the_persist_failure_history(monkeypatch):
+    monkeypatch.setattr(workspace_gate, "_PENDING_RETRY_DELAY_S", 0)
+
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    parent_token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(
+                side_effect=_sa_error(
+                    "operational", 1213, "Deadlock found when trying to get lock"
+                )
+            ),
+        ), patch.object(
+            workspace_gate,
+            "_existing_pending_payload",
+            AsyncMock(return_value=None),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ):
+            await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+            workspace_gate.drain_warnings()
+            child_token = workspace_gate.begin_child_run("full")
+            try:
+                result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+            finally:
+                workspace_gate.end_child_run(child_token)
+        warnings = workspace_gate.drain_warnings()
+    finally:
+        workspace_gate.reset_run_context(parent_token)
+
+    assert "retryable=false" in result
+    assert len(warnings) == 1
+    assert warnings[0]["terminal"] is True
+
+
+async def test_approve_stage_failure_uses_classified_wording():
+    class InvalidToken(Exception):
+        pass
+
+    async def destructive(ctx=None, **kwargs):
+        raise _approval_error()
+
+    fn = _fn(remote="exec", func=destructive)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    parent_token = _parent_context()
+    child_token = workspace_gate.begin_child_run("full")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value={"request_id": "req-1"}),
+        ), patch.object(
+            workspace_gate,
+            "_approve_as_grant",
+            AsyncMock(side_effect=InvalidToken("token")),
+        ), patch.object(
+            workspace_gate,
+            "_mark_failed",
+            AsyncMock(return_value=None),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ):
+            result = await fn.func(ctx=_ctx({"command": "rm -rf x"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+    warnings = workspace_gate.drain_warnings()
+    workspace_gate.reset_run_context(parent_token)
+
+    assert "approval_state_error" in result
+    assert "could not be approved" in result
+    assert "retryable=false" in result
+    assert "retryable=true" not in result
+    assert "encryption" in result
+    assert "InvalidToken" in result
+    assert len(warnings) == 1
+    warning = warnings[0]
+    assert warning["stage"] == "approve"
+    assert warning["retryable"] is False
+    assert warning["terminal"] is True
+    assert warning["error_kind"] == "encryption"
+    assert warning["error_type"] == "InvalidToken"
+    assert "deterministic hub error" in warning["message"]
+    assert "transient hub error" not in warning["message"]

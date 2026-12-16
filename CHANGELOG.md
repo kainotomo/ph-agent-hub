@@ -107,6 +107,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed workspace approval persist no longer claims to be transient
+  (Issue #741)** — when the gate could not save its `chat_run_approvals`
+  row, the tool result and the `warning` SSE event told the model the failure
+  was "a transient hub error — the action can be retried" even for
+  deterministic causes (schema drift, `Data too long`, a rotated encryption
+  key), so the model retried the identical call forever. The failure is now
+  classified in one place (`workspace_gate._classify_persist_error` →
+  `(kind, retryable)`) from the MySQL error number on the driver exception
+  (the number, not the SQLAlchemy class: `Unknown column` arrives as
+  `OperationalError`, `Table doesn't exist` as `ProgrammingError`), then the
+  exception class name, then the message: `schema_drift` / `constraint` /
+  `data_invalid` / `encryption` / `programming` are `retryable=false`,
+  `connection` / `lock` / `timeout` and anything unclassified stay
+  `retryable=true`. One wording builder (`_approval_failure_copy`) produces
+  both the `approval_state_error` tool result and the warning `message`, so
+  they can never disagree; the warning payload gains `error_kind`,
+  `error_type`, `retryable` (derived, no longer hardcoded) and `terminal`, and
+  the message names the exception class and the cause instead of asserting
+  transience (the frontend toast already renders `data.message`). The
+  auto-approve stage (`stage: approve`) uses the same classification. A second
+  persist failure for the same action (tool + command/plan hash) in one run is
+  always terminal — the `WorkspaceRunContext.approval_failures` fingerprint is
+  shared with delegated child runs like the warning list — and the tool result
+  then says *do not retry* so the model reports the failure instead of
+  looping. Unchanged: the retry-once + idempotency probe (#721), the
+  `chat_run_approvals` schema, helper policy and `review_mode = off`. Tests in
+  `backend/tests/test_workspace_gate.py`; `docs/remote-workspaces.md` §11.6
+  documents the classification.
+
 - **Delegated sub-agents inherit the session's workspace access (Issue #730)** —
   a delegation used to be read-only inside a session that could write: the
   child's authority came only from the persona's `workspace_grant` (Issue #706,

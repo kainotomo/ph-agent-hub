@@ -269,6 +269,16 @@ class Settings(BaseSettings):
     WORKSPACE_TEST_RATE_LIMIT: str = "10/minute"
     """Rate limit for workspace connection tests."""
 
+    # --- Remote Workspaces — folder browsing (Issue #720) ---
+    WORKSPACE_FOLDER_LIST_RATE_LIMIT: str = "60/minute"
+    """Rate limit for listing folders on a workspace connection."""
+    WORKSPACE_FOLDER_CACHE_SECONDS: int = 60
+    """How long a successful folder listing is cached in-process.  The cache
+    key includes the connection's and the credential's ``updated_at``, so an
+    edit invalidates it immediately.  ``0`` disables the cache."""
+    WORKSPACE_FOLDER_LIST_MAX_ENTRIES: int = 500
+    """Maximum number of sub-folders returned for one listing level."""
+
     # --- Remote Workspaces — execution plane (Issue #693) ---
     WORKSPACE_REMOTE_EXECUTION_ENABLED: bool = True
     """When True, a session bound to a workspace connection builds the

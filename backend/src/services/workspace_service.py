@@ -45,6 +45,7 @@ from ..db.orm.workspace_connections import (
 )
 from . import run_registry
 from . import tool_service
+from . import workspace_folders
 from . import workspace_helper
 from . import workspace_ssh
 
@@ -290,6 +291,72 @@ def effective_access(session_access: str | None, connection: Any) -> str:
     else:
         ceiling = getattr(connection, "max_session_access", None)
     return effective_session_access(session_access, ceiling)
+
+
+# ---------------------------------------------------------------------------
+# Issue #720 — remote folder validation and browsing
+# ---------------------------------------------------------------------------
+
+
+async def verify_folder_path(
+    db: AsyncSession,
+    user: User,
+    connection: WorkspaceConnection | None,
+    path: str | None,
+) -> str | None:
+    """Refuse a definitively wrong folder; return a warning code otherwise.
+
+    A path that does not exist, is not a directory, contains a symlink or is
+    unreadable is a fact about the folder and raises ``ValidationError`` with
+    HTTP 400 and a ``folder_*`` code, so nothing is stored.  Every transport,
+    host-key or authentication failure is inconclusive: the caller keeps the
+    save and receives the code here to show as a warning.
+    """
+
+    if connection is None or not path:
+        return None
+    if not connection.enabled:
+        return None
+
+    credential = await get_credential(db, user, connection)
+    if credential is None:
+        return "credential_missing"
+
+    listing = await workspace_folders.check_folder(
+        connection=connection, credential=credential, path=path
+    )
+    if listing.ok:
+        return None
+    if listing.code in workspace_folders.DEFINITIVE_CODES:
+        raise ValidationError(
+            listing.message or "The folder does not exist on the workspace host",
+            extra={"code": listing.code, "path": path},
+            status_code=400,
+        )
+    return listing.code
+
+
+async def list_connection_folders(
+    connection: WorkspaceConnection,
+    credential: WorkspaceConnectionCredential,
+    path: str,
+    *,
+    refresh: bool = False,
+) -> workspace_folders.FolderListing:
+    """List one level of directories inside the connection root (Issue #720)."""
+
+    return await workspace_folders.list_folder(
+        connection=connection,
+        credential=credential,
+        path=path,
+        refresh=refresh,
+    )
+
+
+def folder_failure(code: str, message: str) -> workspace_folders.FolderListing:
+    """Build a structured folder failure for a pre-flight refusal (Issue #720)."""
+
+    return workspace_folders.FolderListing(ok=False, code=code, message=message)
 
 
 # ---------------------------------------------------------------------------

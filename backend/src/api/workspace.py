@@ -108,6 +108,34 @@ class WorkspaceTestRequest(BaseModel):
     trust_new_host_key: bool = False
 
 
+# =============================================================================
+# Issue #720 — folder browsing
+# =============================================================================
+
+
+class WorkspaceFolderEntryResponse(BaseModel):
+    name: str
+    path: str
+    hidden: bool
+    is_symlink: bool
+    selectable: bool
+
+
+class WorkspaceFolderListingResponse(BaseModel):
+    ok: bool
+    code: str | None = None
+    message: str = ""
+    connection_id: str
+    root_path: str
+    path: str = ""
+    absolute_path: str = ""
+    parent: str | None = None
+    is_repo: bool = False
+    file_count: int = 0
+    truncated: bool = False
+    entries: list[WorkspaceFolderEntryResponse] = Field(default_factory=list)
+
+
 class WorkspaceConnectionResponse(BaseModel):
     id: str
     tenant_id: str
@@ -562,3 +590,88 @@ async def test_connection(
         },
     )
     return asdict(result)
+
+
+# =============================================================================
+# Folder browsing (Issue #720)
+# =============================================================================
+
+
+def _folder_listing_response(
+    connection: WorkspaceConnection,
+    listing,
+) -> WorkspaceFolderListingResponse:
+    return WorkspaceFolderListingResponse(
+        ok=listing.ok,
+        code=listing.code,
+        message=listing.message,
+        connection_id=connection.id,
+        root_path=connection.root_path,
+        path=listing.path,
+        absolute_path=listing.absolute_path,
+        parent=listing.parent,
+        is_repo=listing.is_repo,
+        file_count=listing.file_count,
+        truncated=listing.truncated,
+        entries=[
+            WorkspaceFolderEntryResponse(
+                name=entry.name,
+                path=entry.path,
+                hidden=entry.hidden,
+                is_symlink=entry.is_symlink,
+                selectable=entry.selectable,
+            )
+            for entry in listing.entries
+        ],
+    )
+
+
+@router.get(
+    "/connections/{connection_id}/folders",
+    response_model=WorkspaceFolderListingResponse,
+)
+@limiter.limit(settings.WORKSPACE_FOLDER_LIST_RATE_LIMIT)
+async def list_folders(
+    connection_id: str,
+    request: Request,
+    path: str = "",
+    refresh: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """List one level of directories inside the connection root.
+
+    Answers HTTP 200 with a structured body (``ok``/``code``/``message``) like
+    the connection test; only a missing connection (404) or a syntactically
+    invalid path (422) fails the request.  Browsing is not audited.
+    """
+
+    connection = await workspace_service.get_accessible_connection(
+        db, current_user, connection_id
+    )
+    if not connection.enabled:
+        return _folder_listing_response(
+            connection,
+            workspace_service.folder_failure(
+                "connection_disabled",
+                "This workspace connection is disabled.",
+            ),
+        )
+
+    credential = await workspace_service.get_credential(
+        db, current_user, connection
+    )
+    if credential is None:
+        return _folder_listing_response(
+            connection,
+            workspace_service.folder_failure(
+                "credential_missing",
+                "Add your SSH key for this workspace before browsing it.",
+            ),
+        )
+
+    clean = workspace_service.clean_workspace_path(path)
+    listing = await workspace_service.list_connection_folders(
+        connection, credential, clean or "", refresh=refresh
+    )
+    return _folder_listing_response(connection, listing)

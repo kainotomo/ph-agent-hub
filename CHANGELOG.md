@@ -11,6 +11,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Remote workspace folder picker and validation (Issue #720)** — the session
+  folder (`sessions.workspace_path`) is now chosen in the UI and validated when
+  it is saved. `GET /api/workspace/connections/{id}/folders?path=&refresh=`
+  lists one level of directories inside a connection root over the hub's own
+  verified SSH/SFTP path (`workspace_ssh.connect_for_helper`: pinned host key,
+  the caller's own key) and answers HTTP 200 with a structured body
+  (`ok`/`code`/`message`/`path`/`absolute_path`/`parent`/`is_repo`/`file_count`/
+  `truncated`/`entries[]`), like the connection test; the `phub-remote` helper
+  is not involved, so there is no protocol bump and no migration. The root is
+  resolved with `realpath` and the relative path is walked with `lstat`:
+  symlinks below the root are refused and listed as `selectable: false`,
+  dot-folders come back with `hidden: true`, and one level is capped at
+  `WORKSPACE_FOLDER_LIST_MAX_ENTRIES`. Every write of `workspace_path`
+  (`POST /chat/session`, the lazy first-message create, `PUT /chat/session/{id}`
+  and `PUT /chat/session/{id}/workspace`) verifies the folder: definitive codes
+  (`folder_not_found`, `folder_not_directory`, `folder_symlink`,
+  `folder_outside_root`, `folder_permission_denied`) return HTTP 400 and store
+  nothing, while transport/host-key/auth failures are inconclusive — the save
+  proceeds, `PUT /chat/session/{id}/workspace` returns `workspace_path_warning`
+  and the UI shows a warning toast. The new `WorkspaceFolderPicker` modal
+  (opened by a **Browse…** button beside the folder input, which stays
+  typeable) navigates with breadcrumbs and states the absolute target path.
+  Three new settings: `WORKSPACE_FOLDER_LIST_RATE_LIMIT` (`60/minute`),
+  `WORKSPACE_FOLDER_CACHE_SECONDS` (`60`) and
+  `WORKSPACE_FOLDER_LIST_MAX_ENTRIES` (`500`). Tests in
+  `backend/tests/test_workspace_folders.py`,
+  `backend/tests/test_workspace_api.py`,
+  `frontend/src/features/chat/components/WorkspaceFolderPicker.test.tsx` and
+  `WorkspaceSelector.test.tsx`.
+
 - **`generate_markdown` in the document_generation tool (Issue #715)** — the
   `document_generation` factory (`backend/src/tools/document_generation.py`)
   gains a fourth tool: `generate_markdown(markdown, filename="document.md")`

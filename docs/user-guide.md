@@ -466,7 +466,10 @@ write** (writes only inside the optional folder you set relative to the
 workspace root) or **Full access** (writes anywhere inside the workspace
 root, after one confirmation naming the host and root). The chat's access
 level never exceeds the **Maximum session access** the connection owner sets;
-lowering that ceiling downgrades live chats on their next run.
+lowering that ceiling downgrades live chats on their next run.  The folder
+field has a **Browse…** button that lists the remote directories, and a folder
+that does not exist on the host is refused as soon as you pick it instead of
+failing on the next run.
 
 A shared workspace (created by an administrator with the **Share** switch) is
 visible to everyone in the tenant, but **every user still installs their own

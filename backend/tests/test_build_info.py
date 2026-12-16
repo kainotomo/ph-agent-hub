@@ -69,3 +69,21 @@ class TestExportBuildFields:
         title, messages = _validate_import_payload(old_export)
         assert title == "Old"
         assert len(messages) == 1
+
+
+class TestHealthVersion:
+    async def test_health_reports_the_running_app_version(self):
+        """Issue #739 acceptance — /health reports the version it is running."""
+        import httpx
+
+        from src.main import app
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.get("/health")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["status"] == "ok"
+        assert payload["version"] == get_app_version()

@@ -9,8 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.0] — 2026-12-16
+
 ### Added
 
+- **Workspace right rail documentation and 4.4.0 release (Issue #739)** —
+  `docs/workspace-terminal.md` records the terminal's plain-SSH PTY privilege
+  model, ownership and limits, audit rows, transport/reattach semantics and
+  explicit out-of-scope list; `docs/user-guide.md` adds the Workspace Right
+  Rail section with the tab table and "what is not there yet"; the application
+  version is `4.4.0` (`APP_VERSION` and `frontend/package.json`), and
+  `GET /health` now reports the running application version alongside
+  `status`. This release covers epic #731 (#732–#738).
 - **Workspace right rail: terminal tab (xterm.js, exit code, rename,
   reconnect) (Issue #738)** — a session bound to a workspace now has a
   **Terminal** tab (kind `terminal`, id `@phub/terminal`, guide order 30,

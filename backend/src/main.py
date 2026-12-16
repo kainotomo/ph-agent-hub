@@ -537,4 +537,4 @@ app.include_router(workspace_router, prefix="/api")
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "version": get_app_version()}

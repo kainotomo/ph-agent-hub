@@ -51,3 +51,4 @@ This folder contains role-based and architecture-focused documentation for PH Ag
 - [testing-guide.md](testing-guide.md)
 - [user-guide.md](user-guide.md)
 - [workspace-credentials.md](workspace-credentials.md) — credentials and network confinement in a remote workspace (#705, #712): what the helper can reach, the decision behind the current split, GitHub delivery preflight/errors, and which tool to use for which operation
+- [workspace-terminal.md](workspace-terminal.md) — the workspace right rail terminal (#737, #738, #739): the plain-SSH PTY privilege model, who may open one and the limits, audit, transport/routing decisions, and what is out of scope

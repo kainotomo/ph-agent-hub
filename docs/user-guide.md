@@ -596,6 +596,60 @@ credentials injected by the hub), is recorded in
 See [remote-workspaces.md](remote-workspaces.md) for the full design and the
 named test errors.
 
+## Workspace Right Rail
+
+When a chat is bound to a remote workspace, a right rail appears beside the
+conversation. It is hidden for chats with no workspace, and never appears for
+demo, widget, embedded or not-yet-created (pending) chats. The collapsed rail
+is a thin icon strip; expanding it opens the tabbed panel. Its header names
+the workspace connection and the workspace root it shows, and the layout
+(collapsed state, width, open tabs and active tab) is remembered per chat.
+Collapse it with the header button or Escape while focus is in the panel;
+drag its left edge to resize.
+
+The panel still opens when the host is reachable but something is wrong, and
+shows a single line naming the problem instead of an empty tree:
+
+- a disabled connection reads **This workspace connection is disabled.**
+  (`connection_disabled`);
+- a deleted connection reads `connection_not_found`, and a connection whose
+  details could not be fetched reads `workspace_unavailable`;
+- an outdated helper reads **The remote workspace helper is outdated — re-test
+  the connection in settings.** (`helper_outdated`);
+- an unreachable host names `timeout`, `dns_lookup_failed`,
+  `connection_refused`, `handshake_failed` or `ssh_error`;
+- SSH authentication failures name `auth_failed`, `credential_missing`,
+  `key_passphrase_required`, `invalid_private_key` or `invalid_passphrase`;
+- an untrusted host key names `host_key_unpinned` or `host_key_mismatch`;
+- an unreadable workspace root names `root_not_found`,
+  `root_permission_denied` or `root_unavailable`.
+
+Use the **Check** button in the panel header to re-test the connection and
+clear a fixed state. The tabs themselves keep working on their own terms —
+the Files tab also draws a named failure line under a directory it could not
+list.
+
+### Which tab for what
+
+| Tab | What it does |
+|---|---|
+| **Files** | A lazy tree rooted at the session's workspace path. Each directory is listed only when you expand it. The eye toggle shows or hides dotfiles; **Reload** refreshes the visible tree. A failed listing, an empty directory and a listing cut off at the server cap are each drawn as one line under the directory (for example `not_found`, `outside_workspace`, `permission_denied`, or a connection error above), never a silent gap. There is no watching or polling. |
+| **Search** | Click the magnifier in the Files header to search. A query without `/` matches entry names; a query containing `/` matches workspace-relative paths, case-insensitively. **Search settings** opens the exclusion list — by default `.git`, `.hg`, `.svn`, `.next`, `.pnpm-store`, `.turbo`, `.yarn`, `build`, `coverage`, `dist`, `node_modules` and common OS metadata entries — where you can add a name or workspace-relative path, disable or remove a rule, or restore the defaults. A rule with wildcard characters is refused (`invalid_exclude_rule`). **Respect ignore files (.gitignore, etc.)** and the hidden-entries toggle limit what is searched. The result count is shown; 500 matches, the entry/time budget or unreadable directories can make the result truncated or incomplete, and the panel says which. Search rules affect search only, not the file tree. |
+| **Preview** | A read-only view of code, Markdown (GFM and YAML frontmatter), plain text, images and PDF. Text is paged: scroll or use **Load more** until the end. Known binaries with no renderer show **Unsupported preview** without being read; files over the server limit show the `too_large` outcome. Opening a file from a chat deep link reveals the linked line. Wrap, zoom and copy controls are available where they apply. |
+| **Terminal** | A real interactive shell in a tab. One shell per tab and up to 8 live terminals per chat session (32 per user); opening another over the cap reports `terminal_limit`. The terminal is a **plain SSH PTY opened with your own SSH key** and has the **SSH user's full permissions** — no helper, no Landlock confinement and no network denial — so `git push`, package installs and anything that user could do in their own SSH client work. See [workspace-terminal.md](workspace-terminal.md) for the decision record. The session's workspace path is only the starting directory: `cd` in the terminal does not move the agent's working directory, and the agent's working directory does not move the terminal. Closing a tab ends the shell process on the host. Reloading the page reattaches to the saved terminal and replays its screen; if it was reclaimed or is gone, the tab shows **New terminal** instead of allocating automatically. There is no confinement badge. The agent's own shell stays confined as described in [workspace-credentials.md](workspace-credentials.md). |
+
+### What is not there yet
+
+- Split panes or floating panes in the rail — one pane, tabs only.
+- Editing or creating files from the rail — preview is read-only.
+- File watching or live auto-refresh — use **Reload**.
+- Excel/Office preview or a native "open in app" action — preview stops at
+  code, Markdown, text, image and PDF.
+- A browser (HTTP iframe) tab.
+- A subagent conversation as a tab.
+- Landlock confinement, an admin switch or any confinement badge for the
+  terminal.
+
 ## 9. File Uploads
 
 You can attach files to your chat sessions for the AI to reference.

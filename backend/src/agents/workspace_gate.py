@@ -114,6 +114,120 @@ _WARNING_CODE_APPROVAL_STATE = "workspace_approval_state_error"
 #: tool result and the warning event.
 _ERROR_DETAIL_MAX_CHARS = 300
 
+#: Issue #741 — how a failed approval persist/approve is classified, so the
+#: tool result and the user warning can say whether an identical retry can
+#: ever succeed.  Deterministic kinds are ``retryable=false``; connection,
+#: lock, timeout and unclassified failures stay ``retryable=true`` (the
+#: Issue #721 behaviour) because a later attempt may really work.
+KIND_SCHEMA_DRIFT = "schema_drift"
+KIND_CONSTRAINT = "constraint"
+KIND_DATA_INVALID = "data_invalid"
+KIND_ENCRYPTION = "encryption"
+KIND_PROGRAMMING = "programming"
+KIND_CONNECTION = "connection"
+KIND_LOCK = "lock"
+KIND_TIMEOUT = "timeout"
+KIND_UNKNOWN = "unknown"
+
+#: Issue #741 — kinds an identical retry can never fix.
+_DETERMINISTIC_KINDS = frozenset(
+    {
+        KIND_SCHEMA_DRIFT,
+        KIND_CONSTRAINT,
+        KIND_DATA_INVALID,
+        KIND_ENCRYPTION,
+        KIND_PROGRAMMING,
+    }
+)
+
+#: Issue #741 — MySQL/MariaDB error numbers (``OperationalError.orig.args[0]``).
+#: SQLAlchemy maps them to different classes (1054 arrives as
+#: ``OperationalError``, 1146 as ``ProgrammingError``, 1406 as ``DataError``),
+#: so the number, not the class, is the primary signal.
+_ERRNO_KINDS: dict[int, str] = {
+    1049: KIND_SCHEMA_DRIFT,  # Unknown database
+    1051: KIND_SCHEMA_DRIFT,  # Unknown table
+    1054: KIND_SCHEMA_DRIFT,  # Unknown column
+    1064: KIND_SCHEMA_DRIFT,  # SQL syntax error
+    1109: KIND_SCHEMA_DRIFT,  # Unknown table in multi-table statement
+    1146: KIND_SCHEMA_DRIFT,  # Table doesn't exist
+    1048: KIND_CONSTRAINT,  # Column cannot be null
+    1062: KIND_CONSTRAINT,  # Duplicate entry
+    1169: KIND_CONSTRAINT,  # Duplicate entry in unique index
+    1364: KIND_CONSTRAINT,  # Field doesn't have a default value
+    1451: KIND_CONSTRAINT,  # FK constraint on delete/update
+    1452: KIND_CONSTRAINT,  # FK constraint fails on insert
+    1264: KIND_DATA_INVALID,  # Out of range value
+    1265: KIND_DATA_INVALID,  # Data truncated
+    1292: KIND_DATA_INVALID,  # Incorrect datetime value
+    1366: KIND_DATA_INVALID,  # Incorrect string value
+    1406: KIND_DATA_INVALID,  # Data too long for column
+    1040: KIND_CONNECTION,  # Too many connections
+    1045: KIND_CONNECTION,  # Access denied (credentials/grants)
+    1053: KIND_CONNECTION,  # Server shutdown in progress
+    2003: KIND_CONNECTION,  # Can't connect to MySQL server
+    2006: KIND_CONNECTION,  # Server has gone away
+    2013: KIND_CONNECTION,  # Lost connection during query
+    2026: KIND_CONNECTION,  # SSL connection error
+    1205: KIND_LOCK,  # Lock wait timeout exceeded
+    1213: KIND_LOCK,  # Deadlock found
+}
+
+#: Issue #741 — deterministic exception class names, used when no errno is
+#: available (driver/ORM/encryption layers above the DBAPI).
+_DETERMINISTIC_EXC_NAMES: dict[str, str] = {
+    "ProgrammingError": KIND_PROGRAMMING,
+    "IntegrityError": KIND_CONSTRAINT,
+    "DataError": KIND_DATA_INVALID,
+    "InvalidToken": KIND_ENCRYPTION,  # cryptography.fernet.InvalidToken
+    "InvalidSignature": KIND_ENCRYPTION,
+    "TypeError": KIND_PROGRAMMING,
+    "AttributeError": KIND_PROGRAMMING,
+    "KeyError": KIND_PROGRAMMING,
+    "NameError": KIND_PROGRAMMING,
+    "UndefinedColumn": KIND_SCHEMA_DRIFT,
+    "UndefinedTable": KIND_SCHEMA_DRIFT,
+    "UniqueViolation": KIND_CONSTRAINT,
+    "StringDataRightTruncation": KIND_DATA_INVALID,
+}
+
+#: Issue #741 — transient exception class names (pool/connection trouble).
+_TRANSIENT_EXC_NAMES: dict[str, str] = {
+    "TimeoutError": KIND_TIMEOUT,  # sqlalchemy.exc.TimeoutError / asyncio
+    "InterfaceError": KIND_CONNECTION,
+    "DisconnectionError": KIND_CONNECTION,
+    "InternalError": KIND_CONNECTION,
+}
+
+#: Issue #741 — last-resort message heuristics for wrapped errors that carry
+#: neither an errno nor a recognisable class.
+_TEXT_KINDS: tuple[tuple[str, str], ...] = (
+    ("unknown column", KIND_SCHEMA_DRIFT),
+    ("undefined column", KIND_SCHEMA_DRIFT),
+    ("unknown table", KIND_SCHEMA_DRIFT),
+    ("doesn't exist", KIND_SCHEMA_DRIFT),
+    ("does not exist", KIND_SCHEMA_DRIFT),
+    ("no such column", KIND_SCHEMA_DRIFT),
+    ("no such table", KIND_SCHEMA_DRIFT),
+    ("duplicate entry", KIND_CONSTRAINT),
+    ("unique constraint", KIND_CONSTRAINT),
+    ("cannot be null", KIND_CONSTRAINT),
+    ("doesn't have a default value", KIND_CONSTRAINT),
+    ("data too long", KIND_DATA_INVALID),
+    ("out of range", KIND_DATA_INVALID),
+    ("incorrect string value", KIND_DATA_INVALID),
+    ("value too long", KIND_DATA_INVALID),
+    ("fernet key", KIND_ENCRYPTION),
+    ("invalidtoken", KIND_ENCRYPTION),
+    ("decryption failed", KIND_ENCRYPTION),
+    ("deadlock", KIND_LOCK),
+    ("lock wait timeout", KIND_LOCK),
+    ("gone away", KIND_CONNECTION),
+    ("lost connection", KIND_CONNECTION),
+    ("can't connect", KIND_CONNECTION),
+    ("too many connections", KIND_CONNECTION),
+)
+
 _EXEC_HEADER_RE = re.compile(
     r"\[exit_code=(-?\d+) cwd=(.*?) duration_ms=(\d+)"
     r"(?: output_bytes=(\d+) truncated=(\w+))?\]"
@@ -156,6 +270,11 @@ class WorkspaceRunContext:
     #: Issue #721 — in-run warnings drained by the runner into `warning`
     #: SSE events.  A delegated child shares its parent's list.
     warnings: list[dict[str, Any]] = field(default_factory=list)
+    #: Issue #741 — fingerprints of the gated actions whose approval request
+    #: already failed to persist in this run, so a second failure for the same
+    #: action is reported as terminal instead of asking for another retry.
+    #: A delegated child shares its parent's list, like `warnings`.
+    approval_failures: list[str] = field(default_factory=list)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -277,6 +396,7 @@ def begin_child_run(
         access=parent.access,
         workspace_path=parent.workspace_path,
         warnings=parent.warnings,
+        approval_failures=parent.approval_failures,
     )
     return _current_context.set(child)
 
@@ -664,6 +784,170 @@ def _action_label(remote_tool: str) -> str:
     return f"workspace {kind} (workspace_{remote_tool})"
 
 
+def _persist_exception_chain(exc: BaseException | None) -> list[BaseException]:
+    """Walk the cause/orig chain of a persistence failure (Issue #741)."""
+
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current = exc
+    while current is not None and id(current) not in seen and len(chain) < 8:
+        seen.add(id(current))
+        chain.append(current)
+        following = None
+        for attr in ("cause", "orig", "__cause__", "__context__"):
+            candidate = getattr(current, attr, None)
+            if isinstance(candidate, BaseException):
+                following = candidate
+                break
+        current = following
+    return chain
+
+
+def _classify_persist_error(
+    exc: BaseException | None,
+) -> tuple[str, bool]:
+    """Classify an approval persistence/approval failure (Issue #741).
+
+    Returns ``(kind, retryable)``.  The MySQL error number carried by the
+    driver exception is the primary signal (SQLAlchemy maps the same failure
+    to different classes), then the exception class name, then the message.
+    Deterministic causes are ``retryable=False``; connection, lock, timeout and
+    unclassified failures stay ``retryable=True``.
+    """
+
+    chain = _persist_exception_chain(exc)
+    names = {type(item).__name__ for item in chain}
+    errnos: list[int] = []
+    lowered = ""
+    for item in chain:
+        lowered += " " + str(item).lower()
+        for candidate in (item, getattr(item, "orig", None)):
+            args = getattr(candidate, "args", None)
+            if args and isinstance(args[0], int) and not isinstance(args[0], bool):
+                errnos.append(args[0])
+
+    for errno in errnos:
+        kind = _ERRNO_KINDS.get(errno)
+        if kind is not None:
+            return kind, kind not in _DETERMINISTIC_KINDS
+    for name in sorted(names):
+        kind = _DETERMINISTIC_EXC_NAMES.get(name)
+        if kind is not None:
+            return kind, False
+        kind = _TRANSIENT_EXC_NAMES.get(name)
+        if kind is not None:
+            return kind, True
+    for needle, kind in _TEXT_KINDS:
+        if needle in lowered:
+            return kind, kind not in _DETERMINISTIC_KINDS
+    return KIND_UNKNOWN, True
+
+
+def _action_fingerprint(
+    remote_tool: str,
+    arguments: dict[str, Any],
+    error_data: dict[str, Any] | None,
+) -> str:
+    """Identify one gated action across persist attempts (Issue #741)."""
+
+    if isinstance(error_data, dict):
+        for key in ("command_hash", "plan_sha256"):
+            value = error_data.get(key)
+            if isinstance(value, str) and value:
+                return f"{remote_tool}:{key}:{value}"
+    command = arguments.get("command")
+    if isinstance(command, str) and command:
+        digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
+        return f"{remote_tool}:command:{digest}"
+    return f"{remote_tool}:path:{arguments.get('path') or ''}"
+
+
+def _note_approval_failure(
+    context: WorkspaceRunContext, action_key: str
+) -> bool:
+    """Record one terminal persist failure; return whether it repeats (#741)."""
+
+    repeated = action_key in context.approval_failures
+    context.approval_failures.append(action_key)
+    return repeated
+
+
+def _approval_failure_copy(
+    *,
+    remote_tool: str,
+    stage: str,
+    kind: str,
+    retryable: bool,
+    detail: str,
+    error_type: str | None = None,
+    attempts: int | None = None,
+    repeated: bool = False,
+) -> dict[str, Any]:
+    """Wording for the tool result and the ``warning`` event (Issue #741).
+
+    One builder decides the text for the model and for the user, so the two
+    surfaces can never disagree about whether an identical retry makes sense.
+    """
+
+    label = _action_label(remote_tool)
+    if stage == "persist":
+        what = "its approval request could not be saved"
+        if attempts:
+            what += f" after {attempts} attempt(s)"
+        noun = "storage failure"
+    else:
+        what = "its approval grant could not be approved"
+        noun = "failure"
+
+    cause = detail
+    if error_type and not detail.startswith(error_type):
+        cause = f"{error_type}: {detail}"
+
+    if repeated:
+        tool_tail = (
+            "retryable=false - this action already failed to persist earlier "
+            "in this run, so an identical call will fail again: do not retry "
+            "it; report the failure to the user."
+        )
+        warning_tail = (
+            "This action already failed earlier in this run, so an identical "
+            "call will fail again — do not retry it; report this to the user."
+        )
+    elif retryable:
+        tool_tail = (
+            f"retryable=true - this is a transient hub {noun}, not a "
+            "permission decision: retry the identical call."
+        )
+        warning_tail = (
+            "This is a transient hub error — the action can be retried."
+        )
+    else:
+        tool_tail = (
+            f"retryable=false - this is a deterministic hub error ({kind}), "
+            "not a permission decision and not a transient failure: do not "
+            "retry the identical call; report the failure to the user."
+        )
+        warning_tail = (
+            f"This is a deterministic hub error ({kind}) — do not retry it; "
+            "report this to the user."
+        )
+
+    return {
+        "tool_result": (
+            f"Error: approval_state_error - the {label} was not executed "
+            f"because {what}. {tool_tail} Underlying error: {detail}"
+        ),
+        "message": (
+            f"The {label} did not run: {what}, so the run skipped it. "
+            f"{warning_tail} Cause: {cause}"
+        ),
+        "retryable": bool(retryable),
+        "terminal": not retryable,
+        "error_kind": kind,
+        "error_type": error_type,
+    }
+
+
 def _record_warning(
     context: WorkspaceRunContext,
     *,
@@ -671,29 +955,44 @@ def _record_warning(
     remote_tool: str,
     tool_call_id: str | None,
     detail: str,
-) -> None:
-    """Queue the ``warning`` SSE payload for a gate failure (Issue #721)."""
+    kind: str = KIND_UNKNOWN,
+    retryable: bool = True,
+    error_type: str | None = None,
+    repeated: bool = False,
+    attempts: int | None = None,
+) -> dict[str, Any]:
+    """Queue the ``warning`` SSE payload for a gate failure (Issues #721, #741).
 
-    label = _action_label(remote_tool)
-    context.warnings.append(
-        {
-            "code": _WARNING_CODE_APPROVAL_STATE,
-            "stage": stage,
-            "tool": f"workspace_{remote_tool}",
-            "tool_call_id": tool_call_id,
-            "retryable": True,
-            "detail": detail,
-            "message": (
-                f"The {label} did not run: its approval request could not "
-                "be saved, so the run skipped it. This is a transient hub "
-                "error — the action can be retried."
-                if stage == "persist"
-                else f"The {label} did not run: its approval grant could "
-                "not be approved. This is a transient hub error — the "
-                "action can be retried."
-            ),
-        }
+    The payload carries the classification (``error_kind``, ``error_type``,
+    ``retryable``, ``terminal``) and a ``message`` built from it, so the UI can
+    show *why* a gated action did not run instead of always claiming a
+    transient hub error.
+    """
+
+    copy = _approval_failure_copy(
+        remote_tool=remote_tool,
+        stage=stage,
+        kind=kind,
+        retryable=retryable,
+        detail=detail,
+        error_type=error_type,
+        attempts=attempts,
+        repeated=repeated,
     )
+    payload = {
+        "code": _WARNING_CODE_APPROVAL_STATE,
+        "stage": stage,
+        "tool": f"workspace_{remote_tool}",
+        "tool_call_id": tool_call_id,
+        "retryable": copy["retryable"],
+        "terminal": copy["terminal"],
+        "error_kind": copy["error_kind"],
+        "error_type": copy["error_type"],
+        "detail": detail,
+        "message": copy["message"],
+    }
+    context.warnings.append(payload)
+    return copy
 
 
 async def _audit_failure(
@@ -922,12 +1221,22 @@ async def _create_pending_write(
 
 
 class ApprovalPersistenceError(RuntimeError):
-    """The pending approval row could not be created or recovered."""
+    """The pending approval row could not be created or recovered.
 
-    def __init__(self, detail: str, attempts: int) -> None:
+    Issue #741 — carries the underlying exception so the failure can be
+    classified (deterministic vs transient) and named in the warning.
+    """
+
+    def __init__(
+        self,
+        detail: str,
+        attempts: int,
+        cause: BaseException | None = None,
+    ) -> None:
         super().__init__(detail)
         self.detail = detail
         self.attempts = attempts
+        self.cause = cause
 
 
 async def _existing_pending_payload(
@@ -1020,7 +1329,7 @@ async def _persist_pending(
                 await asyncio.sleep(_PENDING_RETRY_DELAY_S)
                 continue
             raise ApprovalPersistenceError(
-                _exception_detail(exc), attempts=2
+                _exception_detail(exc), attempts=2, cause=exc
             ) from exc
 
 
@@ -1034,8 +1343,27 @@ async def _pending_persist_failed(
     exc: BaseException,
     detail: str,
     attempts: int,
+    action_key: str | None = None,
 ) -> str:
-    """Audit, warn and format a pending-approval persistence failure."""
+    """Audit, warn and format a pending-approval persistence failure.
+
+    Issue #741 — the failure is classified first, so the tool result and the
+    ``warning`` event say whether an identical retry can work, name the
+    exception class and carry the real cause.  A second failure for the same
+    action in one run is terminal: the model is told not to retry.
+    """
+
+    cause = (
+        getattr(exc, "cause", None)
+        or getattr(exc, "__cause__", None)
+        or exc
+    )
+    kind, retryable = _classify_persist_error(cause)
+    repeated = False
+    if action_key:
+        repeated = _note_approval_failure(context, action_key)
+        if repeated:
+            retryable = False
 
     await _audit_failure(
         context=context,
@@ -1046,30 +1374,32 @@ async def _pending_persist_failed(
         result="failed",
         error_detail=detail,
     )
-    _record_warning(
+    copy = _record_warning(
         context,
         stage="persist",
         remote_tool=remote_tool,
         tool_call_id=tool_call_id,
         detail=detail,
+        kind=kind,
+        retryable=retryable,
+        error_type=type(cause).__name__,
+        repeated=repeated,
+        attempts=attempts,
     )
     logger.error(
         "Failed to persist workspace approval request after %d attempt(s) "
-        "(session=%s run=%s tool=%s): %s",
+        "(session=%s run=%s tool=%s kind=%s retryable=%s repeated=%s): %s",
         attempts,
         context.session_id,
         context.run_id,
         remote_tool,
+        kind,
+        copy["retryable"],
+        repeated,
         detail,
         exc_info=getattr(exc, "__cause__", None) or exc,
     )
-    return (
-        f"Error: approval_state_error - the {_action_label(remote_tool)} was "
-        f"not executed because its approval request could not be saved after "
-        f"{attempts} attempt(s). retryable=true - this is a transient hub "
-        "storage failure, not a permission decision: retry the identical "
-        f"call. Underlying error: {detail}"
-    )
+    return copy["tool_result"]
 
 
 async def _mark_failed(request_id: str, error_code: str) -> None:
@@ -1249,6 +1579,7 @@ async def _auto_approve_granted(
             exc=exc,
             detail=exc.detail,
             attempts=exc.attempts,
+            action_key=_action_fingerprint(remote_tool, arguments, error_data),
         )
     except Exception as exc:  # noqa: BLE001 - defensive: same named failure
         return await _pending_persist_failed(
@@ -1260,12 +1591,14 @@ async def _auto_approve_granted(
             exc=exc,
             detail=_exception_detail(exc),
             attempts=1,
+            action_key=_action_fingerprint(remote_tool, arguments, error_data),
         )
 
     try:
         grant = await _approve_as_grant(context, connection, request_id)
     except Exception as exc:  # noqa: BLE001 - named tool result for the model
         detail = _exception_detail(exc)
+        kind, retryable = _classify_persist_error(exc)
         await _audit_failure(
             context=context,
             connection=connection,
@@ -1275,30 +1608,29 @@ async def _auto_approve_granted(
             result="failed",
             error_detail=detail,
         )
-        _record_warning(
+        copy = _record_warning(
             context,
             stage="approve",
             remote_tool=remote_tool,
             tool_call_id=tool_call_id,
             detail=detail,
+            kind=kind,
+            retryable=retryable,
+            error_type=type(exc).__name__,
         )
         logger.error(
             "Failed to auto-approve workspace action "
-            "(session=%s run=%s tool=%s): %s",
+            "(session=%s run=%s tool=%s kind=%s retryable=%s): %s",
             context.session_id,
             context.run_id,
             remote_tool,
+            kind,
+            copy["retryable"],
             detail,
             exc_info=exc,
         )
         await _mark_failed(request_id, "approval_state_error")
-        return (
-            f"Error: approval_state_error - the {_action_label(remote_tool)} "
-            "was not executed because its approval grant could not be "
-            "approved. retryable=true - this is a transient hub failure, not "
-            "a permission decision: retry the identical call. Underlying "
-            f"error: {detail}"
-        )
+        return copy["tool_result"]
 
     result_text, _outcome = await _execute_grant(
         grant, mcp_tool=container, cap_chars=None
@@ -1553,7 +1885,7 @@ async def _invoke(
                 # The approval row is the durable proof the user can decide
                 # on.  Never turn a persistence failure into a silent generic
                 # "Function failed": audit it, warn the user, and tell the
-                # model explicitly that the call may be retried (Issue #721).
+                # model whether a retry can work (Issues #721, #741).
                 return await _pending_persist_failed(
                     context=context,
                     connection=connection,
@@ -1563,6 +1895,9 @@ async def _invoke(
                     exc=exc,
                     detail=exc.detail,
                     attempts=exc.attempts,
+                    action_key=_action_fingerprint(
+                        remote_tool, arguments, parsed[2]
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001 - defensive: same named failure
                 return await _pending_persist_failed(
@@ -1574,6 +1909,9 @@ async def _invoke(
                     exc=exc,
                     detail=_exception_detail(exc),
                     attempts=1,
+                    action_key=_action_fingerprint(
+                        remote_tool, arguments, parsed[2]
+                    ),
                 )
 
             if remote_tool in WRITE_TOOLS:

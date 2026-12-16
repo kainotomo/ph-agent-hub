@@ -622,11 +622,19 @@ install leaves the workspace without tools rather than running an old binary.
   session-level auto-approval) retries the insert once (0.25 s) and recovers a
   row that actually landed, because the insert is idempotent by request id.
   If it still fails, the call returns the explicit named tool result
-  `approval_state_error` that names the workspace action, carries
-  `retryable=true` and the underlying exception, the failed audit row records
-  the same detail in `error_detail`, and a `warning` SSE event
+  `approval_state_error` that names the workspace action, the underlying
+  exception and whether a retry can work; the failed audit row records the
+  same detail in `error_detail`, and a `warning` SSE event
   (`code: workspace_approval_state_error`) tells the user the action did not
-  run; the run continues (Issue #721).
+  run; the run continues (Issue #721).  The failure is classified
+  (`workspace_gate._classify_persist_error` → `error_kind`, `error_type`,
+  `retryable`, `terminal`): schema drift, constraint/data/encryption and
+  programming errors are deterministic (`retryable=false`, tool result says
+  *do not retry*), while connection, lock, pool-timeout and unclassified
+  failures stay `retryable=true` (Issue #741).  The same persist failure for
+  the same action (tool + command hash / plan hash) a second time in one run
+  is always terminal, in the tool result and in the warning `message`, and the
+  failure history is shared with delegated child runs like the warning list.
 - Token mismatch/expiry/replay: the helper refuses; the hub audits
   `token_rejected`/`failed` and the model receives an error tool result.
 - A reviewed file changed between plan and apply: `stale_patch`, no write,

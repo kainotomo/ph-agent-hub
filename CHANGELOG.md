@@ -11,6 +11,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspace terminal transport: SSH PTY over WebSocket (backend, Issue #737)**
+  — a session bound to an enabled workspace connection can now open a real
+  interactive shell at
+  `GET /api/workspace/sessions/{session_id}/terminal` (WebSocket).  The route
+  authenticates with the user's JWT from `?token=` (or an `Authorization:
+  Bearer` header), reuses the file API's session/ownership/workspace
+  resolution, and refuses unknown/foreign sessions, sessions with no binding,
+  demo tenants (and demo/guest tokens) before any SSH work.  The shell is a
+  **plain SSH PTY on the connection** opened with the caller's own key and the
+  connection's pinned host key, starting `$SHELL` (else `/bin/sh`) in the
+  session's workspace directory; it is **not** confined and intentionally has
+  the SSH user's full permissions (no helper, no Landlock, no network denial).
+  Server→client PTY output is binary; JSON control frames carry the opening
+  `{"type":"ready","terminal_id","cols","rows"}`, `resize`, `exit` and named
+  `error` codes (`host_key_mismatch`, `auth_failed`, `host_unreachable`,
+  `pty_unavailable`, `ssh_unavailable`, `terminal_limit`, `input_limit`,
+  `slow_consumer`, `bad_frame`, …).  Terminals are addressed by UUID; a
+  supplied `terminal_id` without `create=true` is reattach-only and an
+  unknown id answers `terminal_not_found` without allocating, while
+  `create=true` is idempotent for a live terminal owned by the same
+  session/user.  A terminal keeps a bounded output replay buffer and is
+  **retained** when its last socket disconnects, so a reload/reconnect can
+  reattach and replay the screen; multiple sockets may attach, the newest owns
+  input (older attachments get `not_writer` and never forward), and per-frame
+  and per-second input ceilings plus bounded per-attachment queues with an
+  explicit slow-consumer disconnect guard hub memory.  An idle reaper (2 h by
+  default, 60 s sweep) closes only detached terminals; explicit `close`, a
+  remote process exit, the reaper and hub shutdown terminate the PTY process
+  tree/SSH connection (with close failures logged and recorded), and the
+  manager is stopped/closed on app shutdown.  Terminal lifecycle is written to
+  the existing workspace audit log as `workspace.terminal_open` /
+  `workspace.terminal_close` with tenant, user, session, connection, terminal
+  id, exit code, duration and reason — never typed command text or output.
+  New `WORKSPACE_TERMINAL_*` settings cover caps (8 per session, 32 per user),
+  PTY size (max 500×200), input limits, replay/queue bounds and idle/reap
+  intervals.  Development nginx gets a dedicated WebSocket location before the
+  generic `/api/` SSE block (HTTP/1.1 upgrade, no buffering/cache, 2 h read
+  timeout); production Traefik already forwards HTTP/1.1 WebSockets with no
+  change needed.  Tests: `backend/tests/test_workspace_terminal.py`
+  (auth/ownership/pre-SSH refusals, pinned-key + caller-key connect, SSH/PTY
+  named failures, the full ready/input/output/resize/exit protocol, control
+  characters and split UTF-8, close vs detach/retain/replay, caps, idle
+  reaper, input limits, slow consumer, audit without command text, plus an
+  opt-in `@pytest.mark.e2e` real-SSH test).
 - **Workspace right rail: workspace search (name/path, ignore rules,
   exclusions) (Issue #735)** — the Files tab now has a search field in its
   header (collapsed behind the magnifier), backed by

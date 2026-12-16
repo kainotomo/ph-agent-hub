@@ -315,6 +315,42 @@ class Settings(BaseSettings):
     read during a search.  Bytes past the cap are ignored; an unreadable or
     missing ignore file is skipped without failing the search."""
 
+    # --- Remote Workspaces — terminal transport (Issue #737) ---
+    WORKSPACE_TERMINAL_MAX_PER_SESSION: int = 8
+    """Maximum live terminal sessions for one chat session.  A further
+    allocation (or a reattach-only request without ``create=true``) is refused
+    with the named ``terminal_limit`` error; reattaching to an already live
+    terminal does not consume another slot."""
+    WORKSPACE_TERMINAL_MAX_PER_USER: int = 32
+    """Maximum live terminal sessions across all chat sessions for one user.
+    Exceeding it is refused with the same ``terminal_limit`` error."""
+    WORKSPACE_TERMINAL_MAX_COLS: int = 500
+    """Largest PTY width (columns) a client may request.  Resize/allocate
+    dimensions are clamped, never refused."""
+    WORKSPACE_TERMINAL_MAX_ROWS: int = 200
+    """Largest PTY height (rows) a client may request.  Clamped like columns."""
+    WORKSPACE_TERMINAL_INPUT_MAX_FRAME_BYTES: int = 64 * 1024
+    """Maximum decoded bytes in one ``input`` control frame.  A larger frame
+    is answered with the named ``input_limit`` error and the socket is closed;
+    nothing is forwarded to the PTY."""
+    WORKSPACE_TERMINAL_INPUT_MAX_BYTES_PER_SECOND: int = 1024 * 1024
+    """Maximum decoded input bytes accepted from one attachment in a
+    one-second window.  Exceeding it closes the socket with ``input_limit``
+    instead of buffering without bound."""
+    WORKSPACE_TERMINAL_REPLAY_BUFFER_MAX_BYTES: int = 1024 * 1024
+    """Size of the per-terminal output replay buffer kept so a reattaching
+    client can restore its screen.  Oldest bytes are dropped past the cap."""
+    WORKSPACE_TERMINAL_ATTACHMENT_QUEUE_MAX_CHUNKS: int = 64
+    """Per-attachment outbound queue bound (frames).  A slow consumer whose
+    queue overflows is told ``slow_consumer`` and disconnected explicitly; the
+    server never buffers output for it without bound."""
+    WORKSPACE_TERMINAL_IDLE_SECONDS: int = 7200
+    """How long a terminal with no attached client and no activity is kept
+    before the idle reaper closes it.  A terminal with an attached client is
+    never reaped, however quiet it is."""
+    WORKSPACE_TERMINAL_REAP_INTERVAL_SECONDS: int = 60
+    """Cadence of the background sweep that closes idle detached terminals."""
+
     # --- Remote Workspaces — execution plane (Issue #693) ---
     WORKSPACE_REMOTE_EXECUTION_ENABLED: bool = True
     """When True, a session bound to a workspace connection builds the

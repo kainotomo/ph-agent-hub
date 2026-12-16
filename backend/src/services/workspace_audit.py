@@ -11,10 +11,19 @@
 #   workspace.helper_installed      — installed or updated
 #   workspace.helper_install_failed — missing artifact, denied, verify failure
 #
+# and one row on open and one on close of an interactive workspace terminal
+# (Issue #737):
+#
+#   workspace.terminal_open  — the PTY shell was opened
+#   workspace.terminal_close — the PTY shell ended (exit / explicit close /
+#                              idle reaper / hub shutdown)
+#
 # Payload rules (documented in docs/remote-workspaces.md):
 #   * never the SSH key, passphrase, environment VALUES, file content or
 #     command-output body;
 #   * the command is capped at WORKSPACE_AUDIT_COMMAND_MAX_CHARS;
+#   * terminal rows never carry typed command text or terminal output (the
+#     PTY is a plain SSH shell, not a model action);
 #   * the actor is resolved through audit_service.resolve_audit_actor, the
 #     same User table used by every other audit write (no parallel auth path).
 #
@@ -38,6 +47,9 @@ ACTION_WRITE = "workspace.write"
 #: Issue #697 — automatic helper install/update outcomes.
 ACTION_HELPER_INSTALLED = "workspace.helper_installed"
 ACTION_HELPER_INSTALL_FAILED = "workspace.helper_install_failed"
+#: Issue #737 — interactive terminal lifecycle outcomes.
+ACTION_TERMINAL_OPEN = "workspace.terminal_open"
+ACTION_TERMINAL_CLOSE = "workspace.terminal_close"
 TARGET_TYPE = "workspace_connection"
 #: Issue #721 — the free-text failure detail an audit payload may carry.
 _ERROR_DETAIL_MAX_CHARS = 300
@@ -254,6 +266,80 @@ async def record_write(
         actor_user_id=approved_by_user_id or actor_user_id,
         tenant_id=tenant_id,
         action=ACTION_WRITE,
+        target_id=(connection or {}).get("id"),
+        payload=payload,
+    )
+
+
+async def record_terminal_open(
+    *,
+    actor_user_id: str | None,
+    tenant_id: str | None,
+    session_id: str,
+    connection: dict[str, Any] | None,
+    terminal_id: str,
+    cols: int | None = None,
+    rows: int | None = None,
+) -> bool:
+    """Write the one ``workspace.terminal_open`` row for a new PTY shell.
+
+    The actor is the user whose JWT opened the socket; the payload carries
+    session/connection identity, the server-issued terminal id and the initial
+    PTY size.  Typed command text and terminal output are never recorded.
+    """
+
+    payload: dict[str, Any] = {
+        "session_id": session_id,
+        "connection": _connection_snapshot(connection),
+        "terminal_id": terminal_id,
+        "cols": cols,
+        "rows": rows,
+        "result": "opened",
+        "recorded_at": _utcnow_iso(),
+    }
+    return await _write(
+        actor_user_id=actor_user_id,
+        tenant_id=tenant_id,
+        action=ACTION_TERMINAL_OPEN,
+        target_id=(connection or {}).get("id"),
+        payload=payload,
+    )
+
+
+async def record_terminal_close(
+    *,
+    actor_user_id: str | None,
+    tenant_id: str | None,
+    session_id: str,
+    connection: dict[str, Any] | None,
+    terminal_id: str,
+    exit_code: int | None = None,
+    duration_ms: int | None = None,
+    reason: str | None = None,
+    error_code: str | None = None,
+) -> bool:
+    """Write the one ``workspace.terminal_close`` row for a PTY shell.
+
+    ``reason`` distinguishes a natural process exit from an explicit client
+    close, the idle reaper or hub shutdown; ``exit_code`` is the remote
+    process status when one is available.  No typed text or output is stored.
+    """
+
+    payload: dict[str, Any] = {
+        "session_id": session_id,
+        "connection": _connection_snapshot(connection),
+        "terminal_id": terminal_id,
+        "exit_code": exit_code,
+        "duration_ms": duration_ms,
+        "reason": reason,
+        "result": "closed",
+        **({"error_code": error_code} if error_code else {}),
+        "recorded_at": _utcnow_iso(),
+    }
+    return await _write(
+        actor_user_id=actor_user_id,
+        tenant_id=tenant_id,
+        action=ACTION_TERMINAL_CLOSE,
         target_id=(connection or {}).get("id"),
         payload=payload,
     )

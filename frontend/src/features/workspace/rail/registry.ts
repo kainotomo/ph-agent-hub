@@ -133,6 +133,30 @@ export function subscribeWorkspaceTabs(listener: () => void): () => void {
 }
 
 /**
+ * The params that identify a tab instance for `kind`.  A definition may map
+ * its params down to the fields that name the tab; without `identityParams`
+ * every param is identity, which is the #732 contract.
+ */
+export function tabIdentityParams(
+  kind: string,
+  params: WorkspaceTabParams,
+): WorkspaceTabParams {
+  const definition = getWorkspaceTabByKind(kind);
+  const select = definition?.identityParams;
+  if (!select) return params;
+  try {
+    const identity = select(params);
+    return identity &&
+      typeof identity === "object" &&
+      !Array.isArray(identity)
+      ? identity
+      : params;
+  } catch {
+    return params;
+  }
+}
+
+/**
  * `title({})` when it produces a non-empty string, `kind` when it throws or
  * returns anything else — a future title that assumes `params.filePath` must
  * never break the strip, the start page or the add menu.

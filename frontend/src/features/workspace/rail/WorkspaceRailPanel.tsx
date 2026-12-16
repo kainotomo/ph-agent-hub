@@ -39,10 +39,15 @@ import {
 import type { SessionRailStore } from "./store";
 import type {
   WorkspaceRailSnapshot,
+  WorkspaceSessionInfo,
   WorkspaceTabHandle,
   WorkspaceTabInstance,
 } from "./types";
-import { WorkspaceTabContext, useRegisteredTabs } from "./useWorkspaceRail";
+import {
+  WorkspaceSessionContext,
+  WorkspaceTabContext,
+  useRegisteredTabs,
+} from "./useWorkspaceRail";
 import { useWorkspaceConnectionState } from "./useWorkspaceConnectionState";
 import { WorkspaceStartPage } from "./WorkspaceStartPage";
 import { WorkspaceTabStrip } from "./WorkspaceTabStrip";
@@ -115,9 +120,10 @@ interface TabBodyProps {
   tab: WorkspaceTabInstance;
   tabState: Record<string, unknown>;
   actions: SessionRailStore;
+  session: WorkspaceSessionInfo;
 }
 
-function TabBody({ tab, tabState, actions }: TabBodyProps) {
+function TabBody({ tab, tabState, actions, session }: TabBodyProps) {
   const definition = getWorkspaceTabByKind(tab.kind);
   const handle = useMemo<WorkspaceTabHandle>(
     () => ({
@@ -136,15 +142,18 @@ function TabBody({ tab, tabState, actions }: TabBodyProps) {
 
   if (!definition) return null;
   return (
-    <WorkspaceTabContext.Provider value={handle}>
-      {definition.render(tab.params, handle)}
-    </WorkspaceTabContext.Provider>
+    <WorkspaceSessionContext.Provider value={session}>
+      <WorkspaceTabContext.Provider value={handle}>
+        {definition.render(tab.params, handle)}
+      </WorkspaceTabContext.Provider>
+    </WorkspaceSessionContext.Provider>
   );
 }
 
 interface WorkspaceRailPanelProps {
   snapshot: WorkspaceRailSnapshot;
   actions: SessionRailStore;
+  sessionId: string;
   connectionId: string;
   connectionName?: string | null;
   workspacePath?: string | null;
@@ -155,6 +164,7 @@ interface WorkspaceRailPanelProps {
 export function WorkspaceRailPanel({
   snapshot,
   actions,
+  sessionId,
   connectionId,
   connectionName,
   workspacePath,
@@ -164,6 +174,17 @@ export function WorkspaceRailPanel({
     useWorkspaceConnectionState(connectionId, snapshot.expanded);
   const dragState = useRef<{ startX: number; startWidth: number } | null>(null);
   const [dragging, setDragging] = useState(false);
+
+  const sessionInfo = useMemo<WorkspaceSessionInfo>(
+    () => ({
+      sessionId,
+      connectionId,
+      connectionName: connectionName ?? null,
+      workspacePath: workspacePath ?? null,
+      openTab: actions.openTab,
+    }),
+    [sessionId, connectionId, connectionName, workspacePath, actions.openTab],
+  );
 
   const collapse = () => actions.setExpanded(false);
 
@@ -396,6 +417,7 @@ export function WorkspaceRailPanel({
               tab={tab}
               tabState={snapshot.tabState[tab.id] ?? EMPTY_STATE}
               actions={actions}
+              session={sessionInfo}
             />
           </div>
         ))

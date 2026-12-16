@@ -96,13 +96,21 @@ async function doRefreshOnce(): Promise<string | null> {
 export interface ApiOptions extends Omit<RequestInit, "body"> {
   body?: unknown;
   skipAuth?: boolean;
+  /** Default: JSON when the response is JSON, otherwise text. */
+  responseType?: "json" | "text" | "blob";
 }
 
 export async function api<T = unknown>(
   path: string,
   options: ApiOptions = {},
 ): Promise<T> {
-  const { skipAuth, body, headers: extraHeaders, ...rest } = options;
+  const {
+    skipAuth,
+    body,
+    headers: extraHeaders,
+    responseType,
+    ...rest
+  } = options;
 
   const headers: Record<string, string> = {
     ...(extraHeaders as Record<string, string>),
@@ -156,20 +164,32 @@ export async function api<T = unknown>(
   }
 
   const contentType = res.headers.get("content-type") || "";
-  if (contentType.includes("application/json")) {
-    const data = await res.json();
-    if (!res.ok) {
+  if (!res.ok) {
+    if (contentType.includes("application/json")) {
+      const data = await res.json();
       const detail = Array.isArray(data.detail)
         ? data.detail.map((e: { msg: string }) => e.msg).join("; ")
         : data.detail;
-      throw new ApiError(res.status, detail || JSON.stringify(data));
+      const code =
+        data && typeof data === "object" && typeof data.code === "string"
+          ? data.code
+          : null;
+      throw new ApiError(
+        res.status,
+        detail || JSON.stringify(data),
+        code,
+        data,
+      );
     }
-    return data as T;
-  }
-
-  if (!res.ok) {
     const text = await res.text();
     throw new ApiError(res.status, text || res.statusText);
+  }
+
+  if (responseType === "blob") {
+    return (await res.blob()) as T;
+  }
+  if (contentType.includes("application/json")) {
+    return (await res.json()) as T;
   }
 
   return (await res.text()) as unknown as T;
@@ -177,9 +197,23 @@ export async function api<T = unknown>(
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /**
+   * The named error code from the JSON error body (`{ detail, code, … }`),
+   * when the server sent one.  File/path failures rely on it for wording.
+   */
+  code: string | null;
+  /** The parsed JSON error body, when there was one. */
+  data: unknown;
+  constructor(
+    status: number,
+    message: string,
+    code: string | null = null,
+    data: unknown = null,
+  ) {
     super(message);
     this.status = status;
+    this.code = code;
+    this.data = data;
     this.name = "ApiError";
   }
 }

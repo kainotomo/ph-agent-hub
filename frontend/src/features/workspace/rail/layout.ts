@@ -7,7 +7,11 @@
 // and a tab whose kind is no longer registered is dropped on restore.
 // =============================================================================
 
-import { getWorkspaceTabByKind, safeTabTitle } from "./registry";
+import {
+  getWorkspaceTabByKind,
+  safeTabTitle,
+  tabIdentityParams,
+} from "./registry";
 import { tabInstanceId } from "./paramsKey";
 import type {
   PersistedRailLayout,
@@ -107,7 +111,7 @@ function normalisePersistedTab(raw: unknown): WorkspaceTabInstance | null {
       : null;
 
   return {
-    id: tabInstanceId(kind, params),
+    id: tabInstanceId(kind, tabIdentityParams(kind, params)),
     kind,
     params,
     title: storedTitle ?? safeTabTitle(definition),

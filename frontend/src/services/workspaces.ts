@@ -219,6 +219,116 @@ export function listWorkspaceFolders(
 }
 
 // ---------------------------------------------------------------------------
+// Session workspace files (Issue #733)
+// ---------------------------------------------------------------------------
+
+/** Server-side kind of one entry inside a session workspace. */
+export type SessionFileKind = "file" | "directory" | "other";
+
+export interface SessionFileEntry {
+  name: string;
+  type: SessionFileKind;
+  /** Bytes for a regular file, `null` otherwise. */
+  size: number | null;
+}
+
+export interface SessionFileListing {
+  /** Relative to the session workspace root; `""` is the root itself. */
+  path: string;
+  absolute_path: string;
+  entries: SessionFileEntry[];
+  truncated: boolean;
+}
+
+export interface SessionFileStat {
+  path: string;
+  absolute_path: string;
+  kind: SessionFileKind;
+  size: number | null;
+  /** Opaque equality token (mtime + size). */
+  version: string;
+}
+
+export interface SessionFileTextPage {
+  path: string;
+  /** 1-based, echoed. */
+  offset: number;
+  text: string;
+  lines: number;
+  eof: boolean;
+  version: string;
+  total_lines: number;
+  size: number;
+}
+
+function sessionFilesPath(sessionId: string, suffix = ""): string {
+  return `/workspace/sessions/${encodeURIComponent(sessionId)}/files${suffix}`;
+}
+
+function withQuery(path: string, params: URLSearchParams): string {
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
+}
+
+/** List one directory level.  `path` is relative to the session root. */
+export function listSessionFiles(
+  sessionId: string,
+  path = "",
+  includeHidden = false,
+): Promise<SessionFileListing> {
+  const params = new URLSearchParams();
+  if (path) params.set("path", path);
+  if (includeHidden) params.set("include_hidden", "true");
+  return api<SessionFileListing>(
+    withQuery(sessionFilesPath(sessionId), params),
+  );
+}
+
+/** Metadata for one path inside the session workspace root. */
+export function statSessionFile(
+  sessionId: string,
+  path = "",
+): Promise<SessionFileStat> {
+  const params = new URLSearchParams();
+  if (path) params.set("path", path);
+  return api<SessionFileStat>(
+    withQuery(sessionFilesPath(sessionId, "/stat"), params),
+  );
+}
+
+/** One page of lines of a UTF-8 text file (`offset` is 1-based). */
+export function readSessionFile(
+  sessionId: string,
+  path: string,
+  offset = 1,
+  limit?: number,
+): Promise<SessionFileTextPage> {
+  const params = new URLSearchParams();
+  params.set("path", path);
+  params.set("offset", String(offset));
+  if (limit !== undefined) params.set("limit", String(limit));
+  return api<SessionFileTextPage>(
+    withQuery(sessionFilesPath(sessionId, "/read"), params),
+  );
+}
+
+/**
+ * The complete bytes of one file.  The server sends the file's content type,
+ * which the browser keeps on the returned `Blob.type`.
+ */
+export function readSessionFileBytes(
+  sessionId: string,
+  path: string,
+): Promise<Blob> {
+  const params = new URLSearchParams();
+  params.set("path", path);
+  return api<Blob>(
+    withQuery(sessionFilesPath(sessionId, "/bytes"), params),
+    { responseType: "blob" },
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Per-user SSH keys
 // ---------------------------------------------------------------------------
 

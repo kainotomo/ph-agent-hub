@@ -13,6 +13,7 @@ import { getSessionRailStore, type SessionRailStore } from "./store";
 import type {
   RegisteredWorkspaceTab,
   WorkspaceRailSnapshot,
+  WorkspaceSessionInfo,
   WorkspaceTabHandle,
   WorkspaceTabParams,
 } from "./types";
@@ -48,4 +49,18 @@ export function useWorkspaceTab<
     );
   }
   return handle as unknown as WorkspaceTabHandle<P>;
+}
+
+/** Session facts + shell actions available to every tab body. */
+export const WorkspaceSessionContext =
+  createContext<WorkspaceSessionInfo | null>(null);
+
+export function useWorkspaceSession(): WorkspaceSessionInfo {
+  const session = useContext(WorkspaceSessionContext);
+  if (!session) {
+    throw new Error(
+      "useWorkspaceSession() must be used inside a workspace tab body",
+    );
+  }
+  return session;
 }

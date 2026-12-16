@@ -279,6 +279,24 @@ class Settings(BaseSettings):
     WORKSPACE_FOLDER_LIST_MAX_ENTRIES: int = 500
     """Maximum number of sub-folders returned for one listing level."""
 
+    # --- Remote Workspaces — session file API (Issue #733) ---
+    WORKSPACE_FILES_RATE_LIMIT: str = "240/minute"
+    """Rate limit for the session file API (list / stat / read / bytes)."""
+    WORKSPACE_FILES_LIST_MAX_ENTRIES: int = 2000
+    """Maximum entries returned for one directory listing level.  A longer
+    directory is cut and the response carries ``truncated: true``."""
+    WORKSPACE_FILES_READ_MAX_BYTES: int = 2 * 1024 * 1024
+    """Largest file the paged text preview loads in full; above it the
+    endpoint answers ``too_large`` instead of a partial page."""
+    WORKSPACE_FILES_READ_DEFAULT_LINES: int = 500
+    """Lines returned by a text page when the caller does not pass ``limit``."""
+    WORKSPACE_FILES_READ_MAX_LINES: int = 2000
+    """Server page size: a ``limit`` above it is clamped, never refused."""
+    WORKSPACE_FILES_BYTES_MAX_BYTES: int = 8 * 1024 * 1024
+    """Largest file the raw-bytes endpoint returns; above it ``too_large``."""
+    WORKSPACE_FILES_CALL_TIMEOUT_SECONDS: int = 30
+    """Wall-clock deadline for one file API call (connect + SFTP work)."""
+
     # --- Remote Workspaces — execution plane (Issue #693) ---
     WORKSPACE_REMOTE_EXECUTION_ENABLED: bool = True
     """When True, a session bound to a workspace connection builds the

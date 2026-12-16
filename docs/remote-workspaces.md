@@ -195,6 +195,92 @@ and `PUT /chat/session/{id}/workspace`) verifies the folder:
 A connectivity blip therefore never blocks starting a chat, while a typo is
 reported while the field is still in focus.
 
+### 3.3 Session file API (Issue #733)
+
+Read-only HTTP routes that let the browser list, stat and read files inside
+**one session's** workspace root, over the same verified SSH/SFTP path as 3.2
+(`workspace_ssh.connect_for_helper`, pinned host key, the caller's own key).
+No helper involvement, no protocol bump, and **no agent involvement**: nothing
+here goes through the LLM tool channel or enters the model context.  Nothing in
+this issue writes to the workspace.
+
+The root belongs to the *session* binding, never to a request parameter:
+
+```
+session_id -> sessions.workspace_connection_id + sessions.workspace_path
+           -> connection.root_path [/ workspace_path]   (server-side only)
+```
+
+- A session that does not exist, or belongs to another user or tenant, is a
+  **404** — the same answer the connection routes give, so a session id cannot
+  be probed.
+- A session with no binding answers `{"code": "no_workspace"}` (HTTP 400), so
+  the UI can tell "this session has no workspace" from "that file is missing".
+  A binding cannot outlive the key it needs: removing the SSH key unbinds the
+  session (Issue #692), so the API again answers `no_workspace`.
+- A disabled connection answers `connection_disabled` and a missing key
+  `credential_missing` — both named errors, never a 500.
+
+**Confinement** reproduces the guarantee `remote/internal/safefs/safefs.go`
+gives the agent's helper, in the hub, because a client path is never trusted:
+
+- a client path is always relative; an absolute path or any `..` component is
+  refused `outside_workspace` **before** any SSH connection is opened;
+- the root is resolved with `realpath` (the root itself may be a symlink) and
+  the requested path is resolved with `realpath` too, then compared against the
+  resolved root — so a symlink that leaves the root is `outside_workspace`;
+- a symlink that stays **inside** the root is followed.  This differs
+  deliberately from 3.2, which refuses every symlink because a stored folder is
+  handed to the helper;
+- symlink entries inside a listing are reported as `type: "other"` (no
+  per-entry resolution), so one directory listing stays one round trip.
+
+| Route | Returns |
+|---|---|
+| `GET /api/workspace/sessions/{id}/files?path=&include_hidden=false` | `{ path, absolute_path, entries: [{ name, type, size? }], truncated }` |
+| `GET /api/workspace/sessions/{id}/files/stat?path=` | `{ path, absolute_path, kind, size, version }` |
+| `GET /api/workspace/sessions/{id}/files/read?path=&offset=1&limit=` | `{ path, offset, text, lines, eof, version, total_lines, size }` |
+| `GET /api/workspace/sessions/{id}/files/bytes?path=` | the raw file, `Content-Type` from the suffix |
+
+- **list** — directories first, then files/`other`, case-insensitive *natural*
+  name order (`file2` before `file10`).  Entries starting with `.` are left out
+  unless `include_hidden=true`.  A level longer than
+  `WORKSPACE_FILES_LIST_MAX_ENTRIES` (default 2 000) is cut with
+  `truncated: true` rather than paged.  A non-directory is `not_directory`.
+- **stat** — `version` is an opaque equality token (`<mtime>:<size>`); it is
+  never persisted and never compared as a timestamp.  `kind` is
+  `file` | `directory` | `other`.
+- **read** — `offset` is 1-based, `limit` is clamped to
+  `WORKSPACE_FILES_READ_MAX_LINES` (default 2 000; the default page is 500
+  lines) and never refused; `lines` counts the lines in this page and `eof`
+  marks the last one.  UTF-8 only: a file with a NUL byte or invalid UTF-8 is
+  `not_text` (HTTP 415) rather than rendered as mojibake, and a file above
+  `WORKSPACE_FILES_READ_MAX_BYTES` (default 2 MiB) is `too_large` (413) rather
+  than a partial page.  A trailing newline does not add a phantom line.
+- **bytes** — the complete file under `WORKSPACE_FILES_BYTES_MAX_BYTES`
+  (default 8 MiB), `Content-Type` from a known-suffix table with a `mimetypes`
+  fallback that answers `application/octet-stream` when the host mime database
+  is missing or unreadable; above the cap, `too_large`.
+
+Named error codes in the body (`{"detail": ..., "code": ...}`), rendered by the
+app's existing `AppException` handler: `not_found`, `outside_workspace`,
+`invalid_path`, `not_directory`, `not_file`, `not_text`, `too_large`,
+`permission_denied`, `no_workspace`, `credential_missing`,
+`connection_disabled`, plus every transport code `workspace_ssh` already maps
+(`host_key_unpinned`, `host_key_mismatch`, `auth_failed`, `timeout`, ...).  Path
+codes answer 4xx (`not_found` 404, `outside_workspace` / `invalid_path` /
+`not_directory` / `not_file` / `no_workspace` / `credential_missing` 400,
+`permission_denied` 403, `not_text` 415, `too_large` 413), `connection_disabled`
+and `host_key_unpinned` 409, and transport codes 502 (timeout 504).
+
+Reads are not audited and file contents are never logged.  A **transport**
+failure records the named code on the connection row (`last_error`, the trail
+the connection test and the helper installer already write) and a later success
+clears it; a path problem is not a connection failure.  Each call is bounded by
+`WORKSPACE_FILES_CALL_TIMEOUT_SECONDS` (default 30) and rate-limited by
+`WORKSPACE_FILES_RATE_LIMIT` (default 240/minute).  Nothing in a response leaks
+the host's absolute root beyond the requested entry's own `absolute_path`.
+
 ## 4. Host-key pinning
 
 Host keys are pinned explicitly; there is no silent trust-on-first-use.
@@ -276,6 +362,10 @@ All routes are under `/api` and require a normal user session.
 | `POST` | `/workspace/connections/{id}/test` | Structured probe, rate-limited |
 | `GET` | `/workspace/connections/{id}/folders` | One level of directories; 200-shaped body, rate-limited, not audited |
 | `PUT` | `/chat/session/{id}/workspace` | Bind/clear one workspace, or update only its access level/folder |
+| `GET` | `/workspace/sessions/{id}/files` | One directory level of the session workspace; rate-limited, not audited |
+| `GET` | `/workspace/sessions/{id}/files/stat` | Metadata + opaque `version` for one path |
+| `GET` | `/workspace/sessions/{id}/files/read` | One page of lines of a UTF-8 text file (`offset` 1-based) |
+| `GET` | `/workspace/sessions/{id}/files/bytes` | Complete file bytes under the size cap |
 
 Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
 `workspace.connection_enabled`, `workspace.connection_disabled`,
@@ -308,6 +398,10 @@ Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
   should run the hub with appropriate network policy.
 - Multiple roots per connection, password authentication and SSH agent
   forwarding are out of scope.
+- The session file API (3.3) is read-only and has no cache: every call opens one
+  verified SSH connection, so a refresh of a deep tree costs one connection per
+  level.  No write/rename/delete endpoint, no file watching, and no workspace
+  search yet (#735).
 
 ## 9. Local SSH test target (development only)
 
@@ -602,6 +696,13 @@ environment values.
 | `WORKSPACE_FOLDER_LIST_RATE_LIMIT` | `60/minute` | Rate limit for `GET …/folders` (Issue #720) |
 | `WORKSPACE_FOLDER_CACHE_SECONDS` | `60` | How long a successful listing is cached; `0` disables the cache |
 | `WORKSPACE_FOLDER_LIST_MAX_ENTRIES` | `500` | Maximum sub-folders returned for one level |
+| `WORKSPACE_FILES_RATE_LIMIT` | `240/minute` | Rate limit for the session file API (Issue #733) |
+| `WORKSPACE_FILES_LIST_MAX_ENTRIES` | `2000` | Cap for one directory listing; cut at it with `truncated: true` |
+| `WORKSPACE_FILES_READ_MAX_BYTES` | `2097152` (2 MiB) | Largest file the paged text preview loads; above it `too_large` |
+| `WORKSPACE_FILES_READ_DEFAULT_LINES` | `500` | Lines per text page when `limit` is omitted |
+| `WORKSPACE_FILES_READ_MAX_LINES` | `2000` | Server page size; a larger `limit` is clamped |
+| `WORKSPACE_FILES_BYTES_MAX_BYTES` | `8388608` (8 MiB) | Largest file `/files/bytes` returns; above it `too_large` |
+| `WORKSPACE_FILES_CALL_TIMEOUT_SECONDS` | `30` | Wall-clock deadline for one file API call |
 
 **Helper distribution and updates.** The helper is a user-local binary on each
 target (`~/.local/bin/phub-remote`).  Since Issue #697 the hub delivers it: the

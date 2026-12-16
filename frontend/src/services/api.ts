@@ -22,6 +22,15 @@ export function getToken(): string | null {
 }
 
 /**
+ * The REST base (`VITE_API_URL || /api`).  Long-lived WebSocket clients
+ * (workspace terminals, Issue #738) build their URL from the same base so
+ * they follow the same deployment prefix as every fetch.
+ */
+export function getApiBaseUrl(): string {
+  return BASE_URL;
+}
+
+/**
  * Refresh the access token once.  Exposed for long-lived connections (SSE)
  * that bypass the normal `api()` 401 auto-refresh path.
  */

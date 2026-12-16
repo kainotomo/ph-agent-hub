@@ -7,6 +7,7 @@
 // tablist, not inside it, so the tablist contains only `role="tab"` elements.
 // =============================================================================
 
+import { useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import { CloseOutlined } from "@ant-design/icons";
 import { panelDomId, tabDomId } from "./layout";
@@ -18,6 +19,11 @@ interface WorkspaceTabStripProps {
   activeTabId: string | null;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
+  /**
+   * Commit an inline rename (`null` clears the override and restores the
+   * derived title).  Omit to make titles read-only.
+   */
+  onRename?: (id: string, title: string | null) => void;
 }
 
 export function WorkspaceTabStrip({
@@ -25,7 +31,37 @@ export function WorkspaceTabStrip({
   activeTabId,
   onSelect,
   onClose,
+  onRename,
 }: WorkspaceTabStripProps) {
+  const [editing, setEditing] = useState<{
+    id: string;
+    draft: string;
+  } | null>(null);
+  const editingRef = useRef<{ id: string; draft: string } | null>(null);
+  const skipBlurFor = useRef<string | null>(null);
+
+  const beginRename = (id: string, title: string) => {
+    if (!onRename) return;
+    skipBlurFor.current = null;
+    const next = { id, draft: title };
+    editingRef.current = next;
+    setEditing(next);
+  };
+
+  const finishRename = (
+    id: string,
+    value: string,
+    commit: boolean,
+  ) => {
+    const current = editingRef.current;
+    if (!current || current.id !== id) return;
+    editingRef.current = null;
+    setEditing(null);
+    if (!commit || !onRename) return;
+    const trimmed = value.trim();
+    onRename(id, trimmed ? trimmed : null);
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (tabs.length === 0) return;
     const currentIndex = Math.max(
@@ -104,16 +140,79 @@ export function WorkspaceTabStrip({
             }}
           >
             {definition?.icon}
-            <span
-              style={{
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-              title={tab.title}
-            >
-              {tab.title}
-            </span>
+            {editing?.id === tab.id ? (
+              <input
+                type="text"
+                data-testid="workspace-tab-rename-input"
+                aria-label={`Rename ${tab.title}`}
+                value={editing.draft}
+                autoFocus
+                onClick={(event) => event.stopPropagation()}
+                onDoubleClick={(event) => event.stopPropagation()}
+                onFocus={(event) => event.currentTarget.select()}
+                onChange={(event) => {
+                  const next = { id: tab.id, draft: event.target.value };
+                  editingRef.current = next;
+                  setEditing(next);
+                }}
+                onKeyDown={(event) => {
+                  // Never let typing/arrow keys reach the tablist's roving
+                  // keyboard navigation.
+                  event.stopPropagation();
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    finishRename(tab.id, event.currentTarget.value, true);
+                  } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    skipBlurFor.current = tab.id;
+                    finishRename(tab.id, event.currentTarget.value, false);
+                  }
+                }}
+                onBlur={(event) => {
+                  if (skipBlurFor.current === tab.id) {
+                    skipBlurFor.current = null;
+                    return;
+                  }
+                  finishRename(tab.id, event.currentTarget.value, true);
+                }}
+                style={{
+                  width: 90,
+                  minWidth: 0,
+                  padding: "0 2px",
+                  border: "1px solid #1677ff",
+                  borderRadius: 2,
+                  outline: "none",
+                  background: "#fff",
+                  color: "inherit",
+                  font: "inherit",
+                  fontSize: 12,
+                }}
+              />
+            ) : (
+              <span
+                data-testid={`workspace-tab-title-${tab.kind}`}
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={tab.title}
+                onClick={(event) => {
+                  // A single click still selects the chip, but the second
+                  // click of a double-click must not re-select/focus the
+                  // chip while its title is being renamed.
+                  if (event.detail > 1) event.stopPropagation();
+                }}
+                onDoubleClick={(event) => {
+                  if (!onRename) return;
+                  event.stopPropagation();
+                  event.preventDefault();
+                  beginRename(tab.id, tab.title);
+                }}
+              >
+                {tab.title}
+              </span>
+            )}
             <button
               type="button"
               aria-label={`Close ${tab.title}`}

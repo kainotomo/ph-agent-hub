@@ -60,6 +60,19 @@ export interface WorkspaceTabDefinition<
   icon: ReactNode;
   /** Present => the kind is offered on the start page. */
   guide?: WorkspaceTabGuide;
+  /**
+   * Params for a tab opened without any params (e.g. from the add menu, the
+   * strip or the start page).  The shell calls it before resolving the tab's
+   * identity, which is how a terminal (Issue #738) mints its browser-side
+   * UUID before allocation; calling `openTab(kind, {})` twice then opens two
+   * tabs, while passing an explicit identity focuses the existing one.
+   */
+  initialParams?: () => WorkspaceTabParams;
+  /**
+   * Called once by `store.closeTab` before the tab is removed.  Optional and
+   * error-safe: a close hook that throws never blocks the tab's removal.
+   */
+  onClose?: (params: P, tab: WorkspaceTabInstance) => void;
   render: (params: P, tab: WorkspaceTabHandle<P>) => ReactNode;
   keepMounted?: boolean;
   /**

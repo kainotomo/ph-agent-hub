@@ -85,6 +85,9 @@ const terminalTab: WorkspaceTabDefinition = {
   kind: "terminal",
   title: () => "Terminal",
   icon: <RobotOutlined />,
+  // Win over the real Terminal definition (guide order 30) registered by the
+  // rail's tabs side effect.
+  guide: { order: 0, description: "test terminal" },
   keepMounted: true,
   render: () => <div data-testid="terminal-body">terminal body</div>,
 };

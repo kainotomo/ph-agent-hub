@@ -387,6 +387,7 @@ export function WorkspaceRailPanel({
             activeTabId={activeTab?.id ?? null}
             onSelect={actions.focusTab}
             onClose={actions.closeTab}
+            onRename={actions.setTitle}
           />
         )}
         <AddTabMenu onOpen={actions.openTab} />

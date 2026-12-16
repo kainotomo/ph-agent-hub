@@ -15,7 +15,14 @@
 // itself never needs another request.
 // =============================================================================
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   ReactNode,
@@ -29,22 +36,49 @@ import {
   FileOutlined,
   FolderOpenOutlined,
   FolderOutlined,
+  CloseOutlined,
+  LoadingOutlined,
   ReloadOutlined,
+  SearchOutlined,
+  SettingOutlined,
 } from "@ant-design/icons";
 import {
   listSessionFiles,
+  searchSessionFiles,
   type SessionFileEntry,
   type SessionFileListing,
+  type SessionFileSearchResult,
 } from "../../../services/workspaces";
 import { getWorkspaceTabByKind } from "../rail/registry";
 import { useWorkspaceSession, useWorkspaceTab } from "../rail/useWorkspaceRail";
-import { describeFileFailure, type FileFailure } from "./fileErrors";
+import {
+  describeFileFailure,
+  describeFileFailureDetail,
+  type FileFailure,
+} from "./fileErrors";
 import {
   expandedDescendants,
   joinRelative,
   readExpandedParams,
   visibleExpandedPaths,
 } from "./paths";
+import { SearchRulesPanel } from "./SearchRulesPanel";
+import {
+  changedSearchPreferences,
+  defaultRules,
+  emptyFilterExplanation,
+  enabledPaths,
+  readStoredSearchPreferences,
+  sameRules,
+  writeStoredSearchPreferences,
+  type ExclusionRule,
+  type SearchPreferences,
+} from "./searchRules";
+import {
+  buildSearchTreeRows,
+  matchRanges,
+  type SearchTreeRow,
+} from "./searchTree";
 import type { FilesTabParams } from "./types";
 
 interface ListingState {
@@ -59,6 +93,21 @@ interface VisibleRow {
   depth: number;
 }
 
+interface SearchViewState {
+  /** The last settled answer; kept drawn while a newer search is running. */
+  result?: SessionFileSearchResult;
+  /** The query the settled result answered (for highlighting with it). */
+  query?: string;
+  loading: boolean;
+  error?: FileFailure | null;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { name?: unknown; code?: unknown };
+  return record.name === "AbortError" || record.code === "ERR_CANCELED";
+}
+
 export function FilesTab() {
   const tab = useWorkspaceTab<FilesTabParams>();
   const session = useWorkspaceSession();
@@ -66,10 +115,28 @@ export function FilesTab() {
   const [expanded, setExpanded] = useState<string[]>(() =>
     readExpandedParams(tab.params.expanded),
   );
-  const [showHidden, setShowHidden] = useState<boolean>(
-    () => tab.params.showHidden === true,
-  );
   const [listings, setListings] = useState<Record<string, ListingState>>({});
+  // The search field's text and whether the field is expanded live in the
+  // tab's in-memory state (kept across tab switches and rail collapse, never
+  // persisted across a page reload).
+  const [query, setQuery] = useState<string>(() =>
+    typeof tab.state.query === "string" ? tab.state.query : "",
+  );
+  const [searchOpen, setSearchOpen] = useState<boolean>(
+    () => tab.state.searchOpen === true,
+  );
+  const [searchState, setSearchState] = useState<SearchViewState>({
+    loading: false,
+  });
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [searchCurrentPath, setSearchCurrentPath] = useState<string | null>(
+    null,
+  );
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [draftRules, setDraftRules] = useState<ExclusionRule[]>(() =>
+    defaultRules(),
+  );
+  const [backendRuleError, setBackendRuleError] = useState<string | null>(null);
   const initialCurrentPath =
     typeof tab.state.currentPath === "string" ? tab.state.currentPath : null;
   const [currentPath, setCurrentPath] = useState<string | null>(
@@ -77,19 +144,67 @@ export function FilesTab() {
   );
 
   const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  const searchRowRefs = useRef(new Map<string, HTMLDivElement>());
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
   const treeRef = useRef<HTMLDivElement | null>(null);
   const mounted = useRef(true);
   const requestSeq = useRef(0);
+  const searchSeq = useRef(0);
+  const searchAbort = useRef<AbortController | null>(null);
   const latestRequest = useRef<Record<string, number>>({});
   const initialExpanded = useRef(expanded);
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const rulesOpenRef = useRef(rulesOpen);
+  rulesOpenRef.current = rulesOpen;
   const storedCurrentPath = useRef<string | null>(initialCurrentPath);
   const initialScrollTop = useRef(
     typeof tab.state.scrollTop === "number" ? tab.state.scrollTop : 0,
   );
   const scrollTopRef = useRef(initialScrollTop.current);
   const scrollRestored = useRef(initialScrollTop.current <= 0);
+  const wasSearchActive = useRef(false);
+  const wasSearchOpen = useRef(searchOpen);
+  // The browser learns the real workspace root from the listing, so the
+  // preference key follows that absolute path.  Before it answers (or if the
+  // listing fails) the session binding's connection + folder is a stable
+  // stand-in that still keeps preferences separate per root.
+  const workspaceRootKey =
+    listings[""]?.listing?.absolute_path ||
+    `${session.connectionId}:${session.workspacePath ?? ""}`;
+  const [preferences, setPreferences] = useState<SearchPreferences>(() =>
+    readStoredSearchPreferences(workspaceRootKey),
+  );
+  const loadedRootRef = useRef(workspaceRootKey);
+  const showHidden = preferences.showHidden;
+
+  // A later page render may resolve the real root: re-read the stored choice.
+  useEffect(() => {
+    if (loadedRootRef.current === workspaceRootKey) return;
+    loadedRootRef.current = workspaceRootKey;
+    setPreferences((previous) => {
+      // A choice the reader made before the listing named the real root wins
+      // and moves under that root's key; otherwise the root's stored value
+      // (or its default) applies.
+      if (changedSearchPreferences(previous) !== undefined) {
+        writeStoredSearchPreferences(workspaceRootKey, previous);
+        return previous;
+      }
+      return readStoredSearchPreferences(workspaceRootKey);
+    });
+  }, [workspaceRootKey]);
+
+  const updatePreferences = useCallback(
+    (patch: Partial<SearchPreferences>) => {
+      setPreferences((previous) => {
+        const next = { ...previous, ...patch };
+        writeStoredSearchPreferences(workspaceRootKey, next);
+        return next;
+      });
+    },
+    [workspaceRootKey],
+  );
 
   useEffect(() => {
     mounted.current = true;
@@ -199,10 +314,13 @@ export function FilesTab() {
   }, [expanded, fetchDirectory]);
 
   const toggleHidden = useCallback(() => {
-    const next = !showHidden;
-    setShowHidden(next);
+    const next = !preferences.showHidden;
+    updatePreferences({ showHidden: next });
+    // #734 also wrote this toggle into the tab params; keep doing so for the
+    // old layout shape, but the authoritative per-root choice is the stored
+    // versioned preference read above.
     tab.setParams({ showHidden: next });
-  }, [showHidden, tab]);
+  }, [preferences.showHidden, tab, updatePreferences]);
 
   const openPreview = useCallback(
     (path: string) => {
@@ -213,6 +331,101 @@ export function FilesTab() {
     },
     [session],
   );
+
+  // Keep the search text and expansion flag in live tab state (never params).
+  useEffect(() => {
+    tabRef.current.setState({ query, searchOpen });
+  }, [query, searchOpen]);
+
+  const trimmedQuery = query.trim();
+  const searchActive = trimmedQuery !== "";
+  const enabledRulePaths = useMemo(
+    () => enabledPaths(preferences.rules),
+    [preferences.rules],
+  );
+  const enabledRulesKey = enabledRulePaths.join("\u0000");
+
+  // One search per Files pane: a changed query, filter or Retry aborts the
+  // previous request and ignores any late answer.  The previous result stays
+  // drawn while the new one runs.
+  useEffect(() => {
+    searchAbort.current?.abort();
+    const controller = new AbortController();
+    searchAbort.current = controller;
+    const seq = searchSeq.current + 1;
+    searchSeq.current = seq;
+    if (!trimmedQuery) {
+      setSearchState({ loading: false });
+      return () => {
+        controller.abort();
+      };
+    }
+    setSearchState((previous) => ({
+      result: previous.result,
+      query: previous.query,
+      loading: true,
+      error: null,
+    }));
+    searchSessionFiles(session.sessionId, {
+      query: trimmedQuery,
+      includeHidden: preferences.showHidden,
+      respectGitignore: preferences.respectGitignore,
+      exclude: enabledRulePaths,
+      signal: controller.signal,
+    })
+      .then((result) => {
+        if (controller.signal.aborted || seq !== searchSeq.current) return;
+        setBackendRuleError(null);
+        setSearchState({
+          result,
+          query: trimmedQuery,
+          loading: false,
+          error: null,
+        });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || seq !== searchSeq.current) return;
+        if (isAbortError(error)) return;
+        const failure = describeFileFailure(error);
+        setSearchState({ loading: false, error: failure });
+        setBackendRuleError(
+          failure.code === "invalid_exclude_rule"
+            ? (describeFileFailureDetail(error) ?? failure.message)
+            : null,
+        );
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [
+    trimmedQuery,
+    preferences.showHidden,
+    preferences.respectGitignore,
+    enabledRulesKey,
+    retryNonce,
+    session.sessionId,
+  ]);
+
+  // Search results preserve the tree exactly: it stays mounted (hidden), and
+  // this restores its scroll offset when the field is cleared.
+  useLayoutEffect(() => {
+    if (searchActive) {
+      if (!wasSearchActive.current && treeRef.current) {
+        scrollTopRef.current = treeRef.current.scrollTop;
+      }
+    } else if (wasSearchActive.current && treeRef.current) {
+      treeRef.current.scrollTop = scrollTopRef.current;
+    }
+    wasSearchActive.current = searchActive;
+  }, [searchActive]);
+
+  // Expanding the magnifier moves focus into the new field.
+  useEffect(() => {
+    if (searchOpen && !wasSearchOpen.current) {
+      searchInputRef.current?.focus();
+    }
+    wasSearchOpen.current = searchOpen;
+  }, [searchOpen]);
 
   const expandedSet = useMemo(() => new Set(expanded), [expanded]);
 
@@ -318,6 +531,152 @@ export function FilesTab() {
       visiblePaths,
       visibleRows,
     ],
+  );
+
+  // -------------------------------------------------------------------------
+  // Workspace search (Issue #735)
+  // -------------------------------------------------------------------------
+
+  const searchResult = searchState.result;
+  const searchResultQuery = searchState.query ?? trimmedQuery;
+  const searchRows = useMemo<SearchTreeRow[]>(
+    () =>
+      searchResult ? buildSearchTreeRows(searchResult.matches) : [],
+    [searchResult],
+  );
+  const searchRowPaths = useMemo(
+    () => searchRows.map((row) => row.path),
+    [searchRows],
+  );
+  const searchRovingPath =
+    searchCurrentPath && searchRowPaths.includes(searchCurrentPath)
+      ? searchCurrentPath
+      : (searchRowPaths[0] ?? null);
+
+  const focusSearchRow = useCallback((path: string) => {
+    setSearchCurrentPath(path);
+    searchRowRefs.current.get(path)?.focus();
+  }, []);
+
+  const clearSearch = useCallback(() => {
+    setQuery("");
+    setSearchCurrentPath(null);
+    searchInputRef.current?.focus();
+  }, []);
+
+  const openRules = useCallback(() => {
+    setDraftRules(preferences.rules.map((rule) => ({ ...rule })));
+    rulesOpenRef.current = true;
+    setRulesOpen(true);
+  }, [preferences.rules]);
+
+  const closeRules = useCallback(
+    (refocus: "input" | "trigger" | null) => {
+      if (!rulesOpenRef.current) return;
+      rulesOpenRef.current = false;
+      setRulesOpen(false);
+      // Save the draft rules now that the panel is closing.  A no-op when the
+      // draft matches what is already stored.
+      if (!sameRules(preferences.rules, draftRules)) {
+        updatePreferences({
+          rules: draftRules.map((rule) => ({ ...rule })),
+        });
+      }
+      if (refocus === "input") searchInputRef.current?.focus();
+      else if (refocus === "trigger") settingsButtonRef.current?.focus();
+    },
+    [draftRules, preferences.rules, updatePreferences],
+  );
+
+  const handleSettingsClick = useCallback(() => {
+    if (rulesOpenRef.current) closeRules("trigger");
+    else openRules();
+  }, [closeRules, openRules]);
+
+  const handleRulesChange = useCallback(
+    (next: readonly ExclusionRule[]) => {
+      setDraftRules(next.map((rule) => ({ ...rule })));
+      setBackendRuleError(null);
+    },
+    [],
+  );
+
+  const handleRespectIgnore = useCallback(
+    (value: boolean) => updatePreferences({ respectGitignore: value }),
+    [updatePreferences],
+  );
+
+  const handleToggleSearchOpen = useCallback(() => {
+    if (searchOpen) {
+      // Collapsing the field must still save an open rules draft.
+      if (rulesOpenRef.current) closeRules(null);
+      setSearchOpen(false);
+    } else {
+      setSearchOpen(true);
+    }
+  }, [closeRules, searchOpen]);
+
+  const handleSearchInputKeyDown = (
+    event: ReactKeyboardEvent<HTMLInputElement>,
+  ) => {
+    if (event.key !== "ArrowDown") return;
+    const first = searchRows[0]?.path;
+    if (!first) return;
+    event.preventDefault();
+    focusSearchRow(first);
+  };
+
+  const handleSearchRowKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    row: SearchTreeRow,
+  ) => {
+    const key = event.key;
+    if (key === "Enter" || key === " ") {
+      event.preventDefault();
+      setSearchCurrentPath(row.path);
+      if (row.type === "file") openPreview(row.path);
+      return;
+    }
+    if (key !== "ArrowDown" && key !== "ArrowUp") return;
+    event.preventDefault();
+    const index = searchRowPaths.indexOf(row.path);
+    if (key === "ArrowDown") {
+      const next = searchRowPaths[index + 1];
+      if (next) focusSearchRow(next);
+      return;
+    }
+    // ↑ on the first row returns focus to the field.
+    if (index <= 0) {
+      searchInputRef.current?.focus();
+      return;
+    }
+    focusSearchRow(searchRowPaths[index - 1]);
+  };
+
+  // Escape closes the rules panel first and only then clears non-empty search
+  // text; both prevent the rail shell's Escape-to-collapse.
+  const handleTabKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.nativeEvent.isComposing
+      ) {
+        return;
+      }
+      if (rulesOpenRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRules("input");
+        return;
+      }
+      if (query !== "") {
+        event.preventDefault();
+        event.stopPropagation();
+        clearSearch();
+      }
+    },
+    [clearSearch, closeRules, query],
   );
 
   const retryDirectory = useCallback(
@@ -513,6 +872,188 @@ export function FilesTab() {
     return nodes;
   };
 
+  const renderHighlightedName = (name: string): ReactNode => {
+    const ranges = matchRanges(name, searchResultQuery);
+    if (ranges.length === 0) return name;
+    const parts: ReactNode[] = [];
+    let cursor = 0;
+    ranges.forEach(([start, end], index) => {
+      if (start > cursor) parts.push(name.slice(cursor, start));
+      parts.push(
+        <mark
+          key={`mark:${index}`}
+          data-testid="workspace-files-search-highlight"
+          style={{ background: "#ffe58f", padding: 0 }}
+        >
+          {name.slice(start, end)}
+        </mark>,
+      );
+      cursor = end;
+    });
+    if (cursor < name.length) parts.push(name.slice(cursor));
+    return parts;
+  };
+
+  const renderSearchRow = (row: SearchTreeRow): ReactNode => {
+    const isDirectory = row.type === "directory";
+    return (
+      <div
+        key={`search-row:${row.path}`}
+        ref={(element) => {
+          if (element) {
+            searchRowRefs.current.set(row.path, element);
+          } else {
+            searchRowRefs.current.delete(row.path);
+          }
+        }}
+        role="treeitem"
+        data-testid={`workspace-files-search-row-${row.path}`}
+        data-path={row.path}
+        data-type={row.type}
+        aria-level={row.depth + 1}
+        aria-expanded={isDirectory ? true : undefined}
+        tabIndex={searchRovingPath === row.path ? 0 : -1}
+        onClick={() => {
+          setSearchCurrentPath(row.path);
+          if (row.type === "file") openPreview(row.path);
+        }}
+        onFocus={() => setSearchCurrentPath(row.path)}
+        onKeyDown={(event) => handleSearchRowKeyDown(event, row)}
+        style={{
+          ...indent(row.depth),
+          display: "flex",
+          alignItems: "center",
+          gap: 4,
+          height: 24,
+          fontSize: 12,
+          cursor: isDirectory ? "default" : "pointer",
+          userSelect: "none",
+          whiteSpace: "nowrap",
+          outlineOffset: -2,
+        }}
+      >
+        {isDirectory ? (
+          <>
+            <CaretDownOutlined />
+            <FolderOpenOutlined />
+          </>
+        ) : (
+          <FileOutlined />
+        )}
+        <span
+          title={row.path}
+          style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+        >
+          {renderHighlightedName(row.name)}
+        </span>
+      </div>
+    );
+  };
+
+  const renderSearchContents = (): ReactNode => {
+    const { result, loading, error } = searchState;
+    if (error) {
+      return (
+        <div
+          role="alert"
+          data-testid="workspace-files-search-error"
+          data-code={error.code ?? undefined}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "4px 8px",
+            fontSize: 12,
+            color: error.connection ? "#874d00" : "#a8071a",
+          }}
+        >
+          <span>{error.message}</span>
+          <Button
+            type="link"
+            size="small"
+            aria-label="Retry search"
+            data-testid="workspace-files-search-retry"
+            onClick={() => setRetryNonce((value) => value + 1)}
+            style={{ padding: 0, height: "auto" }}
+          >
+            Retry
+          </Button>
+        </div>
+      );
+    }
+    if (result) {
+      const empty = result.matches.length === 0;
+      const explanation = empty ? emptyFilterExplanation(preferences) : null;
+      return (
+        <>
+          {searchRows.length > 0 && (
+            <div
+              role="tree"
+              aria-label="Search results"
+              data-testid="workspace-files-search-tree"
+            >
+              {searchRows.map(renderSearchRow)}
+            </div>
+          )}
+          {empty && (
+            <div
+              role="note"
+              data-testid="workspace-files-search-empty"
+              style={{
+                padding: "4px 8px",
+                fontSize: 12,
+                color: "#8c8c8c",
+              }}
+            >
+              <span>No matches.</span>
+              {explanation && <span> {explanation}</span>}
+            </div>
+          )}
+          {result.truncated && (
+            <div
+              role="note"
+              data-testid="workspace-files-search-truncated"
+              style={{
+                padding: "4px 8px",
+                fontSize: 12,
+                color: "#8c8c8c",
+              }}
+            >
+              Showing only the first {result.limit} results; the rest were
+              truncated.
+            </div>
+          )}
+          {result.incomplete && (
+            <div
+              role="note"
+              data-testid="workspace-files-search-incomplete"
+              style={{
+                padding: "4px 8px",
+                fontSize: 12,
+                color: "#8c8c8c",
+              }}
+            >
+              The search is incomplete: it passed its file limit, or some
+              directories could not be read.
+            </div>
+          )}
+        </>
+      );
+    }
+    if (loading) {
+      return (
+        <div
+          role="note"
+          data-testid="workspace-files-search-searching"
+          style={{ padding: "4px 8px", fontSize: 12, color: "#8c8c8c" }}
+        >
+          Searching…
+        </div>
+      );
+    }
+    return null;
+  };
+
   const rootAbsolute = listings[""]?.listing?.absolute_path;
   const rootLabel = rootAbsolute || session.workspacePath || "/";
   const loadingAny = Object.values(listings).some((state) => state.loading);
@@ -520,6 +1061,7 @@ export function FilesTab() {
   return (
     <div
       data-testid="workspace-files-tab"
+      onKeyDown={handleTabKeyDown}
       style={{
         display: "flex",
         flexDirection: "column",
@@ -531,66 +1073,242 @@ export function FilesTab() {
         data-testid="workspace-files-header"
         style={{
           display: "flex",
-          alignItems: "center",
-          gap: 4,
-          padding: "4px 8px",
+          flexDirection: "column",
           borderBottom: "1px solid #f0f0f0",
           flexShrink: 0,
         }}
       >
-        <span
-          data-testid="workspace-files-root"
-          title={rootLabel}
+        <div
           style={{
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-            fontSize: 12,
-            fontWeight: 600,
-            maxWidth: "55%",
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            padding: "4px 8px",
           }}
         >
-          {rootLabel}
-        </span>
-        {/* Issue #735 mounts the workspace search field in this reserved slot. */}
-        <div
-          data-testid="workspace-files-search-slot"
-          style={{ flex: 1, minWidth: 0 }}
-        />
-        <Tooltip
-          title={showHidden ? "Hide hidden entries" : "Show hidden entries"}
-        >
+          <span
+            data-testid="workspace-files-root"
+            title={rootLabel}
+            style={{
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              fontSize: 12,
+              fontWeight: 600,
+              maxWidth: "55%",
+            }}
+          >
+            {rootLabel}
+          </span>
+          {/* Issue #735 mounts the workspace search controls in this slot. */}
+          <div
+            data-testid="workspace-files-search-slot"
+            style={{
+              flex: 1,
+              minWidth: 0,
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+            }}
+          >
+            <Tooltip
+              title={searchOpen ? "Hide search" : "Search workspace files"}
+            >
+              <Button
+                type="text"
+                size="small"
+                icon={<SearchOutlined />}
+                aria-label="Search workspace files"
+                aria-expanded={searchOpen}
+                data-testid="workspace-files-search-toggle"
+                onClick={handleToggleSearchOpen}
+              />
+            </Tooltip>
+          </div>
+          <Tooltip
+            title={showHidden ? "Hide hidden entries" : "Show hidden entries"}
+          >
+            <Button
+              type="text"
+              size="small"
+              icon={showHidden ? <EyeOutlined /> : <EyeInvisibleOutlined />}
+              aria-label="Show hidden entries"
+              aria-pressed={showHidden}
+              data-testid="workspace-files-hidden-toggle"
+              onClick={toggleHidden}
+            />
+          </Tooltip>
           <Button
             type="text"
             size="small"
-            icon={showHidden ? <EyeOutlined /> : <EyeInvisibleOutlined />}
-            aria-label="Show hidden entries"
-            aria-pressed={showHidden}
-            data-testid="workspace-files-hidden-toggle"
-            onClick={toggleHidden}
+            icon={<ReloadOutlined />}
+            aria-label="Reload workspace files"
+            data-testid="workspace-files-reload"
+            onClick={reload}
           />
-        </Tooltip>
-        <Button
-          type="text"
-          size="small"
-          icon={<ReloadOutlined />}
-          aria-label="Reload workspace files"
-          data-testid="workspace-files-reload"
-          onClick={reload}
-        />
+        </div>
+        {searchOpen && (
+          <div
+            data-testid="workspace-files-search-bar"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+              padding: "0 8px 4px",
+              position: "relative",
+            }}
+          >
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={query}
+              placeholder="Search files"
+              aria-label="Search files"
+              autoComplete="off"
+              spellCheck={false}
+              data-testid="workspace-files-search-input"
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={handleSearchInputKeyDown}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: "2px 6px",
+                border: "1px solid #d9d9d9",
+                borderRadius: 4,
+                fontSize: 12,
+              }}
+            />
+            {query !== "" && (
+              <Tooltip title="Clear search">
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<CloseOutlined />}
+                  aria-label="Clear search"
+                  data-testid="workspace-files-search-clear"
+                  onClick={clearSearch}
+                />
+              </Tooltip>
+            )}
+            <Tooltip
+              title={showHidden ? "Hide hidden entries" : "Show hidden entries"}
+            >
+              <Button
+                type="text"
+                size="small"
+                icon={showHidden ? <EyeOutlined /> : <EyeInvisibleOutlined />}
+                aria-label="Show hidden entries"
+                aria-pressed={showHidden}
+                data-testid="workspace-files-search-hidden-toggle"
+                onClick={toggleHidden}
+              />
+            </Tooltip>
+            <Tooltip title="Search settings">
+              <Button
+                ref={settingsButtonRef}
+                type="text"
+                size="small"
+                icon={<SettingOutlined />}
+                aria-label="Search settings"
+                aria-haspopup="dialog"
+                aria-expanded={rulesOpen}
+                data-testid="workspace-files-search-settings"
+                onMouseDown={(event) => {
+                  // Pressing the trigger while the panel is open must not
+                  // blur-close the panel before this click can toggle it.
+                  if (rulesOpen) event.preventDefault();
+                }}
+                onClick={handleSettingsClick}
+              />
+            </Tooltip>
+            {rulesOpen && (
+              <SearchRulesPanel
+                rules={draftRules}
+                respectGitignore={preferences.respectGitignore}
+                backendError={backendRuleError}
+                triggerRef={settingsButtonRef}
+                onChange={handleRulesChange}
+                onRespectGitignore={handleRespectIgnore}
+                onRequestClose={closeRules}
+              />
+            )}
+          </div>
+        )}
       </div>
       <div
-        ref={treeRef}
-        role="tree"
-        aria-label="Workspace files"
-        data-testid="workspace-files-tree"
-        aria-busy={loadingAny || undefined}
-        onScroll={(event) => {
-          scrollTopRef.current = event.currentTarget.scrollTop;
+        role="status"
+        aria-live="polite"
+        data-testid="workspace-files-search-status"
+        style={{
+          flexShrink: 0,
+          minHeight: searchActive ? 18 : 0,
+          display: "flex",
+          alignItems: "center",
+          gap: 4,
+          padding: searchActive ? "2px 8px" : 0,
+          fontSize: 11,
+          color: "#8c8c8c",
         }}
-        style={{ flex: 1, minHeight: 0, overflow: "auto", padding: "4px 0" }}
       >
-        {renderContents("", 0)}
+        {searchActive && searchResult && !searchState.error && (
+          <span>
+            Results: {searchResult.matches.length}
+          </span>
+        )}
+        {searchActive && searchState.loading && (
+          <span
+            data-testid="workspace-files-search-spinner"
+            aria-label="Searching"
+            style={{ display: "inline-flex", alignItems: "center" }}
+          >
+            <LoadingOutlined spin />
+          </span>
+        )}
+      </div>
+      <div
+        style={{
+          flex: 1,
+          minHeight: 0,
+          display: "flex",
+          flexDirection: "column",
+        }}
+      >
+        {searchActive && (
+          <div
+            data-testid="workspace-files-search-results"
+            role="region"
+            aria-label="Search results"
+            aria-busy={searchState.loading || undefined}
+            style={{
+              flex: 1,
+              minHeight: 0,
+              overflow: "auto",
+              padding: "4px 0",
+            }}
+          >
+            {renderSearchContents()}
+          </div>
+        )}
+        <div
+          ref={treeRef}
+          role="tree"
+          aria-label="Workspace files"
+          data-testid="workspace-files-tree"
+          aria-busy={loadingAny || undefined}
+          hidden={searchActive}
+          onScroll={(event) => {
+            scrollTopRef.current = event.currentTarget.scrollTop;
+          }}
+          style={{
+            display: searchActive ? "none" : undefined,
+            flex: 1,
+            minHeight: 0,
+            overflow: "auto",
+            padding: "4px 0",
+          }}
+        >
+          {renderContents("", 0)}
+        </div>
       </div>
     </div>
   );

@@ -27,6 +27,8 @@ const CODE_MESSAGES: Record<string, string> = {
   no_workspace: "This session is not bound to a workspace.",
   credential_missing: "Add your SSH key for this workspace before browsing it.",
   connection_disabled: "This workspace connection is disabled.",
+  invalid_query: "Enter something to search for.",
+  invalid_exclude_rule: "An exclusion rule is not valid.",
 };
 
 const UNREACHABLE_CODES = new Set([
@@ -114,6 +116,11 @@ function errorDetail(error: unknown): string | null {
     }
   }
   return null;
+}
+
+/** The transport/detail message carried by an API rejection, if any. */
+export function describeFileFailureDetail(error: unknown): string | null {
+  return errorDetail(error);
 }
 
 /** Turn an API rejection into the one line the tree draws. */

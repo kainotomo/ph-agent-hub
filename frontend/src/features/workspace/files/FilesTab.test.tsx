@@ -31,6 +31,7 @@ const workspaceMocks = vi.hoisted(() => ({
   getWorkspace: vi.fn(),
   testWorkspace: vi.fn(),
   listSessionFiles: vi.fn(),
+  searchSessionFiles: vi.fn(),
   statSessionFile: vi.fn(),
   readSessionFile: vi.fn(),
   readSessionFileBytes: vi.fn(),
@@ -163,6 +164,13 @@ beforeEach(() => {
   workspaceMocks.testWorkspace.mockReset();
   workspaceMocks.listSessionFiles.mockReset();
   workspaceMocks.listSessionFiles.mockResolvedValue(listing("", []));
+  workspaceMocks.searchSessionFiles.mockReset();
+  workspaceMocks.searchSessionFiles.mockResolvedValue({
+    matches: [],
+    truncated: false,
+    incomplete: false,
+    limit: 500,
+  });
   workspaceMocks.statSessionFile.mockReset();
   workspaceMocks.readSessionFile.mockReset();
   workspaceMocks.readSessionFileBytes.mockReset();

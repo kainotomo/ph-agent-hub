@@ -261,6 +261,37 @@ export interface SessionFileTextPage {
   size: number;
 }
 
+/** One entry matched by a workspace search (Issue #735). */
+export interface SessionFileSearchMatch {
+  /** Workspace-relative path, never a URL or an absolute path. */
+  path: string;
+  type: "file" | "directory";
+}
+
+/** The flat search answer; ancestor directories are derived client-side. */
+export interface SessionFileSearchResult {
+  matches: SessionFileSearchMatch[];
+  /** More matched than the server's result cap. */
+  truncated: boolean;
+  /** The walk hit its entry cap, timed out or could not read a directory. */
+  incomplete: boolean;
+  /** The result cap the server applied (echoed for the truncation line). */
+  limit: number;
+}
+
+export interface SessionFileSearchOptions {
+  /** Query text; the server trims it and refuses a blank one. */
+  query: string;
+  /** Whether dotfiles / hidden directories may match. */
+  includeHidden?: boolean;
+  /** Whether ignore files (`.gitignore`, etc.) are honoured. */
+  respectGitignore?: boolean;
+  /** Enabled exclusion rules, newest first, sent as repeated `exclude`. */
+  exclude?: readonly string[];
+  /** Lets a newer query / unmount abort the request. */
+  signal?: AbortSignal;
+}
+
 function sessionFilesPath(sessionId: string, suffix = ""): string {
   return `/workspace/sessions/${encodeURIComponent(sessionId)}/files${suffix}`;
 }
@@ -325,6 +356,28 @@ export function readSessionFileBytes(
   return api<Blob>(
     withQuery(sessionFilesPath(sessionId, "/bytes"), params),
     { responseType: "blob" },
+  );
+}
+
+/**
+ * Search the session workspace by entry name or workspace-relative path.
+ * A query containing `/` matches paths; otherwise it matches entry names.
+ */
+export function searchSessionFiles(
+  sessionId: string,
+  options: SessionFileSearchOptions,
+): Promise<SessionFileSearchResult> {
+  const params = new URLSearchParams();
+  params.set("q", options.query);
+  params.set("include_hidden", options.includeHidden ? "true" : "false");
+  params.set(
+    "respect_gitignore",
+    options.respectGitignore === false ? "false" : "true",
+  );
+  for (const rule of options.exclude ?? []) params.append("exclude", rule);
+  return api<SessionFileSearchResult>(
+    withQuery(sessionFilesPath(sessionId, "/search"), params),
+    options.signal ? { signal: options.signal } : undefined,
   );
 }
 

@@ -297,6 +297,24 @@ class Settings(BaseSettings):
     WORKSPACE_FILES_CALL_TIMEOUT_SECONDS: int = 30
     """Wall-clock deadline for one file API call (connect + SFTP work)."""
 
+    # --- Remote Workspaces — workspace search (Issue #735) ---
+    WORKSPACE_FILES_SEARCH_MAX_RESULTS: int = 500
+    """Result cap for one workspace search.  The response carries this as
+    ``limit``; more matches than this set ``truncated: true`` and the extra
+    matches are not returned."""
+    WORKSPACE_FILES_SEARCH_MAX_ENTRIES: int = 20000
+    """Walk cap: maximum directory entries (files and directories, hidden or
+    visible) examined by one workspace search.  Hitting it stops the walk and
+    sets ``incomplete: true``; matches found so far are still returned."""
+    WORKSPACE_FILES_SEARCH_TIMEOUT_SECONDS: int = 20
+    """Wall-clock time budget for the directory walk of one workspace search.
+    Exhausting it stops the walk and sets ``incomplete: true`` (the response is
+    still 200 with the matches found so far), never a 500."""
+    WORKSPACE_FILES_SEARCH_IGNORE_MAX_BYTES: int = 256 * 1024
+    """Largest ignore file (``.gitignore`` / ``.ignore`` / global git exclude)
+    read during a search.  Bytes past the cap are ignored; an unreadable or
+    missing ignore file is skipped without failing the search."""
+
     # --- Remote Workspaces — execution plane (Issue #693) ---
     WORKSPACE_REMOTE_EXECUTION_ENABLED: bool = True
     """When True, a session bound to a workspace connection builds the

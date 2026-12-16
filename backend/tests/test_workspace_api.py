@@ -124,6 +124,58 @@ class TestConnectionApi:
         assert single.status_code == 200
         assert single.json()["id"] == created["id"]
 
+    async def test_connection_reports_the_expected_helper_build(
+        self, async_client, auth_headers, test_user, monkeypatch
+    ):
+        """Issue #732 — the rail can tell a stale helper without an SSH probe."""
+
+        from types import SimpleNamespace
+
+        from src.core.config import settings
+
+        monkeypatch.setattr(
+            workspace_helper,
+            "load_artifact",
+            lambda *args, **kwargs: SimpleNamespace(version="9.9.9"),
+        )
+
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+
+        assert created["helper_expected_version"] == "9.9.9"
+        assert created["helper_expected_protocol"] == settings.WORKSPACE_HELPER_PROTOCOL
+
+        single = await async_client.get(
+            f"/api/workspace/connections/{created['id']}", headers=headers
+        )
+        assert single.status_code == 200, single.text
+        assert single.json()["helper_expected_version"] == "9.9.9"
+        assert single.json()["helper_expected_protocol"] == settings.WORKSPACE_HELPER_PROTOCOL
+
+    async def test_missing_helper_artifact_reports_no_expected_build(
+        self, async_client, auth_headers, test_user, monkeypatch
+    ):
+        """A hub with no shipped artifact must not claim an expected helper."""
+
+        def _missing(*args, **kwargs):
+            raise workspace_helper.HelperInstallError(
+                "helper_artifact_missing", "No artifact directory"
+            )
+
+        monkeypatch.setattr(workspace_helper, "load_artifact", _missing)
+
+        headers = auth_headers(test_user)
+        created = await _create_connection(async_client, headers)
+        assert created["helper_expected_version"] is None
+        assert created["helper_expected_protocol"] is None
+
+        single = await async_client.get(
+            f"/api/workspace/connections/{created['id']}", headers=headers
+        )
+        assert single.status_code == 200, single.text
+        assert single.json()["helper_expected_version"] is None
+        assert single.json()["helper_expected_protocol"] is None
+
     async def test_review_mode_is_editable_and_shared_off_is_rejected(
         self, async_client, auth_headers, test_user, admin_user
     ):

@@ -28,6 +28,7 @@ import asyncssh
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core.config import settings
 from ..core.exceptions import (
     ConflictError,
     ForbiddenError,
@@ -357,6 +358,30 @@ def folder_failure(code: str, message: str) -> workspace_folders.FolderListing:
     """Build a structured folder failure for a pre-flight refusal (Issue #720)."""
 
     return workspace_folders.FolderListing(ok=False, code=code, message=message)
+
+
+def expected_helper_build() -> tuple[str | None, str | None]:
+    """(version, protocol) the hub ships; (None, None) when unknown.
+
+    Issue #732 — a connection whose recorded helper differs from this build is
+    stale even when ``last_error`` is empty (the helper check is advisory, so a
+    missing or old helper is not an error).  The artifact is process-cached, so
+    a missing or invalid artifact directory is the only slow path and yields
+    ``None`` instead of raising.
+    """
+
+    protocol = (settings.WORKSPACE_HELPER_PROTOCOL or "").strip() or None
+    try:
+        version = workspace_helper.load_artifact().version
+    except Exception:  # noqa: BLE001 - no artifact outside the image is normal
+        # Without a shipped artifact the hub has no helper build to compare a
+        # connection against, so it claims none at all rather than flagging a
+        # stale helper it could never install.
+        return None, None
+    version = (version or "").strip() or None
+    if not version:
+        return None, None
+    return version, protocol
 
 
 # ---------------------------------------------------------------------------

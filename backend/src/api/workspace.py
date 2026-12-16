@@ -162,6 +162,10 @@ class WorkspaceConnectionResponse(BaseModel):
     helper_sha256: str | None = None
     helper_installed_at: datetime | None = None
     helper_checked_at: datetime | None = None
+    # Issue #732 — the helper build this hub expects, so the rail panel can
+    # tell a stale helper from a healthy connection without an SSH probe.
+    helper_expected_version: str | None = None
+    helper_expected_protocol: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -196,6 +200,7 @@ def _connection_response(
     credential: WorkspaceConnectionCredential | None,
     user: UserORM,
 ) -> WorkspaceConnectionResponse:
+    expected_version, expected_protocol = workspace_service.expected_helper_build()
     return WorkspaceConnectionResponse(
         id=connection.id,
         tenant_id=connection.tenant_id,
@@ -224,6 +229,8 @@ def _connection_response(
         helper_sha256=connection.helper_sha256,
         helper_installed_at=connection.helper_installed_at,
         helper_checked_at=connection.helper_checked_at,
+        helper_expected_version=expected_version,
+        helper_expected_protocol=expected_protocol,
         created_at=connection.created_at,
         updated_at=connection.updated_at,
     )

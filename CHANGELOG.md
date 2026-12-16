@@ -11,6 +11,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspace right rail shell (Issue #732)** — a session bound to a remote
+  workspace now gets a per-session right rail beside the conversation, in a new
+  feature slice `frontend/src/features/workspace/rail/`. Nothing is rendered at
+  all when the session has no workspace binding (nor for demo, widget, embedded
+  or lazily-created sessions), so unbound sessions lose nothing. Collapsed it is
+  a 40 px icon strip with one button per registered tab kind plus an expand
+  control; expanded it is a 380 px panel (drag- or keyboard-resizable within
+  280–640 px) whose header names the connection and the workspace root, so
+  "workspace" is never ambiguous across sessions. The panel carries a
+  `role="tablist"` tab strip (one chip per open tab, `aria-selected` /
+  `aria-controls` / roving focus, ArrowLeft/ArrowRight/Home/End, close per
+  chip, an **add** menu beside the tablist) and a `role="tabpanel"` body that
+  falls back to a start page listing every registered kind (title, one-line
+  description, icon) instead of ever rendering empty; Escape collapses back to
+  the strip unless a tab body claims the key, and focus returns to the expand
+  control. `registerWorkspaceTab({ id, kind, title, icon, guide?, render,
+  keepMounted? })` is the seam the later tab issues (#734 files, #735 search,
+  #736 preview, #738 terminal) call, with `useWorkspaceTab()` exposing each
+  tab's params, live state, `setParams`/`setState`/`setTitle`/`close`;
+  `frontend/src/features/workspace/tabs/index.ts` is the side-effect import
+  point and registers nothing yet. Opening the same `(kind, params)` focuses
+  the existing tab instead of duplicating it. Layout (expanded, width, open
+  tabs, active tab) is remembered per session in `localStorage` under
+  `workspace-rail:<sessionId>`; a missing or malformed value restores the
+  collapsed rail with no tabs, and a tab whose kind is no longer registered is
+  dropped on restore. Connection failures are shown, never hidden: while the
+  panel is expanded it reads the existing `GET /api/workspace/connections/{id}`
+  (no new endpoint, no probe on open) and shows one named line — disabled,
+  unreachable, auth/host-key/root failure, deleted connection, or an outdated
+  helper — while the start page and tabs keep rendering; a **Check** button
+  re-runs `POST …/test`. So a stale helper is detectable without an SSH probe,
+  `WorkspaceConnectionResponse` gained two additive nullable fields,
+  `helper_expected_version` and `helper_expected_protocol` (from a new
+  `workspace_service.expected_helper_build()`, which reports `(None, None)`
+  when no artifact is shipped). No migration, no protocol bump, no version bump
+  (epic #731 defers 4.4.0 to #739). Tests: `rail/WorkspaceRail.test.tsx`,
+  `rail/WorkspaceTabStrip.test.tsx`, `rail/railLayout.test.ts`,
+  `rail/registry.test.ts`, two rail-mount cases in `ChatWindow.test.tsx`, and
+  two `helper_expected_*` cases in `backend/tests/test_workspace_api.py`.
 - **Remote workspace folder picker and validation (Issue #720)** — the session
   folder (`sessions.workspace_path`) is now chosen in the UI and validated when
   it is saved. `GET /api/workspace/connections/{id}/folders?path=&refresh=`

@@ -11,6 +11,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Workspace right rail: workspace search (name/path, ignore rules,
+  exclusions) (Issue #735)** — the Files tab now has a search field in its
+  header (collapsed behind the magnifier), backed by
+  `GET /api/workspace/sessions/{session_id}/files/search?q=&include_hidden=&respect_gitignore=&exclude=…`
+  and a new typed `searchSessionFiles` client function (repeated `exclude`
+  params, `AbortSignal`).  The backend search is a **hub-side walker over the
+  existing verified SSH/SFTP path**, not the remote helper's `search` tool:
+  the helper searches file *contents* as a regex with a glob filter and cannot
+  match entry names/paths or apply per-file ignore and exclusion controls.
+  A query without `/` matches entry names and one with `/` matches
+  workspace-relative paths, case-insensitively; the walk honours the hidden
+  choice, `.gitignore` (only inside a repository), `.ignore` and global git
+  excludes, and repeated exclusion rules (a name matches at any depth, a
+  `/`-path one exact entry, an excluded directory takes its contents with it;
+  glob characters are refused `invalid_exclude_rule`); results are capped with
+  `truncated`, and the entry/time budget or unreadable directories set
+  `incomplete` — the flat answer deliberately leaves ancestor directories for
+  the client.  The UI sends one search at a time per pane, aborting the
+  previous query and discarding late answers, keeps the previous results drawn
+  under a spinner/`aria-busy` region while the next one runs, and clears back
+  to the untouched tree (expansion, scroll and current row preserved) on an
+  empty field.  Results draw as a fully expanded tree pruned to the matches
+  with derived ancestor levels, directories first in natural order, each name
+  highlighting the case-insensitive match (a `/` query highlights nothing
+  across names), a polite live-region result count, an empty-result
+  explanation naming the active filters (hidden entries off, exclusions
+  active, ignore rules respected), separate truncation and incomplete lines,
+  and a classified failure with Retry rather than an empty list.  The search
+  bar's eye toggle shares the tree's hidden-entries state; that choice is
+  stored per workspace root under the versioned
+  `phub.sidebar-files.workspace-search.v1:<encoded root>` key with only
+  changed fields written, so a malformed/missing value reads as the defaults
+  and later default changes reach untouched roots.  A floating rules panel
+  lists exclusions newest-first with enable checkboxes and remove controls, an
+  add field (client validation for blank/absolute/parent/glob rules plus
+  backend `invalid_exclude_rule` wording), the default-respecting "Respect
+  ignore files (.gitignore, etc.)" checkbox (on by default), and a
+  restore-defaults control shown only while the list differs; it saves the
+  rule draft when it closes via its close button, Escape, focus leaving it or
+  a press outside.  The default exclusion list (`.git`, `.hg`, `.next`,
+  `.pnpm-store`, `.svn`, `.turbo`, `.yarn`, `build`, `coverage`, `dist`,
+  `node_modules`, `.DS_Store`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`,
+  `Thumbs.db`, `desktop.ini`, `$RECYCLE.BIN`, `System Volume Information`)
+  narrows search only, never the tree.  Keyboard: ↓ from the field enters the
+  result rows, ↑/↓ move between them, ↑ on the first returns to the field,
+  Enter opens a file's preview (`kind: "preview"`, `{ path }`), and Escape
+  closes the rules panel first and only then clears the text, without
+  collapsing the rail.  The search text lives in the tab's in-memory state
+  (kept across tab switches and rail collapse, never persisted across a
+  reload).  Tests: `frontend/src/features/workspace/files/FilesSearch.test.tsx`
+  (request abort/late answers, highlights and live count, empty-result filter
+  wording, truncation/incompleteness, tree restoration on clear, keyboard,
+  rules panel save/restore/validation/respect-ignore/outside/Escape, failure
+  Retry, per-root hidden storage, tab-lifetime text) and
+  `searchRules.test.tsx` (defaults, rule validation, storage shape/fallbacks,
+  result-tree derivation, highlights).
 - **Workspace right rail: Files tab (Issue #734)** — a session bound to a
   remote workspace now has a **Files** tab in the right rail: a lazy tree
   rooted at that session's workspace root (never above it), listing one

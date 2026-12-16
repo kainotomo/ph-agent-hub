@@ -59,10 +59,21 @@ INTERNAL_WORKSPACE_TOOLS = frozenset({"apply_plan"})
 #: workspace tools it may execute; covered calls are resolved by the hub
 #: (an approved ``chat_run_approvals`` row + audit) instead of pausing the
 #: run, which a child stream can never do.
+GRANT_INHERIT = "inherit"
 GRANT_OFF = "off"
 GRANT_WRITE = "write"
 GRANT_FULL = "full"
-GRANT_VALUES = (GRANT_OFF, GRANT_WRITE, GRANT_FULL)
+GRANT_VALUES = (GRANT_INHERIT, GRANT_OFF, GRANT_WRITE, GRANT_FULL)
+#: Issue #730 — the grant a persona has when its config names none: the child
+#: inherits the session's own access level, capped by it, so a session the
+#: human already allowed to write or run commands delegates seamlessly.  An
+#: explicit ``off``/``write``/``full`` on the persona keeps its #706 meaning:
+#: the operator's deliberate restriction, still capped by the session level.
+DEFAULT_SUBAGENT_GRANT = GRANT_INHERIT
+#: The grants a child can actually run under.  ``inherit`` is resolved by
+#: :func:`resolve_child_grant` before it reaches the gate, so it is never one
+#: of these and can never appear in an approval row's policy.
+RESOLVED_GRANTS = (GRANT_OFF, GRANT_WRITE, GRANT_FULL)
 
 #: Issue #711 — the access level chosen for the session itself.  ``ask`` is
 #: the pre-#711 behaviour (every state-changing action pauses for a human);
@@ -238,13 +249,17 @@ def reset_run_context(token: contextvars.Token) -> None:
         pass
 
 
-def begin_child_run(grant: str = GRANT_OFF) -> contextvars.Token | None:
+def begin_child_run(
+    grant: str = DEFAULT_SUBAGENT_GRANT,
+) -> contextvars.Token | None:
     """Give a delegated child run its own non-pausable workspace context.
 
     The child inherits the parent's run/session/actor identity so audit rows
     and approval tokens stay attributed to the same run, but it can never
-    pause and it carries its persona's standing ``grant``.  Returns ``None``
-    when no parent context exists (tool used outside a run, unit tests).
+    pause and it carries its persona's standing ``grant``, resolved against
+    the parent session's access level (Issue #730 — ``inherit`` means "as the
+    main chat", capped by it).  Returns ``None`` when no parent context exists
+    (tool used outside a run, unit tests).
     """
 
     parent = _current_context.get()
@@ -258,7 +273,7 @@ def begin_child_run(grant: str = GRANT_OFF) -> contextvars.Token | None:
         is_temporary=parent.is_temporary,
         user_message=parent.user_message,
         pauses_allowed=False,
-        grant=_clamp_child_grant(parent.access, grant),
+        grant=resolve_child_grant(grant, parent.access),
         access=parent.access,
         workspace_path=parent.workspace_path,
         warnings=parent.warnings,
@@ -266,17 +281,69 @@ def begin_child_run(grant: str = GRANT_OFF) -> contextvars.Token | None:
     return _current_context.set(child)
 
 
-def _clamp_child_grant(parent_access: str, grant: str) -> str:
-    """Issue #711 — a child may never exceed its parent session's level."""
+def resolve_child_grant(persona_grant: Any, parent_access: Any) -> str:
+    """Return the grant a delegated child actually runs under (Issue #730).
+
+    ``inherit`` (the default) means "as the main chat": the child runs at the
+    session's own access level, so a session the human already allowed to
+    write — or to write and run shell commands — delegates without a pause.
+    An explicit persona grant is the operator's deliberate restriction and is
+    capped by the session exactly as it was before (Issue #711).
+
+    The result is always one of ``off`` / ``write`` / ``full``: ``inherit``
+    never escapes this function, so :func:`grant_covers` and the approval
+    audit policy never see an unresolved value.  Resolution table::
+
+        session access  persona grant        resolved
+        --------------  -------------        --------
+        read_only       any                  off
+        ask             inherit              off
+        ask             off / write / full   as written
+        workspace       inherit              write
+        workspace       off / write / full   off / write / write
+        full            inherit              full
+        full            off / write / full   as written
+
+    ``ask`` resolves ``inherit`` to ``off`` because a child stream cannot
+    pause for the human approval an ``ask`` session would ask for; an explicit
+    persona grant there keeps its pre-#730 meaning.
+    """
 
     access = normalise_session_access(parent_access)
-    persona = normalise_grant(grant)
+    persona = normalise_grant(persona_grant)
     if access == SESSION_ACCESS_READ_ONLY:
         return GRANT_OFF
-    if access == SESSION_ACCESS_WORKSPACE:
-        return GRANT_OFF if persona == GRANT_OFF else GRANT_WRITE
-    # ask keeps today's persona grant; full allows the persona grant as-is.
-    return persona
+    if access == SESSION_ACCESS_ASK:
+        return GRANT_OFF if persona == GRANT_INHERIT else persona
+    ceiling = GRANT_WRITE if access == SESSION_ACCESS_WORKSPACE else GRANT_FULL
+    if persona == GRANT_INHERIT:
+        return ceiling
+    order = RESOLVED_GRANTS
+    return order[min(order.index(persona), order.index(ceiling))]
+
+
+def resolve_child_grant_for_context(persona_grant: Any) -> str:
+    """Resolve *persona_grant* against the live parent run's access level.
+
+    The delegate tool builder (Issue #730) calls this before it builds the
+    child's tool pool, so the pool, the child's capability instructions and
+    the grant the child later executes under are decided from one value.
+    With no parent context (a bare unit test) the session level is ``ask``.
+    """
+
+    parent = _current_context.get()
+    access = parent.access if parent is not None else SESSION_ACCESS_ASK
+    return resolve_child_grant(persona_grant, access)
+
+
+def _clamp_child_grant(parent_access: str, grant: str) -> str:
+    """Issue #711 — a child may never exceed its parent session's level.
+
+    Kept as the old name for the same table; the public name is
+    :func:`resolve_child_grant` (note its argument order: grant first).
+    """
+
+    return resolve_child_grant(grant, parent_access)
 
 
 def end_child_run(token: contextvars.Token | None) -> None:
@@ -397,7 +464,11 @@ def remote_tool_name(function_tool: Any) -> str:
 
 
 def normalise_grant(value: Any) -> str:
-    """Return a known grant value, defaulting to ``off``."""
+    """Return a known grant value, defaulting to ``off``.
+
+    ``inherit`` is a known value (Issue #730) and is returned as-is; it must
+    be resolved by :func:`resolve_child_grant` before it decides anything.
+    """
 
     text = str(value or GRANT_OFF)
     return text if text in GRANT_VALUES else GRANT_OFF
@@ -407,7 +478,9 @@ def grant_covers(remote_tool: str, grant: str | None) -> bool:
     """Return whether *grant* permits *remote_tool* without a human pause.
 
     ``write`` covers the file-mutation tools; ``full`` additionally covers the
-    shell tools.  Tools the gate does not govern are always allowed.
+    shell tools.  Tools the gate does not govern are always allowed.  ``off``
+    and an unresolved ``inherit`` cover nothing (Issue #730 resolves the grant
+    before it reaches the gate).
     """
 
     value = normalise_grant(grant)
@@ -705,7 +778,7 @@ async def _create_pending(
         )
     findings = error_data.get("findings")
     policy = findings if isinstance(findings, list) else []
-    if grant and normalise_grant(grant) != GRANT_OFF:
+    if normalise_grant(grant) in (GRANT_WRITE, GRANT_FULL):
         policy = [*policy, {"rule": "delegation_grant", "match": str(grant)}]
     if access:
         policy = [*policy, {"rule": "session_access", "match": str(access)}]
@@ -809,7 +882,7 @@ async def _create_pending_write(
             "match": str(error_data.get("review_mode") or "destructive"),
         }
     ]
-    if grant and normalise_grant(grant) != GRANT_OFF:
+    if normalise_grant(grant) in (GRANT_WRITE, GRANT_FULL):
         policy = [*policy, {"rule": "delegation_grant", "match": str(grant)}]
     if access:
         policy = [*policy, {"rule": "session_access", "match": str(access)}]

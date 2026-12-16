@@ -467,6 +467,22 @@ class TestSubagentConfigValidation:
                 config=config,
             )
 
+    async def test_workspace_grant_accepts_inherit(self, db_session: AsyncSession, test_tenant):
+        """Issue #730 — workspace_grant accepts the inherit default."""
+        config = {
+            "instructions": "You are a subagent.",
+            "model_role": "@reasoning",
+            "workspace_grant": "inherit",
+        }
+        tool = await create_tool(
+            db_session,
+            tenant_id=test_tenant.id,
+            name="Inherit Grant",
+            type="subagent",
+            config=config,
+        )
+        assert tool.config["workspace_grant"] == "inherit"
+
     async def test_max_steps_must_be_bounded_integer(self, db_session: AsyncSession, test_tenant):
         """Should reject a subagent tool with an out-of-range or non-integer max_steps."""
         for bad in (0, 501, True, "12"):

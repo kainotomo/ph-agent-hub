@@ -646,6 +646,12 @@ def test_grant_covers_table():
     assert workspace_gate.grant_covers("exec", "full") is True
     assert workspace_gate.grant_covers("read_file", "off") is True
     assert workspace_gate.grant_covers("exec", "bogus") is False
+    # Issue #730 — inherit covers nothing until it is resolved.
+    assert workspace_gate.grant_covers("write_file", "inherit") is False
+    assert workspace_gate.grant_covers("exec", "inherit") is False
+    assert workspace_gate.grant_covers("read_file", "inherit") is True
+    assert workspace_gate.normalise_grant("inherit") == "inherit"
+    assert workspace_gate.normalise_grant(None) == "off"
 
 
 def test_session_access_helpers_table():
@@ -1099,15 +1105,19 @@ async def test_create_pending_uses_session_access_policy():
 
 def test_begin_child_run_clamps_grant_to_session_level():
     cases = {
+        ("ask", "inherit"): "off",
         ("ask", "off"): "off",
         ("ask", "write"): "write",
         ("ask", "full"): "full",
+        ("read_only", "inherit"): "off",
         ("read_only", "off"): "off",
         ("read_only", "write"): "off",
         ("read_only", "full"): "off",
+        ("workspace", "inherit"): "write",
         ("workspace", "off"): "off",
         ("workspace", "write"): "write",
         ("workspace", "full"): "write",
+        ("full", "inherit"): "full",
         ("full", "off"): "off",
         ("full", "write"): "write",
         ("full", "full"): "full",
@@ -1126,6 +1136,119 @@ def test_begin_child_run_clamps_grant_to_session_level():
             workspace_gate.end_child_run(child_token)
         finally:
             workspace_gate.reset_run_context(token)
+
+
+def test_begin_child_run_defaults_to_inherit():
+    """Issue #730 — no persona grant means "as the main chat"."""
+    for access, expected in (
+        ("full", "full"),
+        ("workspace", "write"),
+        ("ask", "off"),
+        ("read_only", "off"),
+    ):
+        token = _session_context(access)
+        try:
+            child_token = workspace_gate.begin_child_run()
+            child = workspace_gate.current_context()
+            assert child is not None
+            assert child.grant == expected, (access, child.grant)
+            workspace_gate.end_child_run(child_token)
+        finally:
+            workspace_gate.reset_run_context(token)
+
+
+def test_resolve_child_grant_table():
+    """Issue #730 — inherit = the session's own level, capped by it."""
+    cases = {
+        ("inherit", "read_only"): "off",
+        ("inherit", "ask"): "off",
+        ("inherit", "workspace"): "write",
+        ("inherit", "full"): "full",
+        ("off", "read_only"): "off",
+        ("off", "ask"): "off",
+        ("off", "workspace"): "off",
+        ("off", "full"): "off",
+        ("write", "read_only"): "off",
+        ("write", "ask"): "write",
+        ("write", "workspace"): "write",
+        ("write", "full"): "write",
+        ("full", "read_only"): "off",
+        ("full", "ask"): "full",
+        ("full", "workspace"): "write",
+        ("full", "full"): "full",
+    }
+    for (persona_grant, parent_access), expected in cases.items():
+        resolved = workspace_gate.resolve_child_grant(persona_grant, parent_access)
+        assert resolved == expected, (persona_grant, parent_access, resolved)
+        assert resolved in ("off", "write", "full")
+        # The pre-#730 name resolves through the same table (args reversed).
+        assert (
+            workspace_gate._clamp_child_grant(parent_access, persona_grant)
+            == expected
+        )
+
+
+def test_resolve_child_grant_is_idempotent():
+    """Issue #730 — re-resolving a resolved grant never widens it, so the pool
+    filter and ``begin_child_run`` can both resolve the same value."""
+    for access in ("read_only", "ask", "workspace", "full"):
+        for persona in ("inherit", "off", "write", "full"):
+            once = workspace_gate.resolve_child_grant(persona, access)
+            assert workspace_gate.resolve_child_grant(once, access) == once
+
+
+def test_resolve_child_grant_for_context_uses_parent_access():
+    token = _session_context("workspace")
+    try:
+        assert workspace_gate.resolve_child_grant_for_context("inherit") == "write"
+        assert workspace_gate.resolve_child_grant_for_context("full") == "write"
+        assert workspace_gate.resolve_child_grant_for_context("off") == "off"
+    finally:
+        workspace_gate.reset_run_context(token)
+
+
+def test_resolve_child_grant_for_context_without_parent_is_conservative():
+    assert workspace_gate.current_context() is None
+    assert workspace_gate.resolve_child_grant_for_context("inherit") == "off"
+    assert workspace_gate.resolve_child_grant_for_context("full") == "full"
+
+
+async def test_child_inherit_grant_auto_approves_write_in_workspace_session():
+    """Issue #730 — a workspace-access session delegates a child that can
+    actually write: the covered write is auto-approved, not refused."""
+    async def gated_write(ctx=None, **kwargs):
+        raise _write_approval_error()
+
+    fn = _fn(remote="write_file", func=gated_write)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    token = _session_context("workspace")
+    child_token = workspace_gate.begin_child_run()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value={"request_id": "req-1"}),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_approve_as_grant",
+            AsyncMock(return_value={"request_id": "req-1", "token": "t"}),
+        ) as approve, patch.object(
+            workspace_gate,
+            "_execute_grant",
+            AsyncMock(return_value=("applied result", "executed")),
+        ) as execute:
+            result = await fn.func(
+                ctx=_ctx({"path": "src/a.py", "content": "new"})
+            )
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(token)
+
+    assert result == "applied result"
+    assert create_pending.await_args.kwargs["grant"] == "write"
+    approve.assert_awaited_once()
+    execute.assert_awaited_once()
 
 
 async def test_audit_payload_records_access_and_workspace_path():

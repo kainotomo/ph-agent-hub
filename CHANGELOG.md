@@ -107,6 +107,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Delegated sub-agents inherit the session's workspace access (Issue #730)** —
+  a delegation used to be read-only inside a session that could write: the
+  child's authority came only from the persona's `workspace_grant` (Issue #706,
+  default `off`) while the session's own access level (Issue #711) never
+  reached it, so the child's approval-gated workspace tools were withheld and
+  the sub-agent silently returned prose for the parent to apply. Delegation now
+  runs at the level the human already approved. `workspace_grant` is
+  four-valued — `inherit` (new default), `off`, `write`, `full` — and is
+  resolved against the session's effective access by
+  `workspace_gate.resolve_child_grant` before the child's tool pool is built:
+  `full` session + `inherit` = `full`, `workspace` + `inherit` = `write`,
+  `ask` + `inherit` = `off`, `read_only` = `off`; an explicit persona grant is
+  still capped by the session. `begin_child_run` defaults to `inherit` and
+  resolves through the same function (`_clamp_child_grant` stays as an alias),
+  and `resolve_child_grant_for_context` lets the delegate builder filter the
+  pool with the value the child will execute under — which also fixes the
+  reverse bug where a persona `full` inside a `workspace` session received the
+  shell tool and had every call refused with `approval_outside_grant`. A child
+  at an `ask` session still resolves `inherit` to `off`: a child stream cannot
+  pause for the approval that level needs. The `delegation_grant` approval
+  policy is recorded only for a resolved `write`/`full`; the approval row,
+  single-use token and audit trail are unchanged. `_build_child_pool` and
+  `_capability_block` now describe the resolved grant, `tool_service` accepts
+  `inherit` in `workspace_grant`, and the admin form hint, `docs/admin-guide.md`
+  §7.4 and `docs/remote-workspaces-gate.md` document the resolution table and
+  the `ask`/`read_only` read-only limitation. No migration: the grant lives in
+  the tool's config JSON and an absent key already resolves to `inherit`. Tests
+  in `backend/tests/test_workspace_gate.py`, `test_subagent_tool.py`
+  and `test_tool_service.py`.
+
 - **Remote workspaces section renders as a white card (Issue #702)** — on
   `/settings` the Remote workspaces section was a bare `<div>` while the
   sibling Notifications and connected-account sections use an antd `Card`, so

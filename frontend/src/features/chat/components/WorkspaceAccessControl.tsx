@@ -20,10 +20,12 @@ import {
 } from "antd";
 import {
   EditOutlined,
+  FolderOpenOutlined,
   LockOutlined,
   QuestionCircleOutlined,
   UnlockOutlined,
 } from "@ant-design/icons";
+import { WorkspaceFolderPicker } from "./WorkspaceFolderPicker";
 
 const { Text } = Typography;
 
@@ -94,6 +96,7 @@ export function WorkspaceAccessControl({
 }: WorkspaceAccessControlProps) {
   const value = normaliseAccess(access);
   const [draftPath, setDraftPath] = useState(path ?? "");
+  const [pickerOpen, setPickerOpen] = useState(false);
 
   useEffect(() => {
     setDraftPath(path ?? "");
@@ -120,6 +123,26 @@ export function WorkspaceAccessControl({
     if (next === (path ?? null)) return;
     void onPathChange(next);
   };
+
+  // Issue #720 — the picker only fills the field: the chosen folder is
+  // committed through the same callback a typed path uses.
+  const applyPickedPath = (next: string | null) => {
+    setPickerOpen(false);
+    setDraftPath(next ?? "");
+    if (next === (path ?? null)) return;
+    void onPathChange(next);
+  };
+
+  const picker = workspaceConnectionId ? (
+    <WorkspaceFolderPicker
+      open={pickerOpen}
+      connectionId={workspaceConnectionId}
+      connectionName={workspaceName}
+      initialPath={path}
+      onClose={() => setPickerOpen(false)}
+      onSelect={applyPickedPath}
+    />
+  ) : null;
 
   const selectAccess = (next: SessionAccess) => {
     if (next === "full" && value !== "full") {
@@ -185,16 +208,26 @@ export function WorkspaceAccessControl({
           {ACCESS_DESCRIPTIONS[value]}
         </Text>
       </div>
-      <Input
-        key={`${workspaceConnectionId ?? ""}:${path ?? ""}`}
-        value={draftPath}
-        disabled={!workspaceConnectionId}
-        placeholder="projects/my-repo"
-        aria-label="Session workspace folder"
-        onChange={(event) => setDraftPath(event.target.value)}
-        onBlur={commitPath}
-        onPressEnter={commitPath}
-      />
+      <Space.Compact style={{ width: "100%" }}>
+        <Input
+          key={`${workspaceConnectionId ?? ""}:${path ?? ""}`}
+          value={draftPath}
+          disabled={!workspaceConnectionId}
+          placeholder="projects/my-repo"
+          aria-label="Session workspace folder"
+          onChange={(event) => setDraftPath(event.target.value)}
+          onBlur={commitPath}
+          onPressEnter={commitPath}
+        />
+        <Button
+          disabled={!workspaceConnectionId}
+          icon={<FolderOpenOutlined />}
+          aria-label="Browse remote folders"
+          onClick={() => setPickerOpen(true)}
+        >
+          Browse…
+        </Button>
+      </Space.Compact>
     </div>
   );
 
@@ -211,28 +244,38 @@ export function WorkspaceAccessControl({
       );
     const chipLabel = `${ACCESS_SHORT_LABELS[value]}${path ? ` · ${path}` : ""}`;
     return (
-      <Popover
-        trigger="click"
-        placement="bottomRight"
-        title={
-          workspaceName
-            ? `Workspace access — ${workspaceName}`
-            : "Workspace access"
-        }
-        content={controls}
-      >
-        <Button
-          size="small"
-          icon={icon}
-          aria-label={`Workspace access: ${chipLabel}`}
+      <>
+        <Popover
+          trigger="click"
+          placement="bottomRight"
+          title={
+            workspaceName
+              ? `Workspace access — ${workspaceName}`
+              : "Workspace access"
+          }
+          content={controls}
         >
-          {chipLabel}
-        </Button>
-      </Popover>
+          <Button
+            size="small"
+            icon={icon}
+            aria-label={`Workspace access: ${chipLabel}`}
+          >
+            {chipLabel}
+          </Button>
+        </Popover>
+        {/* Sibling of the popover: closing the popover must not unmount the
+            open picker modal (Issue #720). */}
+        {picker}
+      </>
     );
   }
 
-  return controls;
+  return (
+    <>
+      {controls}
+      {picker}
+    </>
+  );
 }
 
 export default WorkspaceAccessControl;

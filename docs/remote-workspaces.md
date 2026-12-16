@@ -150,6 +150,51 @@ from its own pinned artifact (Issue #697, §10.1); only a *failed* install
 leaves the session without workspace tools, and the connection test is the
 user-facing diagnostic.
 
+### 3.2 Folder browsing and validation (Issue #720)
+
+The session folder (`sessions.workspace_path`) is chosen in the UI rather than
+typed blindly, and a wrong folder is refused **when it is saved** instead of
+surfacing as `workspace_not_found` on the next run.
+
+Both the picker and the validation go through the hub's own verified SSH/SFTP
+path (`workspace_ssh.connect_for_helper`: pinned host key, fail closed, the
+caller's own key).  The remote `phub-remote` helper is **not** involved, so
+browsing needs no helper install and no protocol bump.
+
+`GET /api/workspace/connections/{id}/folders?path=&refresh=` answers HTTP 200
+with a structured body (`ok`, `code`, `message`, `path`, `absolute_path`,
+`parent`, `is_repo`, `file_count`, `truncated`, `entries[]`), exactly like the
+connection test.  Only an invisible connection (404) or a syntactically invalid
+path (422) fails the request; browsing is **not** audited.
+
+- The root is resolved with `realpath` first (the root itself may be a
+  symlink); the relative path is then walked component by component with
+  `lstat`.  Symlinks **below** the root are refused (`folder_symlink`), matching
+  the helper's `openat2(RESOLVE_NO_SYMLINKS)` rule, and are listed with
+  `selectable: false`.
+- Only directories and symlinks are listed; regular files are counted
+  (`file_count`).  Dot-entries come back with `hidden: true` — never dropped.
+  The UI hides them behind a "Show hidden" toggle; the default is hidden.
+- Levels are sorted visible-directories-first, case-insensitive, and capped at
+  `WORKSPACE_FOLDER_LIST_MAX_ENTRIES` (`truncated: true` when cut).
+- `is_repo` is folder-level only: the listed folder contains `.git`.
+- Successful listings are cached in-process for
+  `WORKSPACE_FOLDER_CACHE_SECONDS`, keyed on the connection's and the
+  credential's `updated_at` plus the path, so an edit or a key replacement
+  invalidates the entry immediately.
+
+**Definitive vs inconclusive.**  Every write of `workspace_path`
+(`POST /chat/session`, the lazy first-message create, `PUT /chat/session/{id}`
+and `PUT /chat/session/{id}/workspace`) verifies the folder:
+
+| Result | Codes | Effect |
+|---|---|---|
+| definitively wrong | `folder_not_found`, `folder_not_directory`, `folder_symlink`, `folder_outside_root`, `folder_permission_denied` | HTTP 400 with `{"code": …}`; nothing is stored |
+| inconclusive | transport / host-key / auth codes (`host_key_unpinned`, `host_key_mismatch`, `auth_failed`, `timeout`, …), `credential_missing`, a disabled connection | the save **proceeds**; `PUT /chat/session/{id}/workspace` returns `workspace_path_warning` and the UI shows a warning toast |
+
+A connectivity blip therefore never blocks starting a chat, while a typo is
+reported while the field is still in focus.
+
 ## 4. Host-key pinning
 
 Host keys are pinned explicitly; there is no silent trust-on-first-use.
@@ -229,6 +274,7 @@ All routes are under `/api` and require a normal user session.
 | `GET` | `/workspace/connections/{id}/credential` | Public key/fingerprint only |
 | `DELETE` | `/workspace/connections/{id}/credential` | Remove caller's key |
 | `POST` | `/workspace/connections/{id}/test` | Structured probe, rate-limited |
+| `GET` | `/workspace/connections/{id}/folders` | One level of directories; 200-shaped body, rate-limited, not audited |
 | `PUT` | `/chat/session/{id}/workspace` | Bind/clear one workspace, or update only its access level/folder |
 
 Audit actions: `workspace.connection_created`, `workspace.connection_updated`,
@@ -553,6 +599,9 @@ environment values.
 | `WORKSPACE_APPROVAL_TOKEN_TTL_SECONDS` | `300` | Minted token lifetime |
 | `WORKSPACE_APPROVAL_SWEEP_SECONDS` | `60` | Expiry sweep cadence |
 | `WORKSPACE_AUDIT_COMMAND_MAX_CHARS` | `4096` | Audit/UI command cap |
+| `WORKSPACE_FOLDER_LIST_RATE_LIMIT` | `60/minute` | Rate limit for `GET …/folders` (Issue #720) |
+| `WORKSPACE_FOLDER_CACHE_SECONDS` | `60` | How long a successful listing is cached; `0` disables the cache |
+| `WORKSPACE_FOLDER_LIST_MAX_ENTRIES` | `500` | Maximum sub-folders returned for one level |
 
 **Helper distribution and updates.** The helper is a user-local binary on each
 target (`~/.local/bin/phub-remote`).  Since Issue #697 the hub delivers it: the

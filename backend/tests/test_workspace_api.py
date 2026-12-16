@@ -30,6 +30,25 @@ async def async_client(override_get_db) -> httpx.AsyncClient:
         yield client
 
 
+@pytest.fixture(autouse=True)
+def _offline_folder_check(monkeypatch):
+    """Issue #720 — the remote folder check never leaves the test process.
+
+    Every test that writes a ``workspace_path`` would otherwise open an SSH
+    connection to the fixture host.  The patch sits on the transport boundary
+    (``workspace_folders.check_folder``) so the service-level mapping
+    (definitive refusal vs inconclusive warning) still runs for real; tests
+    that exercise a failure override it with their own ``monkeypatch``.
+    """
+    from src.services import workspace_folders
+
+    async def _ok_check(*args, **kwargs):
+        return workspace_folders.FolderListing(ok=True, path=kwargs.get("path") or "")
+
+    monkeypatch.setattr(workspace_folders, "check_folder", _ok_check)
+    workspace_folders.clear_folder_cache()
+
+
 async def _create_connection(
     client: httpx.AsyncClient, headers: dict, **overrides
 ) -> dict:
@@ -970,3 +989,241 @@ class TestSessionBindingApi:
             assert too_high.json()["code"] == "access_exceeds_connection"
         finally:
             await delete_temp_session(temp_id)
+
+
+# ---------------------------------------------------------------------------
+# Issue #720 — folder browsing and validation
+# ---------------------------------------------------------------------------
+
+
+class TestFolderBrowsingApi:
+    async def test_listing_returns_structured_body(
+        self, async_client, auth_headers, test_user, monkeypatch
+    ):
+        from src.services import workspace_folders, workspace_service
+
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+
+        captured: dict = {}
+
+        async def _fake_list(conn, credential, path, *, refresh=False):
+            captured["path"] = path
+            captured["refresh"] = refresh
+            return workspace_folders.FolderListing(
+                ok=True,
+                path="projects",
+                absolute_path="/srv/app/projects",
+                parent="",
+                is_repo=True,
+                file_count=3,
+                entries=(
+                    workspace_folders.FolderEntry(
+                        name="repo",
+                        path="projects/repo",
+                        hidden=False,
+                        is_symlink=False,
+                        selectable=True,
+                    ),
+                    workspace_folders.FolderEntry(
+                        name=".git",
+                        path="projects/.git",
+                        hidden=True,
+                        is_symlink=False,
+                        selectable=True,
+                    ),
+                    workspace_folders.FolderEntry(
+                        name="link",
+                        path="projects/link",
+                        hidden=False,
+                        is_symlink=True,
+                        selectable=False,
+                    ),
+                ),
+                truncated=True,
+            )
+
+        monkeypatch.setattr(
+            workspace_service, "list_connection_folders", _fake_list
+        )
+
+        response = await async_client.get(
+            f"/api/workspace/connections/{connection['id']}/folders",
+            params={"path": "projects/", "refresh": "true"},
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["ok"] is True
+        assert body["connection_id"] == connection["id"]
+        assert body["root_path"] == "/srv/app"
+        assert body["path"] == "projects"
+        assert body["absolute_path"] == "/srv/app/projects"
+        assert body["is_repo"] is True
+        assert body["file_count"] == 3
+        assert body["truncated"] is True
+        assert [entry["name"] for entry in body["entries"]] == [
+            "repo",
+            ".git",
+            "link",
+        ]
+        hidden = next(e for e in body["entries"] if e["name"] == ".git")
+        assert hidden["hidden"] is True
+        link = next(e for e in body["entries"] if e["name"] == "link")
+        assert link["is_symlink"] is True
+        assert link["selectable"] is False
+        assert captured == {"path": "projects", "refresh": True}
+
+    async def test_disabled_and_keyless_connections_report_a_code(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+
+        keyless = await async_client.get(
+            f"/api/workspace/connections/{connection['id']}/folders",
+            headers=headers,
+        )
+        assert keyless.status_code == 200, keyless.text
+        assert keyless.json()["ok"] is False
+        assert keyless.json()["code"] == "credential_missing"
+
+        await _add_generated_key(async_client, headers, connection["id"])
+        disabled = await async_client.post(
+            f"/api/workspace/connections/{connection['id']}/disable",
+            headers=headers,
+        )
+        assert disabled.status_code == 200, disabled.text
+
+        off = await async_client.get(
+            f"/api/workspace/connections/{connection['id']}/folders",
+            headers=headers,
+        )
+        assert off.status_code == 200, off.text
+        assert off.json()["ok"] is False
+        assert off.json()["code"] == "connection_disabled"
+
+    async def test_other_user_gets_404_and_bad_paths_get_422(
+        self, async_client, auth_headers, test_user, second_user
+    ):
+        owner = auth_headers(test_user)
+        connection = await _create_connection(async_client, owner)
+        await _add_generated_key(async_client, owner, connection["id"])
+        other = auth_headers(second_user)
+
+        hidden = await async_client.get(
+            f"/api/workspace/connections/{connection['id']}/folders",
+            headers=other,
+        )
+        assert hidden.status_code == 404
+
+        for bad in ("../secret", "/etc", "a/../../b"):
+            invalid = await async_client.get(
+                f"/api/workspace/connections/{connection['id']}/folders",
+                params={"path": bad},
+                headers=owner,
+            )
+            assert invalid.status_code == 422, (bad, invalid.text)
+
+    async def test_bind_refuses_a_folder_that_does_not_exist(
+        self, async_client, auth_headers, test_user, monkeypatch
+    ):
+        from src.services import workspace_folders
+
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+        session = await _create_permanent_session(async_client, headers)
+
+        async def _missing(*args, **kwargs):
+            return workspace_folders.FolderListing(
+                ok=False,
+                code="folder_not_found",
+                message="The folder does not exist on the workspace host.",
+            )
+
+        monkeypatch.setattr(workspace_folders, "check_folder", _missing)
+
+        response = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={
+                "workspace_connection_id": connection["id"],
+                "workspace_path": "projects/typo",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["code"] == "folder_not_found"
+
+        read = await async_client.get(
+            f"/api/chat/session/{session['id']}", headers=headers
+        )
+        assert read.json()["workspace_connection_id"] is None
+        assert read.json()["workspace_path"] is None
+
+    async def test_bind_warns_when_the_folder_cannot_be_checked(
+        self, async_client, auth_headers, test_user, monkeypatch
+    ):
+        from src.services import workspace_folders
+
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+        session = await _create_permanent_session(async_client, headers)
+
+        async def _unpinned(*args, **kwargs):
+            return workspace_folders.FolderListing(
+                ok=False,
+                code="host_key_unpinned",
+                message="Pin the host key with a connection test first.",
+            )
+
+        monkeypatch.setattr(workspace_folders, "check_folder", _unpinned)
+
+        response = await async_client.put(
+            f"/api/chat/session/{session['id']}/workspace",
+            json={
+                "workspace_connection_id": connection["id"],
+                "workspace_path": "projects/repo",
+            },
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["workspace_path"] == "projects/repo"
+        assert body["workspace_path_warning"] == "host_key_unpinned"
+
+    async def test_session_creation_refuses_a_missing_folder(
+        self, async_client, auth_headers, test_user, monkeypatch
+    ):
+        from src.services import workspace_folders
+
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+
+        async def _not_a_dir(*args, **kwargs):
+            return workspace_folders.FolderListing(
+                ok=False,
+                code="folder_not_directory",
+                message="The folder path is not a directory.",
+            )
+
+        monkeypatch.setattr(workspace_folders, "check_folder", _not_a_dir)
+
+        created = await async_client.post(
+            "/api/chat/session",
+            json={
+                "title": "Bad folder",
+                "workspace_connection_id": connection["id"],
+                "workspace_path": "projects/file.txt",
+            },
+            headers=headers,
+        )
+        assert created.status_code == 400, created.text
+        assert created.json()["code"] == "folder_not_directory"
+
+        listing = await async_client.get("/api/chat/sessions", headers=headers)
+        assert listing.status_code == 200
+        assert listing.json() == []

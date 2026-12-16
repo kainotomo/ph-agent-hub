@@ -166,6 +166,52 @@ export function testWorkspace(
 }
 
 // ---------------------------------------------------------------------------
+// Folder browsing (Issue #720)
+// ---------------------------------------------------------------------------
+
+export interface WorkspaceFolderEntry {
+  name: string;
+  /** Path relative to the connection root. */
+  path: string;
+  hidden: boolean;
+  is_symlink: boolean;
+  /** Symlinks are listed but never selectable. */
+  selectable: boolean;
+}
+
+export interface WorkspaceFolderListing {
+  ok: boolean;
+  code: string | null;
+  message: string;
+  connection_id: string;
+  root_path: string;
+  /** Normalised relative path; "" is the connection root itself. */
+  path: string;
+  absolute_path: string;
+  parent: string | null;
+  is_repo: boolean;
+  file_count: number;
+  truncated: boolean;
+  entries: WorkspaceFolderEntry[];
+}
+
+export function listWorkspaceFolders(
+  id: string,
+  path = "",
+  refresh = false,
+): Promise<WorkspaceFolderListing> {
+  const params = new URLSearchParams();
+  if (path) params.set("path", path);
+  if (refresh) params.set("refresh", "true");
+  const query = params.toString();
+  return api<WorkspaceFolderListing>(
+    `/workspace/connections/${encodeURIComponent(id)}/folders${
+      query ? `?${query}` : ""
+    }`,
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Per-user SSH keys
 // ---------------------------------------------------------------------------
 
@@ -206,6 +252,12 @@ export interface SessionWorkspaceBinding {
   workspace_access?: "ask" | "read_only" | "workspace" | "full";
   workspace_effective_access?: "ask" | "read_only" | "workspace" | "full";
   workspace_max_access?: "read_only" | "workspace" | "full" | null;
+  /**
+   * Issue #720 — the folder was saved but could not be checked on the host
+   * (unreachable, unpinned host key, missing key).  The named code is shown as
+   * a warning, never as a failure.
+   */
+  workspace_path_warning?: string | null;
 }
 
 export interface SessionWorkspaceUpdate {

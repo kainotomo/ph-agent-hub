@@ -216,9 +216,19 @@ export function WorkspaceSelector({
       return;
     }
     try {
-      await setSessionWorkspace(sessionId, { workspace_path: next });
+      const result = await setSessionWorkspace(sessionId, {
+        workspace_path: next,
+      });
       await queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      if (result.workspace_path_warning) {
+        // Issue #720 — the folder was saved but could not be checked on the
+        // host (unreachable, unpinned key, missing key).  Warn, do not fail.
+        message.warning(
+          `Folder saved, but it could not be checked on the workspace host (${result.workspace_path_warning}).`,
+        );
+        return;
+      }
       message.success(
         next ? `Session workspace: ${next}` : "Session workspace: connection root",
       );

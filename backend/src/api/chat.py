@@ -572,6 +572,18 @@ async def _lazy_create_session(
         workspace_access, workspace_path, workspace_connection
     )
 
+    # Issue #720 — refuse a folder that definitively does not exist on the
+    # workspace host before the session row is created.
+    folder_warning = await workspace_service.verify_folder_path(
+        db, current_user, workspace_connection, workspace_path
+    )
+    if folder_warning:
+        logger.info(
+            "Workspace folder %s could not be verified when creating a session (%s)",
+            workspace_path,
+            folder_warning,
+        )
+
     # Resolve active tool IDs (mirrors create_session endpoint logic)
     active_tool_ids = session_data.active_tool_ids
     if not active_tool_ids:
@@ -1152,6 +1164,18 @@ async def create_session(
         workspace_access, workspace_path, workspace_connection
     )
 
+    # Issue #720 — refuse a folder that definitively does not exist on the
+    # workspace host before anything is created.
+    folder_warning = await workspace_service.verify_folder_path(
+        db, current_user, workspace_connection, workspace_path
+    )
+    if folder_warning:
+        logger.info(
+            "Workspace folder %s could not be verified when creating a session (%s)",
+            workspace_path,
+            folder_warning,
+        )
+
     # Resolve active tool IDs: explicit list > always-on + skill tools > empty
     active_tool_ids = body.active_tool_ids
     if not active_tool_ids:
@@ -1575,6 +1599,18 @@ async def update_session(
             workspace_service.assert_access_within_cap(
                 update_fields["workspace_access"], connection
             )
+        # Issue #720 — the folder must exist on the workspace host.
+        if "workspace_path" in update_fields and update_fields["workspace_path"]:
+            folder_warning = await workspace_service.verify_folder_path(
+                db, current_user, connection, update_fields["workspace_path"]
+            )
+            if folder_warning:
+                logger.info(
+                    "Workspace folder %s could not be verified for session %s (%s)",
+                    update_fields["workspace_path"],
+                    session_id,
+                    folder_warning,
+                )
 
     async def _audit_workspace_access_change() -> None:
         changes = {
@@ -6489,6 +6525,8 @@ class SessionWorkspaceResponse(BaseModel):
     workspace_access: str = "ask"
     workspace_effective_access: str = "ask"
     workspace_max_access: str | None = None
+    # Issue #720 — the folder was saved but could not be checked on the host.
+    workspace_path_warning: str | None = None
 
 
 async def _audit_session_workspace(
@@ -6651,6 +6689,15 @@ async def set_session_workspace(
     if "workspace_access" in fields:
         workspace_service.assert_access_within_cap(access, connection)
 
+    # Issue #720 — verify the folder on the workspace host before any write.  A
+    # definitively wrong folder raises (400, folder_*); an inconclusive check
+    # returns the warning code that the response carries to the UI.
+    folder_warning: str | None = None
+    if "workspace_path" in fields and path is not None:
+        folder_warning = await workspace_service.verify_folder_path(
+            db, current_user, connection, path
+        )
+
     if is_temp:
         old_id_now = data.get("workspace_connection_id")
         if old_id_now and old_id_now != connection.id:
@@ -6708,6 +6755,7 @@ async def set_session_workspace(
             access, connection.max_session_access
         ),
         workspace_max_access=connection.max_session_access,
+        workspace_path_warning=folder_warning,
     )
 
 

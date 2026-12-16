@@ -18,6 +18,9 @@ import type { WorkspaceConnectionData } from "../../../services/workspaces";
 const mocks = vi.hoisted(() => ({
   listWorkspaces: vi.fn(),
   setSessionWorkspace: vi.fn(),
+  // Issue #720 — the picker is imported through WorkspaceAccessControl; the
+  // factory replaces the whole module, so the export must exist.
+  listWorkspaceFolders: vi.fn(),
 }));
 
 vi.mock("../../../services/workspaces", () => mocks);
@@ -230,5 +233,46 @@ describe("WorkspaceSelector", () => {
         workspace_path: "projects/repo",
       }),
     );
+  });
+
+  it("warns when the folder could not be checked on the host (Issue #720)", async () => {
+    const user = userEvent.setup();
+    mocks.listWorkspaces.mockResolvedValue({
+      items: [connection()],
+      total: 1,
+    });
+    mocks.setSessionWorkspace.mockResolvedValue({
+      workspace_connection_id: "conn-1",
+      workspace_name: "Dev box",
+      workspace_path: "projects/repo",
+      workspace_access: "ask",
+      workspace_effective_access: "ask",
+      workspace_max_access: "workspace",
+      workspace_path_warning: "host_key_unpinned",
+    });
+
+    renderSelector({
+      workspaceConnectionId: "conn-1",
+      workspaceName: "Dev box",
+      workspaceAccess: "ask",
+      workspacePath: null,
+    });
+
+    const folder = await screen.findByLabelText("Session workspace folder");
+    await user.type(folder, "projects/repo");
+    await user.tab();
+
+    await waitFor(() =>
+      expect(mocks.setSessionWorkspace).toHaveBeenCalledWith("session-1", {
+        workspace_path: "projects/repo",
+      }),
+    );
+    // The save succeeded; the toast is a warning carrying the named code.
+    expect(
+      await screen.findByText(/could not be checked on the workspace host/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/host_key_unpinned/),
+    ).toBeInTheDocument();
   });
 });

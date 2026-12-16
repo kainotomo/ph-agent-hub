@@ -16,8 +16,9 @@
 from dataclasses import asdict
 from datetime import datetime
 from typing import Literal
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,12 +26,18 @@ from ..core.config import settings
 from ..core.dependencies import get_current_user, get_db
 from ..core.exceptions import NotFoundError
 from ..core.limiter import limiter
+from ..core.redis import get_temp_session
 from ..db.orm.users import User as UserORM
 from ..db.orm.workspace_connections import (
     WorkspaceConnection,
     WorkspaceConnectionCredential,
 )
-from ..services import audit_service, workspace_service
+from ..services import (
+    audit_service,
+    session_service,
+    workspace_files,
+    workspace_service,
+)
 
 router = APIRouter(prefix="/workspace", tags=["workspace"])
 
@@ -682,3 +689,314 @@ async def list_folders(
         connection, credential, clean or "", refresh=refresh
     )
     return _folder_listing_response(connection, listing)
+
+
+# =============================================================================
+# Session file API (Issue #733)
+# =============================================================================
+# Read-only list / stat / read / bytes of files inside ONE session's workspace
+# root.  The root is resolved server-side from the session binding (its
+# connection plus ``sessions.workspace_path``); a client path is always
+# relative to it and is confined by ``workspace_files``.  Nothing here goes
+# through the LLM tool channel, file contents are never logged, and reads are
+# not audited — only the connection's existing ``last_error`` trail follows a
+# transport failure.
+# =============================================================================
+
+
+class WorkspaceFileEntryResponse(BaseModel):
+    name: str
+    type: Literal["file", "directory", "other"]
+    size: int | None = None
+
+
+class WorkspaceFileListResponse(BaseModel):
+    path: str
+    absolute_path: str
+    entries: list[WorkspaceFileEntryResponse] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class WorkspaceFileStatResponse(BaseModel):
+    path: str
+    absolute_path: str
+    kind: Literal["file", "directory", "other"]
+    size: int | None = None
+    #: Opaque equality token (mtime + size) — never persisted, never a date.
+    version: str
+
+
+class WorkspaceFileReadResponse(BaseModel):
+    path: str
+    offset: int
+    text: str
+    lines: int
+    eof: bool
+    version: str
+    total_lines: int = 0
+    size: int = 0
+
+
+async def _session_workspace(
+    db: AsyncSession, user: UserORM, session_id: str
+) -> tuple[WorkspaceConnection, WorkspaceConnectionCredential, str]:
+    """Resolve a session to (connection, caller's key, absolute root).
+
+    The root belongs to the *session* binding: its connection plus
+    ``sessions.workspace_path``.  A session that does not exist or belongs to
+    another user is a 404 — the same answer the connection routes give, so a
+    session id cannot be probed.  A session with no binding answers the named
+    code ``no_workspace`` rather than ``not_found``.
+    """
+
+    session = await session_service.get_session_by_id(db, session_id)
+    if session is not None:
+        owner_id = session.user_id
+        tenant_id = session.tenant_id
+        connection_id = session.workspace_connection_id
+        session_path = session.workspace_path
+    else:
+        temp = await get_temp_session(session_id)
+        if temp is None:
+            raise NotFoundError("Session not found")
+        owner_id = temp.get("user_id")
+        tenant_id = temp.get("tenant_id")
+        connection_id = temp.get("workspace_connection_id")
+        session_path = temp.get("workspace_path")
+
+    if owner_id != user.id or tenant_id != user.tenant_id:
+        raise NotFoundError("Session not found")
+
+    if not connection_id:
+        raise workspace_files.WorkspaceFileError(
+            "no_workspace", "This session is not bound to a workspace."
+        )
+
+    connection = await workspace_service.get_accessible_connection(
+        db, user, connection_id
+    )
+    if not connection.enabled:
+        raise workspace_files.WorkspaceFileError(
+            "connection_disabled", "This workspace connection is disabled."
+        )
+    credential = await workspace_service.get_credential(db, user, connection)
+    if credential is None:
+        raise workspace_files.WorkspaceFileError(
+            "credential_missing",
+            "Add your SSH key for this workspace before browsing it.",
+        )
+    clean_path = workspace_service.clean_workspace_path(session_path)
+    return (
+        connection,
+        credential,
+        workspace_files.absolute_root(connection.root_path, clean_path),
+    )
+
+
+async def _run_file_operation(db: AsyncSession, connection, operation):
+    """Run one file operation, keeping ``connection.last_error`` current.
+
+    A transport/connection failure records the named code on the connection
+    row (the trail the connection test and the helper installer already
+    write); a successful read clears a stale error.  File contents are never
+    recorded, and a path problem (wrong code, missing file) is not a
+    connection failure.
+    """
+
+    try:
+        result = await operation()
+    except workspace_files.WorkspaceFileError as exc:
+        if exc.transport:
+            note = f"{exc.code}: {exc.message}"[:1000]
+            if connection.last_error != note:
+                connection.last_error = note
+                await db.commit()
+        raise
+    if connection.last_error:
+        connection.last_error = None
+        await db.commit()
+    return result
+
+
+def _content_disposition(path: str) -> str:
+    """``inline`` disposition with the basename, ASCII-safe and UTF-8 aware."""
+
+    name = path.rsplit("/", 1)[-1] or "file"
+    quoted = quote(name, safe="")
+    return f"inline; filename=\"{quoted}\"; filename*=UTF-8''{quoted}"
+
+
+@router.get(
+    "/sessions/{session_id}/files",
+    response_model=WorkspaceFileListResponse,
+)
+@limiter.limit(settings.WORKSPACE_FILES_RATE_LIMIT)
+async def list_session_files(
+    session_id: str,
+    request: Request,
+    path: str = "",
+    include_hidden: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """List one directory's direct children inside the session workspace root.
+
+    Directories first, then case-insensitive natural name order.  Entries
+    starting with ``.`` are left out unless ``include_hidden=true``.  A long
+    directory is cut at the server cap with ``truncated: true`` (not paged).
+    """
+
+    connection, credential, root = await _session_workspace(
+        db, current_user, session_id
+    )
+    listing = await _run_file_operation(
+        db,
+        connection,
+        lambda: workspace_files.list_directory(
+            connection=connection,
+            credential=credential,
+            root_path=root,
+            path=path,
+            include_hidden=include_hidden,
+        ),
+    )
+    return WorkspaceFileListResponse(
+        path=listing.path,
+        absolute_path=listing.absolute_path,
+        entries=[
+            WorkspaceFileEntryResponse(
+                name=entry.name, type=entry.type, size=entry.size
+            )
+            for entry in listing.entries
+        ],
+        truncated=listing.truncated,
+    )
+
+
+@router.get(
+    "/sessions/{session_id}/files/stat",
+    response_model=WorkspaceFileStatResponse,
+)
+@limiter.limit(settings.WORKSPACE_FILES_RATE_LIMIT)
+async def stat_session_file(
+    session_id: str,
+    request: Request,
+    path: str = "",
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """Metadata for one path inside the session workspace root.
+
+    ``version`` is an opaque equality token so a later refresh can tell
+    "unchanged" from "changed".
+    """
+
+    connection, credential, root = await _session_workspace(
+        db, current_user, session_id
+    )
+    info = await _run_file_operation(
+        db,
+        connection,
+        lambda: workspace_files.stat_path(
+            connection=connection,
+            credential=credential,
+            root_path=root,
+            path=path,
+        ),
+    )
+    return WorkspaceFileStatResponse(
+        path=info.path,
+        absolute_path=info.absolute_path,
+        kind=info.kind,
+        size=info.size,
+        version=info.version,
+    )
+
+
+@router.get(
+    "/sessions/{session_id}/files/read",
+    response_model=WorkspaceFileReadResponse,
+)
+@limiter.limit(settings.WORKSPACE_FILES_RATE_LIMIT)
+async def read_session_file(
+    session_id: str,
+    request: Request,
+    path: str = "",
+    offset: int = Query(default=1, ge=1),
+    limit: int | None = Query(default=None, ge=1),
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """One page of lines of a UTF-8 text file inside the session workspace.
+
+    ``offset`` is 1-based; ``limit`` above the server page size is clamped.
+    A binary or non-UTF-8 file answers ``not_text`` and one above the text cap
+    ``too_large`` rather than a partial or mojibake page.
+    """
+
+    connection, credential, root = await _session_workspace(
+        db, current_user, session_id
+    )
+    page = await _run_file_operation(
+        db,
+        connection,
+        lambda: workspace_files.read_text(
+            connection=connection,
+            credential=credential,
+            root_path=root,
+            path=path,
+            offset=offset,
+            limit=limit,
+        ),
+    )
+    return WorkspaceFileReadResponse(
+        path=page.path,
+        offset=page.offset,
+        text=page.text,
+        lines=page.lines,
+        eof=page.eof,
+        version=page.version,
+        total_lines=page.total_lines,
+        size=page.size,
+    )
+
+
+@router.get("/sessions/{session_id}/files/bytes")
+@limiter.limit(settings.WORKSPACE_FILES_RATE_LIMIT)
+async def read_session_file_bytes(
+    session_id: str,
+    request: Request,
+    path: str = "",
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+) -> Response:
+    """The complete bytes of one file, under the raw-bytes cap.
+
+    The content type comes from the suffix.  ``nosniff`` plus a sandbox CSP
+    keep an SVG or HTML file from running script if it is opened directly;
+    the preview renders SVG as an ``<img>`` (Issue #736).
+    """
+
+    connection, credential, root = await _session_workspace(
+        db, current_user, session_id
+    )
+    blob = await _run_file_operation(
+        db,
+        connection,
+        lambda: workspace_files.read_bytes(
+            connection=connection,
+            credential=credential,
+            root_path=root,
+            path=path,
+        ),
+    )
+    return Response(
+        content=blob.content,
+        media_type=blob.content_type,
+        headers={
+            "Content-Disposition": _content_disposition(blob.path),
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+            "Cache-Control": "no-store",
+        },
+    )

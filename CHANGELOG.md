@@ -11,6 +11,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Session workspace file API (Issue #733)** — four read-only HTTP routes let
+  the browser list, stat and read files inside **one session's** workspace
+  root, over the hub's own verified SSH/SFTP path (`workspace_ssh`, pinned host
+  key, fail closed, the caller's own key — no helper, no protocol bump) and with
+  no agent involvement: nothing goes through the LLM tool channel or enters the
+  model context. `GET /api/workspace/sessions/{id}/files?path=&include_hidden=`
+  lists one directory level (directories first, then case-insensitive natural
+  name order, dotfiles hidden unless asked, capped at 2 000 entries with
+  `truncated: true`), `…/files/stat?path=` returns metadata plus an opaque
+  `version` token (`<mtime>:<size>`, never persisted, never a date),
+  `…/files/read?path=&offset=&limit=` returns one page of lines of a **UTF-8**
+  file (`offset` 1-based, `limit` clamped to the server page size, `eof` on the
+  last page; a NUL byte or invalid UTF-8 is `not_text` and a file over 2 MiB is
+  `too_large` rather than a partial or mangled page), and `…/files/bytes?path=`
+  returns the raw file under an 8 MiB cap with the content type from its suffix.
+  **The root is resolved server-side only** from the session binding
+  (`workspace_connection_id` + `sessions.workspace_path`), a foreign session is
+  a 404 like the connection routes, and a session with no binding answers
+  `no_workspace` (not `not_found`). Confinement matches the agent helper's
+  `safefs`: a client path is always relative, an absolute path or any `..`
+  segment is refused `outside_workspace` before any SSH connection is opened,
+  and every path is `realpath`-resolved and compared against the resolved root
+  so an escaping symlink is refused (an inner symlink is followed — unlike
+  folder browsing, which refuses all symlinks — and symlink entries list as
+  `type: "other"`). Errors are the named codes `not_found`,
+  `outside_workspace`, `invalid_path`, `not_directory`, `not_file`, `not_text`,
+  `too_large`, plus `no_workspace`, `credential_missing`, `connection_disabled`
+  and the transport codes `workspace_ssh` already maps (a disabled connection is
+  a named error, never a 500), served through the existing `AppException`
+  handler. Reads are not audited and file contents are never logged; a transport
+  failure records the code on the connection's existing `last_error` trail and a
+  later success clears it. Seven new `WORKSPACE_FILES_*` settings (rate limit
+  240/minute, 2 000 entries, 2 MiB text cap, 500/2 000 line page, 8 MiB bytes
+  cap, 30 s call deadline). No migration, no schema change, no frontend change,
+  and no version bump (epic #731 defers 4.4.0 to #739).
+  Tests: `backend/tests/test_workspace_files.py` (unit, faked SFTP transport)
+  and `backend/tests/test_workspace_files_api.py` (integration over HTTP), and
+  `docs/remote-workspaces.md` grew §3.3 plus the four API-summary rows.
 - **Workspace right rail shell (Issue #732)** — a session bound to a remote
   workspace now gets a per-session right rail beside the conversation, in a new
   feature slice `frontend/src/features/workspace/rail/`. Nothing is rendered at

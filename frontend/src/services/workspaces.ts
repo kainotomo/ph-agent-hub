@@ -34,6 +34,13 @@ export interface WorkspaceConnectionData {
   helper_sha256: string | null;
   helper_installed_at: string | null;
   helper_checked_at: string | null;
+  /**
+   * Issue #732 — the helper build this hub expects.  A connection whose
+   * recorded helper differs is stale even when `last_error` is empty (the
+   * helper check is advisory, so a missing or old helper is not an error).
+   */
+  helper_expected_version?: string | null;
+  helper_expected_protocol?: string | null;
   created_at: string;
   updated_at: string;
 }

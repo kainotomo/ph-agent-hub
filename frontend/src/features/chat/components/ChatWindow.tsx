@@ -59,6 +59,7 @@ import {
   WorkspaceApprovalCard,
 } from "./";
 import { AUTO_ROUTE_VALUE } from "./ModelSelector";
+import { WorkspaceRail } from "../../workspace/rail";
 import type { ContentPart } from "../utils/buildSteps";
 import {
   appendReasoningDelta,
@@ -2903,6 +2904,26 @@ export const ChatWindow = React.memo(function ChatWindow({
         </div>
       )}
 
+      {/* Issue #732 — the transcript column shrinks beside the workspace rail
+          (the rail is a sibling of the transcript, never an overlay on
+          desktop) and renders nothing for a session with no bound workspace. */}
+      <div
+        style={{
+          display: "flex",
+          flex: 1,
+          minHeight: 0,
+          position: "relative",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+          }}
+        >
       {/* Messages area */}
       <div style={{ position: "relative", flex: 1 }}>
         <Virtuoso
@@ -3515,6 +3536,23 @@ export const ChatWindow = React.memo(function ChatWindow({
             compact={isMobile}
           />
         )}
+      </div>
+        </div>
+
+        {/* Issue #732 — the rail: a sibling of the transcript on desktop, an
+            overlay on a narrow viewport.  It renders nothing when the session
+            has no bound workspace. */}
+        <WorkspaceRail
+          sessionId={sessionId}
+          workspaceConnectionId={workspaceConnectionId}
+          workspaceName={activeWorkspaceName}
+          workspacePath={workspacePath}
+          isPending={pendingFlag}
+          demo={demo}
+          widget={widget}
+          embedded={embedded}
+          overlay={isMobile}
+        />
       </div>
 
       {/* Tools drawer */}

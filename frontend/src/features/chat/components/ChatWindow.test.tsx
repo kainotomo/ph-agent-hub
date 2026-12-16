@@ -58,6 +58,37 @@ vi.mock("./", () => ({
   ),
 }));
 
+// Issue #732 — the rail is its own slice with its own tests; here it is a stub
+// so that what the assertions see is ChatWindow's mount and its gating.
+vi.mock("../../workspace/rail", () => ({
+  isWorkspaceRailVisible: (state: {
+    workspaceConnectionId?: string | null;
+    isPending?: boolean;
+    demo?: boolean;
+    widget?: boolean;
+    embedded?: boolean;
+  }) =>
+    Boolean(state.workspaceConnectionId) &&
+    !state.isPending &&
+    !state.demo &&
+    !state.widget &&
+    !state.embedded,
+  WorkspaceRail: (props: {
+    workspaceConnectionId?: string | null;
+    isPending?: boolean;
+    demo?: boolean;
+    widget?: boolean;
+    embedded?: boolean;
+  }) =>
+    props.workspaceConnectionId &&
+    !props.isPending &&
+    !props.demo &&
+    !props.widget &&
+    !props.embedded ? (
+      <div data-testid="workspace-rail" />
+    ) : null,
+}));
+
 const AUTO_ROUTE_VALUE = "__auto__";
 
 // ---------------------------------------------------------------------------
@@ -2025,5 +2056,59 @@ describe("ChatWindow — a produced answer survives a failed run (Issue #634)", 
       "produced answer",
     );
     expect(screen.getByText(/The response failed/i)).toBeInTheDocument();
+  });
+});
+
+describe("ChatWindow — workspace rail mount (Issue #732)", () => {
+  beforeEach(() => {
+    mockApi.mockReset();
+    mockApi.mockImplementation((url: string) => {
+      if (url === "/models") return Promise.resolve(FAKE_MODELS);
+      return Promise.resolve([]);
+    });
+    mockListMessages.mockResolvedValue({ items: [], has_more: false });
+    mockGetStreamStatus.mockResolvedValue({ active: false });
+    mockGetRunState.mockResolvedValue({ run_id: null, state: "idle" });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("mounts the rail when the session is bound to a workspace", async () => {
+    renderChatWindow({
+      isPending: false,
+      sessionId: "test-session-1",
+      workspaceConnectionId: "conn-1",
+    });
+    await settle();
+
+    expect(screen.getByTestId("workspace-rail")).toBeInTheDocument();
+  });
+
+  it("does not mount the rail without a binding, in demo mode or for a pending session", async () => {
+    renderChatWindow({ isPending: false, sessionId: "test-session-1" });
+    await settle();
+    expect(screen.queryByTestId("workspace-rail")).not.toBeInTheDocument();
+    cleanup();
+
+    renderChatWindow({
+      isPending: false,
+      sessionId: "test-session-1",
+      workspaceConnectionId: "conn-1",
+      demo: true,
+    });
+    await settle();
+    expect(screen.queryByTestId("workspace-rail")).not.toBeInTheDocument();
+    cleanup();
+
+    renderChatWindow({
+      isPending: true,
+      sessionId: "test-pending-id",
+      workspaceConnectionId: "conn-1",
+    });
+    await settle();
+    expect(screen.queryByTestId("workspace-rail")).not.toBeInTheDocument();
   });
 });

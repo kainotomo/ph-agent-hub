@@ -30,6 +30,7 @@ import { useStickToBottom } from "../hooks/useStickToBottom";
 import { useStreamingContext } from "../../../providers/StreamingProvider";
 import { computeFirstItemIndex, MESSAGES_PER_PAGE } from "../services/messagePaging";
 import {
+  createSession,
   listMessages,
   buildCursor,
   deleteMessage,
@@ -368,10 +369,18 @@ export const ChatWindow = React.memo(function ChatWindow({
   const [pendWorkspacePath, setPendWorkspacePath] = useState<string | null>(
     null,
   );
+  // Pending chat whose session has just been materialised by a workspace pick.
+  // Lets the rail mount immediately, before ChatPage's session refetch lands.
+  const [materializedPendingWorkspace, setMaterializedPendingWorkspace] =
+    useState<{ sessionId: string; connectionId: string } | null>(null);
   const [pendingFlag, setPendingFlag] = useState(isPending);
   // Issue #692 — the badge reflects the buffered pick for a pending session
   // and the persisted session payload otherwise.
   const activeWorkspaceName = pendingFlag ? pendWorkspaceName : workspaceName;
+  const materializedWorkspaceConnectionId =
+    materializedPendingWorkspace?.sessionId === sessionId
+      ? materializedPendingWorkspace.connectionId
+      : null;
   // Issue #711 — the access level shown in the toolbar chip.
   const activeWorkspaceAccess = pendingFlag
     ? (pendWorkspaceAccess ?? "ask")
@@ -511,6 +520,84 @@ export const ChatWindow = React.memo(function ChatWindow({
   const screens = useBreakpoint();
 
   const isMobile = !screens.md;
+
+  // Selecting a workspace on a pending (lazy) chat materialises the session
+  // immediately under its URL id so the session-scoped workspace API (Files,
+  // Preview, Terminal) already has a bound workspace.  Without this the rail
+  // would stay hidden until the first message created the session.
+  const materializingPendingRef = useRef(false);
+  const handlePendingWorkspaceChange = useCallback(
+    async (id: string | null, name: string | null) => {
+      const changed = id !== pendWorkspaceId;
+      if (changed) {
+        setPendWorkspaceAccess(null);
+        setPendWorkspacePath(null);
+      }
+      setPendWorkspaceId(id);
+      setPendWorkspaceName(name);
+      if (!pendingFlag || !id || materializingPendingRef.current) return;
+      materializingPendingRef.current = true;
+      try {
+        const created = await createSession({
+          id: sessionId,
+          title: "New Chat",
+          auto_route_enabled: pendAutoRoute,
+          auto_select_tools: pendAutoSelectTools,
+          selected_model_id: pendModelId || null,
+          selected_template_id: pendTemplateId || null,
+          selected_skill_id: pendSkillId || null,
+          thinking_enabled: thinkingEnabled,
+          reasoning_effort: reasoningEffort,
+          temperature: sessionTemperature,
+          active_tool_ids:
+            pendActiveToolIds.length > 0 ? pendActiveToolIds : null,
+          tool_accounts:
+            Object.keys(pendToolAccounts).length > 0
+              ? pendToolAccounts
+              : null,
+          workspace_connection_id: id,
+          workspace_access: changed ? null : pendWorkspaceAccess,
+          workspace_path: changed ? null : pendWorkspacePath,
+          folder_id: folderId ?? null,
+        });
+        // The persisted session now backs the same URL id; ChatPage sees
+        // isPending=false and the rail can mount beside the chat.
+        queryClient.setQueryData(["session", sessionId], created);
+        queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        setMaterializedPendingWorkspace({
+          sessionId,
+          connectionId: created.workspace_connection_id ?? id,
+        });
+      } catch (err) {
+        message.error(
+          err instanceof Error && err.message
+            ? err.message
+            : "Could not create the chat session for this workspace",
+        );
+      } finally {
+        materializingPendingRef.current = false;
+      }
+    },
+    [
+      pendingFlag,
+      pendWorkspaceId,
+      pendAutoRoute,
+      pendAutoSelectTools,
+      pendModelId,
+      pendTemplateId,
+      pendSkillId,
+      thinkingEnabled,
+      reasoningEffort,
+      sessionTemperature,
+      pendActiveToolIds,
+      pendToolAccounts,
+      pendWorkspaceAccess,
+      pendWorkspacePath,
+      folderId,
+      sessionId,
+      queryClient,
+    ],
+  );
 
   // Handle finalizing a temporary session to permanent
   const handleFinalize = useCallback(async () => {
@@ -2707,14 +2794,7 @@ export const ChatWindow = React.memo(function ChatWindow({
             onPendingWorkspacePathChange={(path) =>
               setPendWorkspacePath(path)
             }
-            onPendingWorkspaceChange={(id, name) => {
-              if (id !== pendWorkspaceId) {
-                setPendWorkspaceAccess(null);
-                setPendWorkspacePath(null);
-              }
-              setPendWorkspaceId(id);
-              setPendWorkspaceName(name);
-            }}
+            onPendingWorkspaceChange={handlePendingWorkspaceChange}
             compact
           />
           <PromptLibrary
@@ -2815,14 +2895,7 @@ export const ChatWindow = React.memo(function ChatWindow({
             onPendingWorkspacePathChange={(path) =>
               setPendWorkspacePath(path)
             }
-            onPendingWorkspaceChange={(id, name) => {
-              if (id !== pendWorkspaceId) {
-                setPendWorkspaceAccess(null);
-                setPendWorkspacePath(null);
-              }
-              setPendWorkspaceId(id);
-              setPendWorkspaceName(name);
-            }}
+            onPendingWorkspaceChange={handlePendingWorkspaceChange}
           />
           <Button
             icon={<DatabaseOutlined />}
@@ -3544,10 +3617,14 @@ export const ChatWindow = React.memo(function ChatWindow({
             has no bound workspace. */}
         <WorkspaceRail
           sessionId={sessionId}
-          workspaceConnectionId={workspaceConnectionId}
+          workspaceConnectionId={
+            workspaceConnectionId ?? materializedWorkspaceConnectionId
+          }
           workspaceName={activeWorkspaceName}
-          workspacePath={workspacePath}
-          isPending={pendingFlag}
+          workspacePath={
+            workspacePath ?? (pendingFlag ? pendWorkspacePath : null)
+          }
+          isPending={pendingFlag && !materializedWorkspaceConnectionId}
           demo={demo}
           widget={widget}
           embedded={embedded}

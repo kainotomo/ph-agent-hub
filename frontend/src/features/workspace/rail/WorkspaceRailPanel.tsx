@@ -79,7 +79,11 @@ interface AddTabMenuProps {
 function AddTabMenu({ onOpen }: AddTabMenuProps) {
   // Subscribe so the menu follows the registry.
   useRegisteredTabs();
-  const kinds = listWorkspaceKinds();
+  // Only kinds with a guide are user-openable stand-alone tabs.  A tab such as
+  // Preview needs params (a file path) and is opened from its owner instead.
+  const kinds = listWorkspaceKinds().filter(
+    (definition) => definition.guide !== undefined,
+  );
   const items: MenuProps["items"] =
     kinds.length > 0
       ? kinds.map((definition) => ({

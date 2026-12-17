@@ -18,6 +18,7 @@ import { registerWorkspaceTab } from "./registry";
 import { getSessionRailStore } from "./store";
 import type { WorkspaceTabDefinition, WorkspaceTabInstance } from "./types";
 import { WorkspaceTabStrip } from "./WorkspaceTabStrip";
+import { previewTabDefinition } from "../preview";
 
 const unregisters: Array<() => void> = [];
 
@@ -79,6 +80,12 @@ describe("Workspace rail — initialParams", () => {
     const id = store.openTab("broken-initial");
     expect(id).not.toBeNull();
     expect(store.getSnapshot().tabs[0]!.params).toEqual({});
+  });
+});
+
+describe("Workspace rail — preview tab is file-owned", () => {
+  it("does not offer the preview tab as a stand-alone guide entry", () => {
+    expect(previewTabDefinition.guide).toBeUndefined();
   });
 });
 

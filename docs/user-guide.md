@@ -253,6 +253,10 @@ If your administrator enabled history mode on a subagent persona, that subagent 
 
 A subagent is **continuable**: the assistant can send it a follow-up message later in the same conversation (`send_to_subagent`), stop one running subagent without cancelling the chat (`interrupt_subagent`), and list the subagents this conversation has used (`list_subagents`). Each finished subagent answer ends with its `child_id` so the assistant can find it again; a stopped subagent keeps its transcript and can be continued afterwards. These tools only appear in a session that has at least one subagent available, and they cannot reach a subagent from another conversation.
 
+A subagent may also run in parallel with its siblings (the assistant can ask several at once) and may be required to return a machine-readable answer instead of prose — your administrator configures that on the persona; you see the same subagent fold in **Process Steps**.
+
+Some subagents run on another platform's agent instead of inside PH Agent Hub (your administrator configures that as the `a2a` child provider). The fold in **Process Steps** looks the same, but that agent brings its own tools, model and permissions, so it does not get your workspace access or your conversation history, and it cannot be told to return a fixed JSON shape. Its run is recorded in the audit log.
+
 ### 6.3 Always-On Tools
 
 You can mark a tool as **always-on** — it will be automatically activated for every new session you create. In the tool selector, toggle the always-on switch next to a tool. Your preference is saved and applied to all future sessions.

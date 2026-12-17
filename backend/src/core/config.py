@@ -450,6 +450,12 @@ class Settings(BaseSettings):
     input tokens the *next* delegation is refused with ``tree_budget``.
     ``0`` (the default) leaves the tree budget unlimited."""
 
+    SUBAGENT_MAX_CONCURRENT: int = 3
+    """Issue #759 — maximum number of delegated children of one tree that may
+    run at the same time.  A fan-out above the limit queues instead of being
+    refused: a fan-out of five with a limit of three runs three at a time.
+    ``0`` leaves concurrency unlimited."""
+
     # --- Workflows ---
     WORKFLOW_MAX_STEPS: int = 25
     """Maximum number of steps before a workflow terminates.

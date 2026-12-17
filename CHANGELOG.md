@@ -11,6 +11,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Sub-agent child providers: a capability-checked provider seam plus a
+  remote A2A peer (Issue #760)** — a `subagent` persona may now name the
+  backend its child runs on: `provider` (default `hub`, the in-process MAF
+  child) in `config`.  New `agents/subagent_providers.py` is the seam: a
+  registry (`register_provider`/`get_provider`/`provider_names`), a
+  `ProviderCapabilities` record every provider advertises
+  (`output_schema`, `depth_limit`, `tool_filter`, `inherits_parent_context`,
+  `run_location`, `permission_policy`), a `ChildRequest`/`ChildResult`
+  contract and `capability_problem` / `unsupported_message` so the request is
+  validated **before** a child starts — an unsupported combination is a
+  named `provider_unsupported` refusal, never a half-started run.  Two
+  providers ship built in: **`hub`** (in-process; advertises every
+  capability; its `run` forwards to `_run_child`) and **`a2a`** (Phase 2 —
+  runs the delegated task as a call to a remote A2A agent skill, reusing the
+  existing A2A client stack, `a2a_server_id` / `skill_id` on the persona).
+  The A2A peer sits outside the hub's confinement — no tool filter, no
+  `workspace_grant`, no parent-context fork, provider-managed depth — so it
+  advertises `output_schema=False`, `depth_limit=False`, `tool_filter=False`,
+  `inherits_parent_context=False`, `run_location="remote-agent"`, and a
+  persona asking it for a structured answer is refused.  An external child
+  produces the same `subagent_*` events, the same persisted `subagent_runs`
+  row and the same usage billing as a hub child, and writes one
+  `subagent.external_run` audit row (actor, session, run, persona, skill,
+  duration, ok).  `structured_output.provider_supports_structured_output`
+  now reads the registry instead of a hardcoded set, and `tool_service`
+  validates `provider` (known name, `a2a` requires `a2a_server_id` and
+  `skill_id`, no capability the provider lacks).
+
+- **Sub-agent parallel fan-out bound and structured child output (Issue #759)** —
+  two additions to the delegate call contract.  **Fan-out:** new
+  `SUBAGENT_MAX_CONCURRENT` (default `3`, `0` = unlimited) bounds how many
+  children of one delegation tree run at the same time; the limit is a
+  semaphore on the shared `TreeBudget` (`TreeBudget.concurrency_slot()`), so a
+  fan-out above it **queues** rather than being refused, and nested children
+  compete for the same slots.  Each child keeps its own `ChildRun` identity,
+  transcript and error handling, so one failing or timing out never affects
+  its siblings; every `subagent_*` event already carried `child_id`, so
+  interleaved children fold into their own transcript.  **Structured
+  output:** a persona may declare `output_schema` (a JSON Schema object,
+  validated in `tool_service`); the child then gets a single-call
+  `structured_output` tool (arguments = the schema), a
+  `## Structured answer required` system-prompt section, and one retry if it
+  never calls it.  The first call is the answer (single-call guard), the
+  object is validated and the **JSON object** is what the parent receives;
+  named failures `structured_output_missing` / `structured_output_invalid`
+  carry the child's free text as `partial_output`, and a provider that cannot
+  constrain an answer is refused before the child starts with
+  `provider_unsupported`.  New pure module `agents/structured_output.py`
+  (schema check, validation subset: `type`, `required`, `properties`,
+  `additionalProperties`, `items`, `enum`).
+
 - **Continuable sub-agents: persisted child runs with follow-up, interrupt and
   listing (Issue #758)** — every delegated child is now persisted as one
   `subagent_runs` row (new ORM `db/orm/subagent_runs.py`, migration

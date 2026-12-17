@@ -438,6 +438,39 @@ def _failure_guidance(
             "delegating to it again would loop. Use a different persona or "
             "do the work at this level."
         )
+    if reason == "structured_output_missing":
+        return (
+            "The sub-agent has to deliver its answer through the "
+            "`structured_output` tool (the persona declares `output_schema`) "
+            "but never did, even after one retry. Its free text is in "
+            "`partial_output`; re-delegate with a narrower task or clear "
+            "`output_schema` on the persona."
+        )
+    if reason == "structured_output_invalid":
+        return (
+            "The sub-agent called `structured_output`, but the object it "
+            "passed does not satisfy the persona's `output_schema`. Its free "
+            "text is in `partial_output`; simplify the schema or re-delegate "
+            "with the exact expected shape."
+        )
+    if reason == "provider_unsupported":
+        return (
+            "This sub-agent's provider cannot enforce a structured answer, so "
+            "the delegation was refused before any work started. Clear "
+            "`output_schema` on the persona or use the hub provider."
+        )
+    if reason == "provider_config":
+        return (
+            "This sub-agent runs on an external provider that is missing or "
+            "misconfigured (its server is gone or disabled, or the persona "
+            "lacks the skill it needs). Fix the provider settings on the "
+            "persona, or do the work at this level."
+        )
+    if reason == "provider_error":
+        return (
+            "The sub-agent's external provider failed. Nothing usable came "
+            "back; delegate again later or do the work at this level."
+        )
     if reason == "tree_budget":
         return (
             "This turn's delegation budget is spent (the tree's child-run "
@@ -667,6 +700,344 @@ async def _persist_child_finish(
         logger.warning("Subagent run finish could not be persisted", exc_info=True)
 
 
+# ---------------------------------------------------------------------------
+# Structured child output (Issue #759)
+# ---------------------------------------------------------------------------
+
+
+def _structured_output_schema(config: Any) -> dict | None:
+    """Return the persona's ``output_schema`` when it declares a usable one."""
+    from ..agents.structured_output import output_schema_for
+
+    return output_schema_for(config)
+
+
+def _structured_output_tool(schema: dict, sink: list[dict]) -> Any:
+    """Build the single-call ``structured_output`` tool a schema'd child calls.
+
+    The arguments the model passes become the child's answer: the framework
+    validates them against *schema* before the wrapped function runs, and the
+    function appends the validated kwargs to *sink*.  The first call wins —
+    ``_run_child`` stops the child's stream on it (single-call guard).
+    """
+    from agent_framework import FunctionTool
+
+    from ..agents.structured_output import STRUCTURED_OUTPUT_TOOL_NAME
+
+    async def _capture(**kwargs: Any) -> str:
+        sink.append(dict(kwargs))
+        return "recorded — the answer is now delivered"
+
+    tool_obj = FunctionTool(
+        name=STRUCTURED_OUTPUT_TOOL_NAME,
+        description=(
+            "Deliver the final answer as a JSON object matching this schema: "
+            + json.dumps(schema, sort_keys=True)[:1500]
+        ),
+        func=_capture,
+        input_model=schema,
+        approval_mode="never_require",
+    )
+    tool_obj._phub_structured_output = True
+    return tool_obj
+
+
+def _structured_answer(schema: dict, sink: list[dict]) -> tuple[str | None, str | None]:
+    """Return ``(answer_json, problem)`` for the captured structured answer.
+
+    ``problem`` is ``"missing"`` when the child never called the tool and
+    ``"invalid"`` when what it passed does not satisfy the schema (the caller
+    turns these into the named ``structured_output_*`` failures).
+    """
+    from ..agents.structured_output import (
+        PROBLEM_INVALID,
+        PROBLEM_MISSING,
+        validate_instance,
+    )
+
+    if not sink:
+        return None, PROBLEM_MISSING
+    candidate = sink[-1]
+    errors = validate_instance(candidate, schema)
+    if errors:
+        return None, PROBLEM_INVALID
+    return json.dumps(candidate, ensure_ascii=False), None
+
+
+#: Nudge prompt of the single structured-output retry (Issue #759).
+_STRUCTURED_RETRY_PROMPT = (
+    "Your previous reply did not deliver the answer through the "
+    "`structured_output` tool. Call `structured_output` now with the JSON "
+    "object described by the schema."
+)
+
+
+async def _retry_structured_output(
+    *,
+    client: Any,
+    persona: str,
+    instructions: str,
+    child_pool: list,
+    default_options: dict,
+    sink: list[dict],
+    deadline: float,
+    session_id: str,
+) -> str:
+    """Run one nudge pass asking the child for its structured answer.
+
+    Returns the retry's free text (used as partial output when the retry also
+    misses).  The structured answer itself lands in *sink* through the tool
+    closure, exactly as in the first run.  Never raises: a failed retry simply
+    leaves the sink empty and the caller reports the named failure.
+    """
+    import asyncio
+    import time
+
+    import agent_framework
+
+    from ..core.redis import check_stream_cancel
+
+    try:
+        retry_agent = agent_framework.Agent(
+            client=client,
+            name=_slugify(persona),
+            instructions=instructions,
+            tools=child_pool,
+            default_options=default_options,
+        )
+    except Exception:
+        logger.debug("Structured-output retry agent failed", exc_info=True)
+        return ""
+    parts: list[str] = []
+    iterator = None
+    try:
+        stream = retry_agent.run(_STRUCTURED_RETRY_PROMPT, stream=True)
+        iterator = stream.__aiter__()
+        while True:
+            if await check_stream_cancel(session_id):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                update = await asyncio.wait_for(
+                    iterator.__anext__(), timeout=remaining
+                )
+            except StopAsyncIteration:
+                break
+            except Exception:
+                break
+            for content in getattr(update, "contents", None) or []:
+                if getattr(content, "type", None) == "text":
+                    parts.append(getattr(content, "text", "") or "")
+            if sink:
+                break
+    except Exception:
+        logger.debug("Structured-output retry failed", exc_info=True)
+    finally:
+        if iterator is not None:
+            aclose = getattr(iterator, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    logger.debug("Retry stream aclose failed", exc_info=True)
+    return "".join(parts).strip()
+
+
+
+async def _run_external_child(
+    *,
+    provider: str,
+    tool: Any,
+    delegate_name: str,
+    config: dict,
+    task: str,
+    child_pool: list,
+    omitted: list,
+    session_id: str,
+    tenant_id: str,
+    session_data: dict | None,
+    parent_call_id: str,
+    bus: Any,
+    parent_temperature: float,
+    grant: str = "off",
+    approval_withheld: list | None = None,
+    child: Any = None,
+) -> tuple[str, dict]:
+    """Run one delegated child on an external provider (Issue #760).
+
+    The provider seam contract: the hub advertises what a provider can
+    enforce and the request is validated against those capabilities *before*
+    this call (in :func:`build_subagent_delegate`), so a half-started run
+    never happens.  Nothing of the hub's own confinement applies to an
+    external peer — it runs with its own tools, model and policies, which is
+    why its capabilities advertise ``depth_limit``/``tool_filter`` as
+    ``False`` and why the provider itself writes the
+    ``subagent.external_run`` audit row.
+
+    The same ``subagent_*`` events, the same persisted run row and the same
+    usage billing are produced as for a hub child, so the transcript fold, the
+    run list and the billing total do not care where the child ran.
+    """
+    import time
+
+    from ..agents.subagent_providers import ChildRequest, get_provider
+
+    identity = (
+        child.to_event_fields()
+        if child is not None
+        else {"child_id": "", "parent_child_id": None, "depth": 0}
+    )
+    child_id = str(identity.get("child_id") or "")
+    persona = getattr(tool, "name", "") or "sub-agent"
+    withheld = [str(name) for name in (approval_withheld or []) if name]
+    max_steps = _configured_max_steps(config)
+    role = str(config.get("model_role") or _DEFAULT_MODEL_ROLE)
+    started_at = time.monotonic()
+
+    _emit(
+        bus,
+        "subagent_start",
+        {
+            "parent_call_id": parent_call_id,
+            "name": persona,
+            "tool_name": delegate_name,
+            "prompt": task,
+            "model_role": role,
+            "model_name": "",
+            "provider": provider,
+            "tools": [getattr(t, "name", "") for t in child_pool],
+            "omitted": list(omitted),
+            "history_messages": 0,
+            **identity,
+        },
+    )
+    await _persist_child_start(
+        child=child,
+        tenant_id=tenant_id,
+        session_id=session_id,
+        run_id=None,
+        model_role=role,
+        model_name="",
+        tools=[getattr(t, "name", "") for t in child_pool],
+    )
+
+    provider_obj = get_provider(provider)
+    result: Any = None
+    error: str | None = None
+    reason: str | None = None
+    if provider_obj is None:
+        error = f"Subagent provider '{provider}' is not registered."
+        reason = "provider_unsupported"
+    else:
+        request = ChildRequest(
+            task=task,
+            config=dict(config),
+            child=child,
+            session_id=session_id,
+            tenant_id=tenant_id,
+            session_data=session_data,
+            parent_call_id=parent_call_id,
+            grant=grant,
+            bus=bus,
+            parent_temperature=parent_temperature,
+            child_pool=list(child_pool),
+            omitted=list(omitted),
+            approval_withheld=list(withheld),
+        )
+        try:
+            result = await provider_obj.run(request)
+        except Exception as exc:  # noqa: BLE001 - reported to the parent model
+            logger.warning(
+                "Subagent provider '%s' failed for persona '%s': %s",
+                provider,
+                persona,
+                exc,
+                exc_info=True,
+            )
+            error = f"Subagent provider '{provider}' failed: {exc}"
+            reason = "provider_error"
+        else:
+            if getattr(result, "error", None):
+                error = str(result.error)
+                reason = str(getattr(result, "reason", None) or "provider_error")
+
+    duration_ms = int((time.monotonic() - started_at) * 1000)
+    transcript = [
+        {"role": "user", "text": task},
+        {"role": "assistant", "text": (getattr(result, "text", "") or "")},
+    ]
+
+    if error is not None:
+        _emit(
+            bus,
+            "subagent_error",
+            {
+                "parent_call_id": parent_call_id,
+                "message": error,
+                "reason": reason or "provider_error",
+                "provider": provider,
+                **identity,
+            },
+        )
+        await _persist_child_finish(
+            child_id,
+            status="failed",
+            error=error,
+            transcript=transcript,
+            tokens_in=0,
+            tokens_out=0,
+            steps=0,
+        )
+        return (
+            _failure_payload(
+                reason=reason or "provider_error",
+                error=error,
+                partial="",
+                steps=0,
+                used_tools=[],
+                withheld=withheld,
+                max_steps=max_steps,
+                child_id=child_id,
+            ),
+            {"tokens_in": 0, "tokens_out": 0},
+        )
+
+    tokens_in = int(getattr(result, "tokens_in", 0) or 0)
+    tokens_out = int(getattr(result, "tokens_out", 0) or 0)
+    steps = int(getattr(result, "steps", 0) or 0)
+    text = (getattr(result, "text", "") or "").strip()
+    result_duration = int(getattr(result, "duration_ms", 0) or 0)
+
+    _emit(
+        bus,
+        "subagent_complete",
+        {
+            "parent_call_id": parent_call_id,
+            "success": True,
+            "provider": provider,
+            "duration_ms": result_duration or duration_ms,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "steps": steps,
+            **identity,
+        },
+    )
+    await _persist_child_finish(
+        child_id,
+        status="completed",
+        transcript=transcript,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        steps=steps,
+    )
+    return text or "(sub-agent returned no output)", {
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+    }
+
+
 async def _run_child(
     *,
     tool: Tool,
@@ -739,6 +1110,53 @@ async def _run_child(
         else {"child_id": "", "parent_child_id": None, "depth": 0}
     )
     child_id = str(identity.get("child_id") or "")
+
+    # Issue #759/#760 — a persona may require a structured (JSON) answer.  The
+    # contract is validated against what the child's provider advertises
+    # before the child starts, so a half-started run never happens.
+    from ..agents.structured_output import STRUCTURED_OUTPUT_TOOL_NAME
+    from ..agents.subagent_providers import (
+        capability_problem,
+        capabilities_for,
+        normalise_provider,
+        unsupported_message,
+    )
+
+    structured_schema = _structured_output_schema(config)
+    structured_sink: list[dict] = []
+    child_provider = normalise_provider(
+        getattr(child, "provider", None) or config.get("provider")
+    )
+    provider_problem = capability_problem(
+        capabilities_for(child_provider),
+        output_schema=structured_schema is not None,
+    )
+    if provider_problem is not None:
+        message = unsupported_message(child_provider, provider_problem)
+        logger.warning("Subagent '%s': %s", persona, message)
+        _emit(
+            bus,
+            "subagent_error",
+            {
+                "parent_call_id": parent_call_id,
+                "message": message,
+                "reason": "provider_unsupported",
+                **identity,
+            },
+        )
+        return (
+            _failure_payload(
+                reason="provider_unsupported",
+                error=message,
+                partial="",
+                steps=0,
+                used_tools=[],
+                withheld=withheld,
+                max_steps=_configured_max_steps(config),
+                child_id=child_id,
+            ),
+            {"tokens_in": 0, "tokens_out": 0},
+        )
 
     max_steps = _configured_max_steps(config)
 
@@ -824,6 +1242,14 @@ async def _run_child(
                 "## Earlier conversation with this sub-agent (context only)\n"
                 + rendered_transcript
             )
+    structured_tool = None
+    if structured_schema is not None:
+        from ..agents.structured_output import structured_output_prompt_section
+
+        structured_tool = _structured_output_tool(structured_schema, structured_sink)
+        parts.append(structured_output_prompt_section(structured_schema))
+    if structured_tool is not None:
+        child_pool = list(child_pool) + [structured_tool]
     parts.append(f"## Task\n{task}")
     full_instructions = "\n\n".join(parts)
 
@@ -925,6 +1351,16 @@ async def _run_child(
         grant, child, max_depth=max_depth, deadline=deadline,
     )
     iterator = None
+    # Issue #759 — bound how many children of this tree run at once.  The
+    # semaphore lives on the tree budget shared by reference from the root
+    # run, so two delegate calls emitted in one parent batch (fan-out) take
+    # two slots here; a third waits for a sibling to finish instead of being
+    # refused.  ``max_concurrent == 0`` means no bound.
+    _slot_ctx = (
+        _tree_budget.concurrency_slot() if _tree_budget is not None else None
+    )
+    if _slot_ctx is not None:
+        await _slot_ctx.__aenter__()
 
     try:
         stream = agent.run(task, stream=True)
@@ -1079,6 +1515,10 @@ async def _run_child(
                     )
                     break
 
+            if structured_sink:
+                # Issue #759 — single-call guard: the first valid
+                # ``structured_output`` call IS the child's answer.
+                break
             if error_message:
                 break
             if step_count >= max_steps:
@@ -1096,6 +1536,11 @@ async def _run_child(
                     await aclose()
                 except Exception:
                     logger.debug("Subagent stream aclose failed", exc_info=True)
+        if _slot_ctx is not None:
+            try:
+                await _slot_ctx.__aexit__(None, None, None)
+            except Exception:
+                logger.debug("Subagent slot release failed", exc_info=True)
         workspace_gate.end_child_run(child_token)
 
     child_text = "".join(text_parts).strip()
@@ -1172,6 +1617,77 @@ async def _run_child(
             ),
             usage_out,
         )
+
+    # Issue #759 — a schema'd child must have delivered its answer through the
+    # ``structured_output`` tool.  One retry is allowed; after that the parent
+    # gets a named failure carrying the child's free text as partial output.
+    if structured_schema is not None:
+        from ..agents.structured_output import PROBLEM_MISSING
+
+        structured_json, problem = _structured_answer(
+            structured_schema, structured_sink
+        )
+        if problem is not None:
+            retry_text = await _retry_structured_output(
+                client=client,
+                persona=persona,
+                instructions=full_instructions,
+                child_pool=child_pool,
+                default_options=default_options,
+                sink=structured_sink,
+                deadline=deadline,
+                session_id=session_id,
+            )
+            if retry_text:
+                child_text = retry_text
+            structured_json, problem = _structured_answer(
+                structured_schema, structured_sink
+            )
+        if problem is not None:
+            reason = (
+                "structured_output_missing"
+                if problem == PROBLEM_MISSING
+                else "structured_output_invalid"
+            )
+            error_message = (
+                "The sub-agent did not deliver a structured answer"
+                if problem == PROBLEM_MISSING
+                else "The sub-agent's structured answer did not satisfy output_schema"
+            )
+            _emit(
+                bus,
+                "subagent_error",
+                {
+                    "parent_call_id": parent_call_id,
+                    "message": error_message,
+                    "reason": reason,
+                    **identity,
+                },
+            )
+            await _persist_child_finish(
+                child_id,
+                status="failed",
+                error=error_message,
+                transcript=transcript,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                steps=step_count,
+            )
+            return (
+                _failure_payload(
+                    reason=reason,
+                    error=error_message,
+                    partial=child_text,
+                    steps=step_count,
+                    used_tools=used_tools,
+                    withheld=withheld,
+                    max_steps=max_steps,
+                    child_id=child_id,
+                ),
+                usage_out,
+            )
+        # The JSON object is the answer the parent receives.
+        child_text = structured_json or child_text
 
     _emit(
         bus,
@@ -1403,6 +1919,13 @@ def build_subagent_delegate(
             new_child_id,
             resolve_max_depth,
         )
+        from ..agents.subagent_providers import (
+            PROVIDER_HUB,
+            capability_problem,
+            capabilities_for,
+            normalise_provider,
+            unsupported_message,
+        )
 
         config = dict(tool.config or {})
         parent_call_id = str((ctx.metadata or {}).get("call_id") or "")
@@ -1427,6 +1950,10 @@ def build_subagent_delegate(
         if parent_ctx is not None:
             ceiling = min(ceiling, int(parent_ctx.max_depth))
         parent_child = getattr(parent_ctx, "child", None) if parent_ctx else None
+        # Issue #760 — the persona may name a child provider other than the
+        # hub's own in-process child.  The name travels on the ChildRun so the
+        # events, the persisted row and the capability check all agree.
+        provider_name = normalise_provider(config.get("provider"))
         child = ChildRun(
             child_id=new_child_id(),
             parent_call_id=parent_call_id,
@@ -1435,6 +1962,7 @@ def build_subagent_delegate(
             ancestry=ancestry + ((persona_id,) if persona_id else ()),
             persona_tool_id=persona_id,
             persona_name=persona_name,
+            provider=provider_name,
             max_depth=ceiling,
         )
         max_steps = _configured_max_steps(config)
@@ -1477,6 +2005,19 @@ def build_subagent_delegate(
                 f"Delegation depth limit reached (max_depth={ceiling}): "
                 f"{persona_name} cannot start another sub-agent.",
             )
+        # Issue #760 — validate the request against what the provider
+        # advertises *before* the child starts (and before the tree budget is
+        # spent), so an unsupported combination is a named refusal, never a
+        # half-started run.
+        provider_problem = capability_problem(
+            capabilities_for(provider_name),
+            output_schema=_structured_output_schema(config) is not None,
+        )
+        if provider_problem is not None:
+            return _refuse(
+                "provider_unsupported",
+                unsupported_message(provider_name, provider_problem),
+            )
         budget = getattr(parent_ctx, "tree_budget", None) if parent_ctx else None
         if budget is not None:
             spent = budget.refusal_reason()
@@ -1516,25 +2057,47 @@ def build_subagent_delegate(
                 )
             )
         try:
-            text, usage = await _run_child(
-                tool=tool,
-                delegate_name=name,
-                config=config,
-                task=task,
-                child_pool=child_pool,
-                omitted=selection.omitted,
-                session_id=session_id,
-                tenant_id=tenant_id,
-                session_data=session_data,
-                parent_call_id=parent_call_id,
-                bus=bus,
-                parent_temperature=parent_temperature,
-                grant=grant,
-                approval_withheld=selection.approval_withheld,
-                partial_sink=partial,
-                child=child,
-                max_depth=ceiling,
-            )
+            if provider_name != PROVIDER_HUB:
+                # Issue #760 — an external child runs on its provider, not in
+                # the hub's own agent loop.
+                text, usage = await _run_external_child(
+                    provider=provider_name,
+                    tool=tool,
+                    delegate_name=name,
+                    config=config,
+                    task=task,
+                    child_pool=child_pool,
+                    omitted=selection.omitted,
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    session_data=session_data,
+                    parent_call_id=parent_call_id,
+                    bus=bus,
+                    parent_temperature=parent_temperature,
+                    grant=grant,
+                    approval_withheld=selection.approval_withheld,
+                    child=child,
+                )
+            else:
+                text, usage = await _run_child(
+                    tool=tool,
+                    delegate_name=name,
+                    config=config,
+                    task=task,
+                    child_pool=child_pool,
+                    omitted=selection.omitted,
+                    session_id=session_id,
+                    tenant_id=tenant_id,
+                    session_data=session_data,
+                    parent_call_id=parent_call_id,
+                    bus=bus,
+                    parent_temperature=parent_temperature,
+                    grant=grant,
+                    approval_withheld=selection.approval_withheld,
+                    partial_sink=partial,
+                    child=child,
+                    max_depth=ceiling,
+                )
         except Exception as exc:
             logger.warning(
                 "Subagent '%s' failed: %s",

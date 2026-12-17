@@ -255,6 +255,59 @@ def _validate_subagent_config(config: dict | None) -> None:
                 f"{_SUBAGENT_MAX_DEPTH_LIMIT}."
             )
 
+    output_schema = config.get("output_schema")
+    if output_schema is not None:
+        # Issue #759 — a persona may require a structured (JSON) answer; the
+        # schema must describe an object with at least one property, because
+        # the child delivers its answer as the ``structured_output`` tool's
+        # arguments.
+        from ..agents.structured_output import schema_problems
+
+        problem = schema_problems(output_schema)
+        if problem is not None:
+            raise ValidationError(f"Subagent 'output_schema' {problem}.")
+
+    provider = config.get("provider")
+    if provider is not None:
+        # Issue #760 — a persona may run its child on a registered provider
+        # other than the hub's own in-process child.  It must name one the hub
+        # knows, declare the config that provider needs, and not ask for a
+        # capability the provider does not advertise.
+        from ..agents.subagent_providers import (
+            PROVIDER_A2A,
+            capability_problem,
+            capabilities_for,
+            normalise_provider,
+            provider_names,
+            unsupported_message,
+        )
+
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValidationError(
+                "Subagent 'provider' must be a non-empty provider name "
+                f"({', '.join(provider_names())})."
+            )
+        provider_name = normalise_provider(provider)
+        if capabilities_for(provider_name) is None:
+            raise ValidationError(
+                f"Unknown subagent provider '{provider}'. Available: "
+                f"{', '.join(provider_names())}."
+            )
+        if provider_name == PROVIDER_A2A:
+            for key in ("a2a_server_id", "skill_id"):
+                value = config.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValidationError(
+                        f"Subagent provider 'a2a' requires a non-empty "
+                        f"'{key}' string."
+                    )
+        problem = capability_problem(
+            capabilities_for(provider_name),
+            output_schema=output_schema is not None,
+        )
+        if problem is not None:
+            raise ValidationError(unsupported_message(provider_name, problem))
+
     history_mode = config.get("history_mode")
     if history_mode is not None:
         # Issue #756 — ``none`` (default) is today's empty-conversation child;

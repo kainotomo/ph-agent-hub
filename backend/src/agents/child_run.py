@@ -22,8 +22,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 #: Provider name of the hub's own in-process MAF child (Issue #760 adds the
@@ -35,6 +36,9 @@ DEFAULT_MAX_DEPTH = 1
 
 #: Fallback cap on the number of child runs one tree may start.
 DEFAULT_MAX_CHILD_RUNS = 8
+
+#: Fallback cap on children of one tree running at the same time (Issue #759).
+DEFAULT_MAX_CONCURRENT = 3
 
 
 def new_child_id() -> str:
@@ -86,12 +90,68 @@ class TreeBudget:
     bills the parent turn, so one counter guards the whole tree instead of
     each level.  ``max_child_runs == 0`` and ``max_input_tokens == 0`` both
     mean "no limit" (the defaults keep the pre-#757 behaviour).
+
+    Issue #759 — the same object also bounds how many children of the tree may
+    run **at the same time**: :attr:`max_concurrent` slots are handed out by
+    :meth:`concurrency_slot`, which queues a caller above the limit instead of
+    refusing it.  Because the budget is shared by reference from the root run,
+    a nested child competes for the same slots as its siblings.
     """
 
     max_child_runs: int = 0
     max_input_tokens: int = 0
+    max_concurrent: int = 0
     child_runs: int = 0
     input_tokens: int = 0
+    #: Number of children currently holding a concurrency slot.
+    active_children: int = 0
+    _semaphore: Any = field(default=None, repr=False, compare=False)
+
+    def _slot_limit(self) -> int:
+        """The effective concurrent-child limit (0 means unlimited)."""
+        if self.max_concurrent and self.max_concurrent > 0:
+            return int(self.max_concurrent)
+        return 0
+
+    def _get_semaphore(self):
+        """Lazily build the concurrency semaphore.
+
+        Built on first use, never in ``__post_init__``: a ``Semaphore`` binds
+        to the running event loop, and a ``TreeBudget`` may be constructed
+        (or settings-read) outside one.
+        """
+        limit = self._slot_limit()
+        if limit <= 0:
+            return None
+        if self._semaphore is None:
+            import asyncio
+
+            self._semaphore = asyncio.Semaphore(limit)
+        return self._semaphore
+
+    @contextlib.asynccontextmanager
+    async def concurrency_slot(self):
+        """Hold one concurrent-child slot for the duration of a child run.
+
+        A caller above ``max_concurrent`` waits for a sibling to finish rather
+        than failing: a fan-out of five against a limit of three runs three at
+        a time.  ``max_concurrent == 0`` means no bound — the context manager
+        still counts :attr:`active_children` so tests can observe the overlap.
+        """
+        sem = self._get_semaphore()
+        if sem is None:
+            self.active_children += 1
+            try:
+                yield True
+            finally:
+                self.active_children = max(0, self.active_children - 1)
+            return
+        async with sem:
+            self.active_children += 1
+            try:
+                yield True
+            finally:
+                self.active_children = max(0, self.active_children - 1)
 
     def refusal_reason(self) -> str | None:
         """Why another child must not start, or ``None`` when it may."""
@@ -121,8 +181,10 @@ class TreeBudget:
         return {
             "max_child_runs": self.max_child_runs,
             "max_input_tokens": self.max_input_tokens,
+            "max_concurrent": self.max_concurrent,
             "child_runs": self.child_runs,
             "input_tokens": self.input_tokens,
+            "active_children": self.active_children,
         }
 
 
@@ -187,4 +249,14 @@ def tree_budget_from_settings(settings_obj: Any = None) -> TreeBudget:
     )
     if max_tokens is None or max_tokens < 0:
         max_tokens = 0
-    return TreeBudget(max_child_runs=max_runs, max_input_tokens=max_tokens)
+    # Issue #759 — concurrent children in one tree (0 = unlimited).
+    max_concurrent = _coerce_int(
+        getattr(settings_obj, "SUBAGENT_MAX_CONCURRENT", None)
+    )
+    if max_concurrent is None or max_concurrent < 0:
+        max_concurrent = DEFAULT_MAX_CONCURRENT
+    return TreeBudget(
+        max_child_runs=max_runs,
+        max_input_tokens=max_tokens,
+        max_concurrent=max_concurrent,
+    )

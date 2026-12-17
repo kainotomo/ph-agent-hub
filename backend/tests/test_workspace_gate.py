@@ -1113,10 +1113,10 @@ def test_begin_child_run_clamps_grant_to_session_level():
         ("read_only", "off"): "off",
         ("read_only", "write"): "off",
         ("read_only", "full"): "off",
-        ("workspace", "inherit"): "write",
+        ("workspace", "inherit"): "full",
         ("workspace", "off"): "off",
         ("workspace", "write"): "write",
-        ("workspace", "full"): "write",
+        ("workspace", "full"): "full",
         ("full", "inherit"): "full",
         ("full", "off"): "off",
         ("full", "write"): "write",
@@ -1139,10 +1139,11 @@ def test_begin_child_run_clamps_grant_to_session_level():
 
 
 def test_begin_child_run_defaults_to_inherit():
-    """Issue #730 — no persona grant means "as the main chat"."""
+    """Issue #730 — no persona grant means "as the main chat" (Issue #752:
+    at ``workspace`` access too, shell included)."""
     for access, expected in (
         ("full", "full"),
-        ("workspace", "write"),
+        ("workspace", "full"),
         ("ask", "off"),
         ("read_only", "off"),
     ):
@@ -1158,11 +1159,13 @@ def test_begin_child_run_defaults_to_inherit():
 
 
 def test_resolve_child_grant_table():
-    """Issue #730 — inherit = the session's own level, capped by it."""
+    """Issue #730 — inherit = the session's own level.  Issue #752 — that
+    includes ``workspace`` without a write-only cap, so a delegated child gets
+    the same tools the chat window has."""
     cases = {
         ("inherit", "read_only"): "off",
         ("inherit", "ask"): "off",
-        ("inherit", "workspace"): "write",
+        ("inherit", "workspace"): "full",
         ("inherit", "full"): "full",
         ("off", "read_only"): "off",
         ("off", "ask"): "off",
@@ -1174,7 +1177,7 @@ def test_resolve_child_grant_table():
         ("write", "full"): "write",
         ("full", "read_only"): "off",
         ("full", "ask"): "full",
-        ("full", "workspace"): "write",
+        ("full", "workspace"): "full",
         ("full", "full"): "full",
     }
     for (persona_grant, parent_access), expected in cases.items():
@@ -1200,8 +1203,9 @@ def test_resolve_child_grant_is_idempotent():
 def test_resolve_child_grant_for_context_uses_parent_access():
     token = _session_context("workspace")
     try:
-        assert workspace_gate.resolve_child_grant_for_context("inherit") == "write"
-        assert workspace_gate.resolve_child_grant_for_context("full") == "write"
+        # Issue #752 — a workspace session delegates the shell as well.
+        assert workspace_gate.resolve_child_grant_for_context("inherit") == "full"
+        assert workspace_gate.resolve_child_grant_for_context("full") == "full"
         assert workspace_gate.resolve_child_grant_for_context("off") == "off"
     finally:
         workspace_gate.reset_run_context(token)
@@ -1246,9 +1250,76 @@ async def test_child_inherit_grant_auto_approves_write_in_workspace_session():
         workspace_gate.reset_run_context(token)
 
     assert result == "applied result"
-    assert create_pending.await_args.kwargs["grant"] == "write"
+    assert create_pending.await_args.kwargs["grant"] == "full"
     approve.assert_awaited_once()
     execute.assert_awaited_once()
+
+
+async def test_child_inherit_grant_auto_approves_shell_in_workspace_session():
+    """Issue #752 — a ``workspace`` session now delegates its shell: the child's
+    gated ``exec`` is auto-approved through the same grant machinery."""
+    async def gated_exec(ctx=None, **kwargs):
+        raise _approval_error("rm -rf build")
+
+    fn = _fn(remote="exec", func=gated_exec)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    token = _session_context("workspace")
+    child_token = workspace_gate.begin_child_run()
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(return_value={"request_id": "req-1"}),
+        ) as create_pending, patch.object(
+            workspace_gate,
+            "_approve_as_grant",
+            AsyncMock(return_value={"request_id": "req-1", "token": "t"}),
+        ) as approve, patch.object(
+            workspace_gate,
+            "_execute_grant",
+            AsyncMock(return_value=("command output", "executed")),
+        ) as execute:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf build"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(token)
+
+    assert result == "command output"
+    assert create_pending.await_args.kwargs["grant"] == "full"
+    approve.assert_awaited_once()
+    execute.assert_awaited_once()
+
+
+async def test_explicit_write_grant_still_refuses_shell_in_workspace_session():
+    """Issue #752 — an explicit ``workspace_grant: "write"`` stays the
+    operator's restriction: the child gets no exec and the gate refuses it."""
+    async def gated_exec(ctx=None, **kwargs):
+        raise _approval_error("rm -rf build")
+
+    fn = _fn(remote="exec", func=gated_exec)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    token = _session_context("workspace")
+    child_token = workspace_gate.begin_child_run("write")
+    try:
+        with patch.object(
+            workspace_gate,
+            "_create_pending",
+            AsyncMock(side_effect=AssertionError("must not approve")),
+        ), patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "rm -rf build"}))
+    finally:
+        workspace_gate.end_child_run(child_token)
+        workspace_gate.reset_run_context(token)
+
+    assert isinstance(result, str) and "approval_outside_grant" in result
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "approval_outside_grant"
 
 
 async def test_audit_payload_records_access_and_workspace_path():

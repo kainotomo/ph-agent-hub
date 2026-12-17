@@ -402,13 +402,15 @@ def begin_child_run(
 
 
 def resolve_child_grant(persona_grant: Any, parent_access: Any) -> str:
-    """Return the grant a delegated child actually runs under (Issue #730).
+    """Return the grant a delegated child actually runs under (Issue #730, #752).
 
-    ``inherit`` (the default) means "as the main chat": the child runs at the
-    session's own access level, so a session the human already allowed to
-    write — or to write and run shell commands — delegates without a pause.
-    An explicit persona grant is the operator's deliberate restriction and is
-    capped by the session exactly as it was before (Issue #711).
+    ``inherit`` (the default) means "as the main chat": the child gets the
+    same workspace tools the session itself has.  Since Issue #752 that
+    includes the shell at ``workspace`` access as well as at ``full`` — the
+    child runs inside the parent's helper, its Landlock root and the same
+    session folder, so the session's own level is the only ceiling and no
+    narrower cap is applied.  An explicit persona grant (``off`` / ``write``)
+    stays the operator's deliberate restriction (Issue #711).
 
     The result is always one of ``off`` / ``write`` / ``full``: ``inherit``
     never escapes this function, so :func:`grant_covers` and the approval
@@ -419,8 +421,8 @@ def resolve_child_grant(persona_grant: Any, parent_access: Any) -> str:
         read_only       any                  off
         ask             inherit              off
         ask             off / write / full   as written
-        workspace       inherit              write
-        workspace       off / write / full   off / write / write
+        workspace       inherit              full
+        workspace       off / write / full   as written
         full            inherit              full
         full            off / write / full   as written
 
@@ -435,11 +437,11 @@ def resolve_child_grant(persona_grant: Any, parent_access: Any) -> str:
         return GRANT_OFF
     if access == SESSION_ACCESS_ASK:
         return GRANT_OFF if persona == GRANT_INHERIT else persona
-    ceiling = GRANT_WRITE if access == SESSION_ACCESS_WORKSPACE else GRANT_FULL
-    if persona == GRANT_INHERIT:
-        return ceiling
-    order = RESOLVED_GRANTS
-    return order[min(order.index(persona), order.index(ceiling))]
+    # Issue #752 — ``workspace`` and ``full`` sessions both delegate the full
+    # tool set the session itself has: the child shares the parent's helper,
+    # Landlock root and session folder, so the kernel still confines it to
+    # exactly what the human allowed.
+    return GRANT_FULL if persona == GRANT_INHERIT else persona
 
 
 def resolve_child_grant_for_context(persona_grant: Any) -> str:

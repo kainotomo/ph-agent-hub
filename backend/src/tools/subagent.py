@@ -17,6 +17,13 @@
 # allowed to write or run commands delegates seamlessly.  The grant is
 # resolved once, before the child's tool pool is built, so the pool, the
 # child's capability instructions and the executed grant always agree.
+# Issue #752.  That resolved grant now matches the session at every level it
+# can run unattended (``workspace`` included, shell and all: the child shares
+# the parent's helper, Landlock root and session folder).  A delegate tool's
+# description is composed from the persona row — its own description, else
+# the opening line of its instructions — plus one usage sentence, because
+# that description is the only thing the parent model ever sees about the
+# persona it is offered.
 # =============================================================================
 
 from dataclasses import dataclass
@@ -36,6 +43,18 @@ _DEFAULT_MODEL_ROLE = "@general"
 
 #: Cap on the output text carried by ``subagent_tool_result`` events.
 _MAX_EVENT_OUTPUT_CHARS = 2000
+
+#: Issue #752 — cap on the composed delegate tool description.
+_MAX_DELEGATE_DESCRIPTION_CHARS = 400
+
+#: Issue #752 — the usage sentence appended to every delegate tool
+#: description.  The parent model reads nothing else about a persona: its
+#: ``config.instructions`` live in the child's system prompt, so the calling
+#: contract has to travel with the tool itself.
+_DELEGATE_USAGE_HINT = (
+    "Give it one complete, self-contained task; it does not see this "
+    "conversation. Its result comes back as text."
+)
 
 _INPUT_SCHEMA = {
     "type": "object",
@@ -86,6 +105,43 @@ def build_delegate_tool_name(
     while f"{candidate}_{n}" in used_names:
         n += 1
     return f"{candidate}_{n}"
+
+
+def _first_line(value: Any, limit: int = 240) -> str:
+    """Return the first non-empty line of *value* with spacing collapsed."""
+    for raw in str(value or "").splitlines():
+        line = " ".join(raw.split())
+        if line:
+            return line if len(line) <= limit else line[:limit].rstrip() + "…"
+    return ""
+
+
+def build_delegate_description(tool: Any) -> str:
+    """Compose the model-facing description of a delegate tool (Issue #752).
+
+    The parent model sees a persona only through the delegate tool: its
+    ``config.instructions`` are the child's system prompt and never enter the
+    parent's context.  The row's own ``description`` — or, when an operator
+    left it blank, the opening line of its instructions — therefore becomes
+    the tool description, followed by the fixed usage sentence and capped at
+    ``_MAX_DELEGATE_DESCRIPTION_CHARS``.
+    """
+    config = dict(getattr(tool, "config", None) or {})
+    purpose = _first_line(getattr(tool, "description", None)) or _first_line(
+        config.get("instructions")
+    )
+    if not purpose:
+        purpose = (
+            f"Delegate a task to the {getattr(tool, 'name', 'sub-agent')} "
+            "sub-agent."
+        )
+    # The usage sentence always survives: only the purpose is shortened.
+    budget = max(
+        _MAX_DELEGATE_DESCRIPTION_CHARS - len(_DELEGATE_USAGE_HINT) - 2, 40
+    )
+    if len(purpose) > budget:
+        purpose = purpose[: budget - 1].rstrip() + "…"
+    return f"{purpose} {_DELEGATE_USAGE_HINT}".strip()
 
 
 @dataclass(frozen=True)
@@ -332,9 +388,8 @@ def _failure_guidance(
         return (
             "The sub-agent's workspace grant does not cover the tool it tried "
             "to use. Its partial work is in `partial_output`. Give the session "
-            "the access it needs (a `workspace` session caps a delegation at "
-            "file edits), set `workspace_grant` to `full` on the persona, or "
-            "do the action yourself."
+            "the access it needs, set `workspace_grant` to `full` on the "
+            "persona, or do the action yourself."
         )
     if reason == "timeout":
         return (
@@ -791,9 +846,7 @@ def build_subagent_delegate(
     if used_names is not None:
         used_names.add(name)
 
-    description = getattr(tool, "description", None) or (
-        f"Delegate a task to the {getattr(tool, 'name', 'sub-agent')} sub-agent."
-    )
+    description = build_delegate_description(tool)
     approval_mode = (
         "always_require"
         if getattr(tool, "approval_required", False)

@@ -203,7 +203,9 @@ def test_build_delegate_returns_marked_function_tool():
     assert obj.name == "delegate_to_researcher"
     assert obj._delegate_tool is True
     assert obj._subagent_row_id == "abc12345"
-    assert obj.description == "Researcher tool"
+    # Issue #752 — the row description leads, the usage sentence follows.
+    assert obj.description.startswith("Researcher tool")
+    assert "self-contained task" in obj.description
 
 
 def test_build_delegate_description_fallback():
@@ -288,16 +290,17 @@ async def _delegate_capture(monkeypatch, *, access, persona_grant=None):
 
 
 async def test_delegate_inherit_follows_workspace_session(monkeypatch):
-    """Absent workspace_grant = inherit: a workspace session delegates file
-    edits, and shell tools stay withheld."""
+    """Absent workspace_grant = inherit: a workspace session delegates the same
+    tools the chat window has, shell included (Issue #752)."""
     captured = await _delegate_capture(monkeypatch, access="workspace")
-    assert captured["grant"] == "write"
+    assert captured["grant"] == "full"
     assert [t.name for t in captured["child_pool"]] == [
         "workspace_read_file",
         "workspace_write_file",
+        "workspace_exec",
     ]
-    assert captured["approval_withheld"] == ["workspace_exec"]
-    assert captured["omitted"] == ["workspace_exec"]
+    assert captured["approval_withheld"] == []
+    assert captured["omitted"] == []
 
 
 async def test_delegate_inherit_follows_full_session(monkeypatch):
@@ -323,16 +326,29 @@ async def test_delegate_inherit_is_read_only_in_read_only_session(monkeypatch):
     assert [t.name for t in captured["child_pool"]] == ["workspace_read_file"]
 
 
-async def test_delegate_clamps_persona_full_grant_in_workspace_session(monkeypatch):
-    """Issue #730 regression — the pool filter and the executed grant are one
-    value: persona ``full`` in a ``workspace`` session used to hand the child
-    ``exec`` and refuse every call with approval_outside_grant."""
+async def test_delegate_persona_full_grant_is_honoured_in_workspace_session(monkeypatch):
+    """Issue #752 — an explicit persona ``full`` in a ``workspace`` session is
+    no longer capped at ``write``: the child gets the shell, and the pool
+    filter and the executed grant still agree on one value."""
     captured = await _delegate_capture(
         monkeypatch, access="workspace", persona_grant="full"
+    )
+    assert captured["grant"] == "full"
+    names = [t.name for t in captured["child_pool"]]
+    assert "workspace_exec" in names
+    assert captured["approval_withheld"] == []
+
+
+async def test_delegate_persona_write_grant_still_withholds_shell(monkeypatch):
+    """Issue #752 — an explicit persona ``write`` stays the operator's
+    restriction even in a ``workspace`` session."""
+    captured = await _delegate_capture(
+        monkeypatch, access="workspace", persona_grant="write"
     )
     assert captured["grant"] == "write"
     names = [t.name for t in captured["child_pool"]]
     assert "workspace_exec" not in names
+    assert "workspace_write_file" in names
     assert captured["approval_withheld"] == ["workspace_exec"]
 
 

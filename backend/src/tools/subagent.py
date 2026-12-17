@@ -60,7 +60,14 @@ _MAX_DELEGATE_DESCRIPTION_CHARS = 400
 #: contract has to travel with the tool itself.
 _DELEGATE_USAGE_HINT = (
     "Give it one complete, self-contained task; it does not see this "
-    "conversation. Its result comes back as text."
+    "conversation. Its result comes back as text, ending with the child_id "
+    "you can pass to send_to_subagent to continue it."
+)
+
+#: Issue #756 — the extra sentence for a ``history_mode: prefix`` persona,
+#: which does see the conversation up to the current turn.
+_DELEGATE_FORK_HINT = (
+    " This sub-agent also sees the conversation so far."
 )
 
 _INPUT_SCHEMA = {
@@ -142,13 +149,14 @@ def build_delegate_description(tool: Any) -> str:
             f"Delegate a task to the {getattr(tool, 'name', 'sub-agent')} "
             "sub-agent."
         )
-    # The usage sentence always survives: only the purpose is shortened.
-    budget = max(
-        _MAX_DELEGATE_DESCRIPTION_CHARS - len(_DELEGATE_USAGE_HINT) - 2, 40
-    )
+    # The usage sentences always survive: only the purpose is shortened.
+    suffix = _DELEGATE_USAGE_HINT
+    if str(config.get("history_mode") or "").strip().lower() == "prefix":
+        suffix = suffix + _DELEGATE_FORK_HINT
+    budget = max(_MAX_DELEGATE_DESCRIPTION_CHARS - len(suffix) - 2, 40)
     if len(purpose) > budget:
         purpose = purpose[: budget - 1].rstrip() + "…"
-    return f"{purpose} {_DELEGATE_USAGE_HINT}".strip()
+    return f"{purpose} {suffix}".strip()
 
 
 @dataclass(frozen=True)
@@ -206,6 +214,10 @@ def _build_child_pool(
     def consider(item: Any) -> None:
         name = getattr(item, "name", "") or ""
         if getattr(item, "_delegate_tool", False):
+            return
+        # Issue #758 — the session-level control tools are not inherited by a
+        # child: a child continues nothing, it only does its own task.
+        if getattr(item, "_subagent_control", None):
             return
         if name in deny_set:
             withhold(name, approval=False)
@@ -405,6 +417,12 @@ def _failure_guidance(
         )
     if reason == "cancelled":
         return "The sub-agent was cancelled with the session."
+    if reason == "interrupted":
+        return (
+            "The sub-agent was interrupted. Its partial work is in "
+            "`partial_output`; its transcript is kept, so a follow-up message "
+            "can continue it."
+        )
     if reason == "model_role_unbound":
         return "Bind the persona's model role under Admin -> Model Roles."
     if reason == "depth_limit":
@@ -458,6 +476,16 @@ def _failure_payload(
                 reason, max_steps=max_steps, withheld=withheld
             ),
         }
+    )
+
+
+#: Issue #758 — trailer appended to a successful child answer so the parent
+#: model can address the same child again with ``send_to_subagent``.
+def child_id_trailer(child_id: str) -> str:
+    """Return the one-line trailer naming the child run (Issue #758)."""
+    return (
+        f"[subagent child_id: {child_id} — continue it with "
+        "send_to_subagent]"
     )
 
 
@@ -536,6 +564,109 @@ async def _fork_prefix_block(
     return block, int(replayed or 0)
 
 
+def _child_interrupted(child_id: str) -> Any:
+    """Return True when ``interrupt_subagent`` asked *child_id* to stop.
+
+    Issue #758 — a best-effort check: a Redis hiccup must never fail a running
+    child, so an unavailable cache reads as "not interrupted".
+    """
+    import asyncio
+
+    async def _check() -> bool:
+        if not child_id:
+            return False
+        try:
+            from ..core.redis import check_subagent_cancel
+
+            return bool(await check_subagent_cancel(child_id))
+        except Exception:
+            logger.debug("Subagent interrupt check failed", exc_info=True)
+            return False
+
+    return _check()
+
+
+async def _persist_child_start(
+    *,
+    child: Any,
+    tenant_id: str,
+    session_id: str,
+    run_id: str | None,
+    model_role: str,
+    model_name: str,
+    tools: list[str],
+    resume: bool = False,
+) -> None:
+    """Persist the child row (Issue #758), best effort.
+
+    Runs on its own short session because the caller's session is live inside
+    ``agent.run()``.  A persistence failure is logged and never fails the
+    delegation — the child still answers.
+    """
+    if child is None:
+        return
+    try:
+        from ..db.base import AsyncSessionLocal
+        from ..services import subagent_run_service as run_svc
+
+        async with AsyncSessionLocal() as run_db:
+            if resume:
+                await run_svc.mark_running(run_db, child.child_id)
+                return
+            row = run_svc.build_run(
+                child_id=child.child_id,
+                tenant_id=tenant_id,
+                user_id="",
+                session_id=session_id,
+                run_id=run_id,
+                parent_call_id=getattr(child, "parent_call_id", ""),
+                parent_child_id=getattr(child, "parent_child_id", None),
+                persona_tool_id=getattr(child, "persona_tool_id", ""),
+                persona_name=getattr(child, "persona_name", ""),
+                depth=getattr(child, "depth", 1),
+                ancestry=getattr(child, "ancestry", ()),
+                provider=getattr(child, "provider", "hub"),
+                model_role=model_role,
+                model_name=model_name,
+                tools=tools,
+            )
+            await run_svc.create_run(run_db, row)
+    except Exception:
+        logger.warning("Subagent run could not be persisted", exc_info=True)
+
+
+async def _persist_child_finish(
+    child_id: str,
+    *,
+    status: str,
+    error: str | None = None,
+    transcript: list | None = None,
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    steps: int = 0,
+) -> None:
+    """Record the child run's terminal state (Issue #758), best effort."""
+    if not child_id:
+        return
+    try:
+        from ..db.base import AsyncSessionLocal
+        from ..services import subagent_run_service as run_svc
+
+        async with AsyncSessionLocal() as run_db:
+            await run_svc.finish_run(
+                run_db,
+                child_id,
+                status=status,
+                error=error,
+                transcript=transcript,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                steps=steps,
+            )
+    except Exception:
+        logger.warning("Subagent run finish could not be persisted", exc_info=True)
+
+
 async def _run_child(
     *,
     tool: Tool,
@@ -555,6 +686,8 @@ async def _run_child(
     partial_sink: list[str] | None = None,
     child: Any = None,
     max_depth: int | None = None,
+    transcript_prefix: list | None = None,
+    resume: bool = False,
 ) -> tuple[str, dict]:
     """Run the delegated child agent, streaming ``subagent_*`` events onto *bus*.
 
@@ -680,6 +813,17 @@ async def _run_child(
         )
         if prefix_block:
             parts.append(_FORK_HISTORY_HEADER + prefix_block)
+    # Issue #758 — a follow-up turn replays the child's own persisted
+    # transcript so the delegation continues the same conversation.
+    if transcript_prefix:
+        from ..services.subagent_run_service import transcript_to_text
+
+        rendered_transcript = transcript_to_text(transcript_prefix)
+        if rendered_transcript:
+            parts.append(
+                "## Earlier conversation with this sub-agent (context only)\n"
+                + rendered_transcript
+            )
     parts.append(f"## Task\n{task}")
     full_instructions = "\n\n".join(parts)
 
@@ -744,6 +888,22 @@ async def _run_child(
         },
     )
 
+    # Issue #758 — persist the child row so it can be listed, continued and
+    # interrupted after this answer.  Best effort: a failed write never fails
+    # the delegation.
+    await _persist_child_start(
+        child=child,
+        tenant_id=tenant_id,
+        session_id=session_id,
+        run_id=getattr(workspace_gate.current_context(), "run_id", None),
+        model_role=role,
+        model_name=getattr(model, "name", "") or "",
+        tools=[getattr(t, "name", "") for t in child_pool],
+        resume=resume,
+    )
+    transcript: list[dict] = [{"role": "user", "text": task}]
+    pending_assistant: list[str] = []
+
     # --- Stream the child ---------------------------------------------------
     started_at = time.monotonic()
     deadline = started_at + timeout_s
@@ -772,10 +932,16 @@ async def _run_child(
         while True:
             # Cheap Redis check amortised over several updates — the child can
             # emit token deltas far faster than the parent's event cadence.
-            if updates_seen % 20 == 0 and await check_stream_cancel(session_id):
-                reason = "cancelled"
-                error_message = "Subagent cancelled with the session."
-                break
+            if updates_seen % 20 == 0:
+                if await check_stream_cancel(session_id):
+                    reason = "cancelled"
+                    error_message = "Subagent cancelled with the session."
+                    break
+                # Issue #758 — ``interrupt_subagent`` stops one child only.
+                if child_id and await _child_interrupted(child_id):
+                    reason = "interrupted"
+                    error_message = "Subagent was interrupted."
+                    break
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -821,6 +987,7 @@ async def _run_child(
                     delta = getattr(content, "text", "") or ""
                     if delta:
                         text_parts.append(delta)
+                        pending_assistant.append(delta)
                         if partial_sink is not None:
                             partial_sink.append(delta)
                         _emit(
@@ -886,6 +1053,18 @@ async def _run_child(
                         },
                     )
                     step_count += 1
+                    # Issue #758 — transcript entry for the tool round.
+                    if pending_assistant:
+                        transcript.append({
+                            "role": "assistant",
+                            "text": "".join(pending_assistant),
+                        })
+                        pending_assistant.clear()
+                    transcript.append({
+                        "role": "tool",
+                        "name": tool_name or "",
+                        "text": _stringify_output(output),
+                    })
                 elif ctype == "function_approval_request":
                     # The pool filter and the non-pausable child context make
                     # this path unreachable; if a future tool raises one anyway,
@@ -949,6 +1128,14 @@ async def _run_child(
     if _tree_budget is not None:
         _tree_budget.add_input_tokens(tokens_in)
 
+    if pending_assistant:
+        transcript.append({"role": "assistant", "text": "".join(pending_assistant)})
+        pending_assistant.clear()
+    if child_text and not any(
+        entry.get("role") == "assistant" for entry in transcript
+    ):
+        transcript.append({"role": "assistant", "text": child_text})
+
     if error_message:
         _emit(
             bus,
@@ -959,6 +1146,18 @@ async def _run_child(
                 "reason": reason or "child_error",
                 **identity,
             },
+        )
+        await _persist_child_finish(
+            child_id,
+            status={
+                "cancelled": "cancelled",
+                "interrupted": "interrupted",
+            }.get(reason or "", "failed"),
+            error=error_message,
+            transcript=transcript,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            steps=step_count,
         )
         return (
             _failure_payload(
@@ -987,6 +1186,25 @@ async def _run_child(
             **identity,
         },
     )
+    await _persist_child_finish(
+        child_id,
+        status="completed",
+        transcript=transcript,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        steps=step_count,
+    )
+    # Issue #758 — the interrupt flag is single-use for the run it stopped.
+    if child_id:
+        try:
+            from ..core.redis import clear_subagent_cancel
+
+            await clear_subagent_cancel(child_id)
+        except Exception:
+            logger.debug("Subagent interrupt flag clear failed", exc_info=True)
+    # Issue #758 — the child id trailer is added by the delegate wrapper
+    # (``_with_child_id_trailer``) so a continued child's answer, which already
+    # knows its id, does not repeat it.
     return child_text or "(sub-agent returned no output)", usage_out
 
 
@@ -1113,6 +1331,21 @@ def build_delegate_tools(
                     "message": str(exc),
                 })
     return built
+
+
+def _with_child_id_trailer(text: str, child_id: str) -> str:
+    """Append the child id to a delegate answer (Issue #758).
+
+    The delegate tool returns the child's plain-text answer (the contract the
+    parent model already relies on); the trailer adds the handle the
+    continuation tools use.  A failure payload is JSON starting with
+    ``{"error"`` and already names the child, so it is returned unchanged.
+    """
+    if not text or not child_id:
+        return text
+    if text.lstrip().startswith('{"error"'):
+        return text
+    return f"{text}\n\n{child_id_trailer(child_id)}"
 
 
 def build_subagent_delegate(
@@ -1332,7 +1565,7 @@ def build_subagent_delegate(
 
         if bus is not None and isinstance(usage, dict):
             bus.add_usage(usage.get("tokens_in"), usage.get("tokens_out"))
-        return text or ""
+        return _with_child_id_trailer(text or "", child.child_id)
 
     tool_obj = FunctionTool(
         name=name,

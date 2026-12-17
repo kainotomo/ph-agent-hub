@@ -319,8 +319,9 @@ class TestMigrationDAG:
         """Snapshot the total migration count to detect unintended additions."""
         count = len(migrations)
         # 2026-12-14: 88 files — session-scoped workspace access (Issue #711).
-        assert count == 88, (
-            f"Expected 88 migration files, found {count}. "
+        # 2026-12-17: 89 files — subagent_runs (Issue #758).
+        assert count == 89, (
+            f"Expected 89 migration files, found {count}. "
             "Update this assertion after adding/removing migrations."
         )
 

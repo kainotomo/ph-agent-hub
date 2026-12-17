@@ -118,7 +118,10 @@ async def test_default_max_depth_offers_no_nested_delegates(monkeypatch):
     finally:
         workspace_gate.reset_run_context(token)
 
-    assert result == "child answer"
+    # Issue #758 — a successful answer ends with the child id trailer.
+    assert result.startswith("child answer")
+    assert "subagent child_id:" in result
+    assert captured["child"].child_id in result
     assert [t.name for t in captured["child_pool"]] == ["web_search"]
     assert captured["child"].depth == 1
     assert captured["child"].max_depth == 1
@@ -323,7 +326,7 @@ async def test_tree_budget_refuses_the_next_child_in_the_same_turn(monkeypatch):
     finally:
         workspace_gate.reset_run_context(token)
 
-    assert first == "ok"
+    assert first.startswith("ok")
     assert len(calls) == 1
     assert second["reason"] == "tree_budget"
     assert "budget is spent" in second["guidance"]
@@ -641,6 +644,7 @@ async def test_run_child_emits_identity_with_display_depth(child_env):
         max_depth=2,
     )
 
+    # the child-id trailer is added by the delegate wrapper, not here
     assert text == "answer"
     assert usage == {"tokens_in": 7, "tokens_out": 2}
     events = bus.drain_nowait()

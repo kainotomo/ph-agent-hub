@@ -251,6 +251,8 @@ A subagent can, in turn, hand part of its work to another subagent when your adm
 
 If your administrator enabled history mode on a subagent persona, that subagent also sees your conversation up to the point where it was asked to take over — so you do not have to repeat context, and the assistant does not have to restate it in the delegated task. It still works with the same tools and the same workspace access the session has.
 
+A subagent is **continuable**: the assistant can send it a follow-up message later in the same conversation (`send_to_subagent`), stop one running subagent without cancelling the chat (`interrupt_subagent`), and list the subagents this conversation has used (`list_subagents`). Each finished subagent answer ends with its `child_id` so the assistant can find it again; a stopped subagent keeps its transcript and can be continued afterwards. These tools only appear in a session that has at least one subagent available, and they cannot reach a subagent from another conversation.
+
 ### 6.3 Always-On Tools
 
 You can mark a tool as **always-on** — it will be automatically activated for every new session you create. In the tool selector, toggle the always-on switch next to a tool. Your preference is saved and applied to all future sessions.

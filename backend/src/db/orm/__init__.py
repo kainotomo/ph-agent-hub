@@ -38,6 +38,7 @@ from .embed_configs import EmbedConfig
 from .autopilot_runs import AutopilotRun
 from .chat_runs import ChatRun
 from .chat_run_approvals import ChatRunApproval
+from .subagent_runs import SubagentRun
 from .scheduled_tasks import ScheduledTask
 from .notifications import Notification
 from .workflow_checkpoints import WorkflowCheckpointRecord
@@ -82,6 +83,7 @@ __all__ = [
     "AutopilotRun",
     "ChatRun",
     "ChatRunApproval",
+    "SubagentRun",
     "ScheduledTask",
     "Notification",
     "WorkflowCheckpointRecord",

@@ -115,7 +115,8 @@ async def test_delegate_child_pool_excludes_siblings_and_approval(monkeypatch):
     ctx = SimpleNamespace(metadata={"call_id": "call-9"})
     result = await delegate.func(ctx, task="Do the thing")
 
-    assert result == "child answer"
+    assert result.startswith("child answer")
+    assert "subagent child_id:" in result
     assert [t.name for t in captured["child_pool"]] == ["web_search"]
     assert captured["omitted"] == ["send_email"]
     assert captured["parent_call_id"] == "call-9"

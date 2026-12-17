@@ -311,7 +311,7 @@ async def test_delegate_grant_follows_parent_session_access(
     finally:
         workspace_gate.reset_run_context(token)
 
-    assert result == "child answer"
+    assert result.startswith("child answer")
     assert captured["grant"] == expected_grant
 
     child_names = [t.name for t in captured["child_pool"]]

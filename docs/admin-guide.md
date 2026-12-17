@@ -602,6 +602,20 @@ The session's level is a ceiling: a child can never exceed it. `inherit` at an `
 - A child that is blocked anyway (a tool outside its grant, timeout, step cap `max_steps`, cancellation) returns its accumulated work plus a named `reason`, the tools it used and the tools that were withheld; the parent model is told what to do instead.
 - Known limitation: the top-level **Approval required** flag gates the `delegate_to_*` call, not workspace changes. In plain chat the runner only pauses for workspace-gate approvals, so that flag does not currently prevent a granted child from writing — treat `workspace_grant` as the write/shell consent switch.
 
+**Continuable sub-agents (Issue #758).** Each delegated child is now persisted as one `subagent_runs` row (keyed by the child id the SSE events carry) with its depth/ancestry, status, a bounded transcript (the newest 60 entries, 4000 chars each) and its token/step usage. Three model-facing control tools are added to a session's pool whenever it has at least one subagent persona; they are never inherited by a child (`_build_child_pool` drops them).
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `send_to_subagent` | `child_id`, `message` | Continues the *same* child conversation: its persisted transcript is replayed into the child's prompt, then the follow-up message runs with the persona's own tool pool, resolved `workspace_grant`, depth and ancestry. |
+| `interrupt_subagent` | `child_id` | Sets a per-child cancel flag (Redis, `subagent:cancel:<child_id>`, 10-minute TTL); the running child stops at its next step with `reason = interrupted`, keeps its transcript, and can be continued later. The session's own cancel is untouched. |
+| `list_subagents` | — | Lists this session's children (id, persona, status, depth, model role, tokens, steps, last message). |
+
+- **Authority.** The owning parent session is the authority: `get_run(tenant_id, session_id, child_id)` scopes the lookup, so a child id from another session or another tenant is refused with `unknown_child` and never loaded. A child that is still `running` is refused with `child_busy` (interrupt it first); a persona row that no longer exists is refused with `persona_missing`.
+- **The child id is announced.** A successful delegate answer ends with a one-line trailer `[subagent child_id: <id> — continue it with send_to_subagent]`; a structured failure payload already carries `child_id` in its JSON body, so it is returned unchanged.
+- **No new capability.** Continuing a child rebuilds its tool pool with the same `_build_child_pool` filter a fresh child gets, so `send_to_subagent` can only reproduce the persona's existing restrictions — never widen them. `send_to_subagent` gets the same extended tool timeout a delegate tool has, because it runs a whole child inside one call.
+- **Lifecycle.** The row is written best-effort (a persistence failure is logged and never fails the delegation) and deleted with its session on both single and batch delete (`subagent_run_service.delete_for_session`). The interrupt flag is single-use: it is cleared when the child's run ends.
+- **Billing.** Child tokens (first run and every continuation) are still billed to the parent turn via `SubagentBus.add_usage`.
+
 ---
 
 ## 8. Managing MCP Servers

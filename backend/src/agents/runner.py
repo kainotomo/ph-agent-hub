@@ -3186,6 +3186,15 @@ async def _resolve_tool_callables(
         diagnostics=diagnostics,
     )
 
+    # ---- Sub-agent control tools (Issue #758) ---------------------------
+    _append_subagent_control_tools(
+        callables,
+        subagent_rows,
+        tenant_id=tenant_id,
+        session_id=session_id,
+        session_data=session_data,
+    )
+
     # ---- Cap tool output size to prevent context overflow (Issue #206) ----
     # Wrap every FunctionTool with a truncation wrapper that caps
     # oversized results before they enter the MAF agent context.
@@ -3771,6 +3780,15 @@ async def _auto_select_tools(
         diagnostics=diagnostics,
     )
 
+    # ---- Sub-agent control tools (Issue #758) ---------------------------
+    _append_subagent_control_tools(
+        callables,
+        subagent_rows,
+        tenant_id=tenant_id,
+        session_id=session_id,
+        session_data=session_data,
+    )
+
     # ---- Cap tool output size to prevent context overflow (Issue #206) ----
     callables = _wrap_tools_with_output_cap(callables, context_length=context_length)
 
@@ -4193,7 +4211,11 @@ def _wrap_tools_with_output_cap(
     """
     wrapped: list = []
     for t in callables:
-        if getattr(t, "_delegate_tool", False):
+        # Issue #758 — ``send_to_subagent`` runs a whole child inside one tool
+        # call, so it gets the same extended timeout a delegate tool has.
+        if getattr(t, "_delegate_tool", False) or (
+            getattr(t, "_subagent_control", "") == "send"
+        ):
             timeout = float(
                 getattr(t, "_subagent_timeout_s", settings.SUBAGENT_TIMEOUT)
             ) + 30.0
@@ -4282,6 +4304,43 @@ def _append_subagent_delegates(
             parent_temperature=float(session_data.get("temperature") or 0.7),
             used_names={getattr(c, "name", "") for c in callables},
             diagnostics=diagnostics,
+        )
+    )
+
+
+def _append_subagent_control_tools(
+    callables: list,
+    subagent_rows: list,
+    *,
+    tenant_id: str,
+    session_id: str,
+    session_data: dict,
+) -> None:
+    """Append the sub-agent control tools (Issue #758).
+
+    ``send_to_subagent`` / ``interrupt_subagent`` / ``list_subagents`` are only
+    offered when the session has at least one subagent persona, and they are
+    built from the pre-delegate pool (``callables`` minus any delegate or
+    control tool) so continuing a child gives it exactly the tools a fresh
+    child would get.
+    """
+    if not subagent_rows:
+        return
+
+    from ..tools.subagent_control import build_subagent_control_tools
+
+    pool = [
+        t
+        for t in callables
+        if not getattr(t, "_delegate_tool", False)
+        and not getattr(t, "_subagent_control", None)
+    ]
+    callables.extend(
+        build_subagent_control_tools(
+            pool=pool,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            session_data=session_data,
         )
     )
 

@@ -1839,6 +1839,23 @@ async def update_session(
         return SessionResponse.model_validate(session)
 
 
+async def _delete_subagent_runs(db: AsyncSession, session_id: str) -> None:
+    """Issue #758 — no persisted child run may outlive its parent session.
+
+    Best effort: a failure here must never block deleting the session itself.
+    """
+    try:
+        from ..services import subagent_run_service
+
+        await subagent_run_service.delete_for_session(db, session_id)
+    except Exception:
+        logger.debug(
+            "Subagent run cleanup failed for session %s",
+            session_id,
+            exc_info=True,
+        )
+
+
 @router.delete("/session/{session_id}", status_code=204)
 async def delete_session(
     session_id: str,
@@ -1867,6 +1884,8 @@ async def delete_session(
             reason="session_deleted",
         )
         await workspace_approvals.delete_for_session(db, session_id)
+        # Issue #758 — persisted child runs go with their session.
+        await _delete_subagent_runs(db, session_id)
 
         is_temp = data.get("is_temporary", False)
 
@@ -1919,6 +1938,8 @@ async def delete_sessions_batch(
             reason="session_deleted",
         )
         await workspace_approvals.delete_for_session(db, session_id)
+        # Issue #758 — persisted child runs go with their session.
+        await _delete_subagent_runs(db, session_id)
 
     result = await session_service.delete_sessions_batch(
         db=db,

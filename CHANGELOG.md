@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Continuable sub-agents: persisted child runs with follow-up, interrupt and
+  listing (Issue #758)** — every delegated child is now persisted as one
+  `subagent_runs` row (new ORM `db/orm/subagent_runs.py`, migration
+  `e2b3c4d5e6f7` revising `c7d4e2f1a9b3`, service
+  `services/subagent_run_service.py`) keyed by the `ChildRun.child_id` the SSE
+  events already carry: tenant/user/session/run ids, parent call id, parent
+  child id, persona tool id/name, depth, ancestry, provider, model role/name,
+  status (`running`/`completed`/`failed`/`cancelled`/`interrupted`), a bounded
+  transcript (newest 60 entries, 4000 chars each) and token/step usage.  Writes
+  are best-effort on a short-lived session; rows are deleted with their parent
+  session on single and batch delete.
+  Three model-facing control tools (`tools/subagent_control.py`) are appended
+  to a session's pool whenever it has at least one subagent persona and are
+  never inherited by a child: **`send_to_subagent(child_id, message)`**
+  continues the same child conversation (its transcript is replayed into the
+  child's prompt and the follow-up runs with the persona's own filtered tool
+  pool, resolved grant, depth and ancestry), **`interrupt_subagent(child_id)`**
+  sets a per-child Redis cancel flag (`subagent:cancel:<child_id>`, polled by
+  the running child next to the session cancel; the run ends with
+  `reason = interrupted`, keeps its transcript and can be continued),
+  and **`list_subagents()`** lists this session's children.  Authority is the
+  owning parent session: an id from another session or tenant is refused with
+  `unknown_child`, a still-running child with `child_busy`, a deleted persona
+  with `persona_missing`.  A successful delegate answer now ends with a
+  `[subagent child_id: … — continue it with send_to_subagent]` trailer; a
+  structured failure payload already carries `child_id`.  `send_to_subagent`
+  gets the same extended tool timeout a delegate tool has.
+
 - **Sub-agent fork: history-seeded children (Issue #756)** — a `subagent`
   persona may set `history_mode: "prefix"` (default `"none"` = today's
   empty-conversation child).  In `prefix` mode the child's system prompt

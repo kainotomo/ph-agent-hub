@@ -47,7 +47,24 @@ vi.mock("./", () => ({
   PromptLibrary: () => <div data-testid="prompt-library" />,
   TemporaryChatBadge: () => <div data-testid="temp-badge" />,
   SessionToolActivation: () => <div data-testid="tools-activation" />,
-  WorkspaceSelector: () => <div data-testid="workspace-selector" />,
+  WorkspaceSelector: (props: {
+    onPendingWorkspaceChange?: (
+      id: string | null,
+      name: string | null,
+    ) => void;
+  }) => (
+    <div data-testid="workspace-selector">
+      <button
+        type="button"
+        data-testid="pick-pending-workspace"
+        onClick={() =>
+          props.onPendingWorkspaceChange?.("conn-1", "MyBox")
+        }
+      >
+        Pick workspace
+      </button>
+    </div>
+  ),
   MemoryManager: () => <div data-testid="memory-manager" />,
   ContextIndicator: () => <div data-testid="context-indicator" />,
   SessionStatsButton: () => <div data-testid="session-stats-button" />,
@@ -116,6 +133,7 @@ vi.mock("../hooks/useStream", () => ({
 }));
 
 vi.mock("../services/chat", () => ({
+  createSession: mockCreateSession,
   listMessages: mockListMessages,
   buildCursor: vi.fn((msg: any) => `${msg.created_at}|${msg.id}`),
   deleteMessage: vi.fn(),
@@ -129,6 +147,7 @@ vi.mock("../services/chat", () => ({
 }));
 
 const mockApi = vi.hoisted(() => vi.fn());
+const mockCreateSession = vi.hoisted(() => vi.fn());
 const mockGetStreamStatus = vi.hoisted(() => vi.fn());
 const mockStartReconnect = vi.hoisted(() => vi.fn());
 const mockStartRegenerateStream = vi.hoisted(() => vi.fn());
@@ -2110,5 +2129,52 @@ describe("ChatWindow — workspace rail mount (Issue #732)", () => {
     });
     await settle();
     expect(screen.queryByTestId("workspace-rail")).not.toBeInTheDocument();
+  });
+
+  it("materialises a pending chat and mounts the rail as soon as a workspace is selected", async () => {
+    mockCreateSession.mockReset();
+    mockCreateSession.mockResolvedValue({
+      id: "test-pending-id",
+      tenant_id: "tenant-1",
+      user_id: "user-1",
+      title: "New Chat",
+      is_temporary: false,
+      is_pinned: false,
+      is_pending: false,
+      selected_template_id: null,
+      selected_skill_id: null,
+      selected_model_id: null,
+      thinking_enabled: null,
+      reasoning_effort: null,
+      temperature: null,
+      auto_route_enabled: false,
+      auto_select_tools: true,
+      folder_id: null,
+      workspace_connection_id: "conn-1",
+      workspace_name: "MyBox",
+      workspace_access: "ask",
+      workspace_path: null,
+      workspace_max_access: "workspace",
+      workspace_effective_access: "ask",
+      tags: [],
+      running: false,
+      run_id: null,
+      created_at: "2026-12-17T00:00:00Z",
+      updated_at: "2026-12-17T00:00:00Z",
+    });
+    const user = userEvent.setup();
+    renderChatWindow({ isPending: true, sessionId: "test-pending-id" });
+    await settle();
+
+    const pickers = screen.getAllByTestId("pick-pending-workspace");
+    await user.click(pickers[0]);
+    await settle();
+
+    expect(mockCreateSession).toHaveBeenCalledTimes(1);
+    expect(mockCreateSession.mock.calls[0][0]).toMatchObject({
+      id: "test-pending-id",
+      workspace_connection_id: "conn-1",
+    });
+    expect(screen.getByTestId("workspace-rail")).toBeInTheDocument();
   });
 });

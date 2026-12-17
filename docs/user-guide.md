@@ -599,9 +599,12 @@ named test errors.
 ## Workspace Right Rail
 
 When a chat is bound to a remote workspace, a right rail appears beside the
-conversation. It is hidden for chats with no workspace, and never appears for
-demo, widget, embedded or not-yet-created (pending) chats. The collapsed rail
-is a thin icon strip; expanding it opens the tabbed panel. Its header names
+conversation. In a new chat, selecting a workspace creates that chat and opens
+the rail immediately — you do not have to send a first message first. It is
+hidden for chats with no workspace and never appears for demo, widget or
+embedded chats. The collapsed rail is a thin icon strip; expanding it opens
+the tabbed panel. Its start page offers Files and Terminal; Preview opens from
+a file (a Files row or a file link in the chat), not as an empty tab. Its header names
 the workspace connection and the workspace root it shows, and the layout
 (collapsed state, width, open tabs and active tab) is remembered per chat.
 Collapse it with the header button or Escape while focus is in the panel;

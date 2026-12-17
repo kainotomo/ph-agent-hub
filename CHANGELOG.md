@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The workspace right rail appears as soon as a workspace is selected** —
+  choosing a workspace on a new (pending) chat now materialises that chat under
+  its existing URL id, so Files, Preview and Terminal are usable immediately
+  instead of only after the first message creates the session. Preview is no
+  longer offered as an empty start-page or add-menu tab; it opens from a file.
+
 ## [4.4.0] — 2026-12-16
 
 ### Added

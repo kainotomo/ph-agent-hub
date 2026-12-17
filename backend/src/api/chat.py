@@ -111,6 +111,11 @@ router = APIRouter(prefix="/chat", tags=["chat"])
 
 
 class SessionCreate(BaseModel):
+    # Optional client-chosen session id.  A pending chat has a URL session id
+    # already; selecting a workspace materialises that pending chat so the
+    # session-scoped workspace API (Files, terminal) can resolve it before the
+    # first message.  Without an id the server generates one as before.
+    id: str | None = None
     title: str = "New Chat"
     is_temporary: bool = False
     is_pinned: bool = False
@@ -1138,6 +1143,26 @@ async def create_session(
     If ``active_tool_ids`` is not provided, auto-activates tools that the
     user has marked as "always on" in their preferences.
     """
+    requested_id = (body.id or "").strip() or None
+    if requested_id is not None:
+        try:
+            requested_id = str(uuid.UUID(requested_id))
+        except (ValueError, AttributeError, TypeError):
+            raise ValidationError("Invalid session id")
+
+    # Materialising an already-created pending session is idempotent for its
+    # owner (e.g. a double click or a race with the first message), and foreign
+    # ids keep answering 404 instead of revealing another user's session.
+    if requested_id is not None:
+        existing = await session_service.get_session_by_id(db, requested_id)
+        if existing is not None:
+            if (
+                existing.user_id != current_user.id
+                or existing.tenant_id != current_user.tenant_id
+            ):
+                raise NotFoundError("Session not found")
+            return SessionResponse.model_validate(existing)
+
     # Issue #526 — folders only apply to permanent sessions.
     folder_id = await _resolve_folder_id(db, body.folder_id, current_user)
     if body.is_temporary and folder_id is not None:
@@ -1209,7 +1234,7 @@ async def create_session(
 
     if body.is_temporary:
         # Create in Redis
-        session_id = str(uuid.uuid4())
+        session_id = requested_id or str(uuid.uuid4())
         if workspace_connection is not None:
             tool = await workspace_service.ensure_connection_tool(
                 db, workspace_connection
@@ -1297,29 +1322,43 @@ async def create_session(
         }
     else:
         # Create in MariaDB
-        session = await session_service.create_session(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            title=body.title,
-            is_temporary=False,
-            is_pinned=body.is_pinned,
-            selected_template_id=body.selected_template_id,
-            selected_skill_id=body.selected_skill_id,
-            selected_model_id=body.selected_model_id,
-            auto_route_enabled=body.auto_route_enabled,
-            auto_select_tools=body.auto_select_tools,
-            thinking_enabled=body.thinking_enabled,
-            reasoning_effort=body.reasoning_effort,
-            temperature=body.temperature,
-            folder_id=folder_id,
-            workspace_connection_id=(
-                workspace_connection.id if workspace_connection is not None else None
-            ),
-            # Issue #711 — the session's workspace access level and directory.
-            workspace_access=workspace_access,
-            workspace_path=workspace_path,
-        )
+        try:
+            session = await session_service.create_session(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                title=body.title,
+                id=requested_id,
+                is_temporary=False,
+                is_pinned=body.is_pinned,
+                selected_template_id=body.selected_template_id,
+                selected_skill_id=body.selected_skill_id,
+                selected_model_id=body.selected_model_id,
+                auto_route_enabled=body.auto_route_enabled,
+                auto_select_tools=body.auto_select_tools,
+                thinking_enabled=body.thinking_enabled,
+                reasoning_effort=body.reasoning_effort,
+                temperature=body.temperature,
+                folder_id=folder_id,
+                workspace_connection_id=(
+                    workspace_connection.id if workspace_connection is not None else None
+                ),
+                # Issue #711 — the session's workspace access level and directory.
+                workspace_access=workspace_access,
+                workspace_path=workspace_path,
+            )
+        except IntegrityError:
+            if requested_id is None:
+                raise
+            await db.rollback()
+            existing = await session_service.get_session_by_id(db, requested_id)
+            if (
+                existing is None
+                or existing.user_id != current_user.id
+                or existing.tenant_id != current_user.tenant_id
+            ):
+                raise
+            return SessionResponse.model_validate(existing)
 
         # Auto-activate always-on tools for permanent session
         for tool_id in active_tool_ids:

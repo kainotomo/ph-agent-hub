@@ -24,7 +24,8 @@ export const previewTabDefinition: WorkspaceTabDefinition<PreviewTabParams> = {
     return basename(path) || "Preview";
   },
   icon: createElement(FileTextOutlined),
-  guide: { order: 20, description: "Read a file without editing it" },
+  // No start-page / add-menu entry: a preview needs a file path and is opened
+  // from the Files tab or a chat file reference, never as an empty tab.
   keepMounted: true,
   identityParams: (params) => ({ path: params.path }),
   render: () => createElement(PreviewTab),

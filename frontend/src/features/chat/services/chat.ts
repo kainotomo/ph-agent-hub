@@ -182,18 +182,20 @@ export interface PaginatedResponse<T> {
 // ---------------------------------------------------------------------------
 
 export function createSession(data: {
+  /** Optional client-chosen id; materialises a pending chat under its URL id. */
+  id?: string;
   title?: string;
   is_temporary?: boolean;
   is_pinned?: boolean;
-  selected_template_id?: string;
-  selected_skill_id?: string;
-  selected_model_id?: string;
+  selected_template_id?: string | null;
+  selected_skill_id?: string | null;
+  selected_model_id?: string | null;
   auto_route_enabled?: boolean;
   auto_select_tools?: boolean;
-  thinking_enabled?: boolean;
+  thinking_enabled?: boolean | null;
   reasoning_effort?: string | null;
-  temperature?: number;
-  active_tool_ids?: string[];
+  temperature?: number | null;
+  active_tool_ids?: string[] | null;
   /** Issue #687 — per-session account bindings buffered before creation. */
   tool_accounts?: Record<string, string> | null;
   /** Issue #692 — pending workspace selection for a new session. */
@@ -201,6 +203,8 @@ export function createSession(data: {
   /** Issue #711 — the session's workspace access level and directory. */
   workspace_access?: string | null;
   workspace_path?: string | null;
+  /** Issue #526 — file a newly materialised session into a folder. */
+  folder_id?: string | null;
 }): Promise<SessionData> {
   return api<SessionData>("/chat/session", {
     method: "POST",

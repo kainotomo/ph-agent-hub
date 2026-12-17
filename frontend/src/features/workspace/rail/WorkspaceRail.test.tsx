@@ -299,6 +299,26 @@ describe("WorkspaceRail — start page and tabs", () => {
     expect(screen.getByTestId("preview-body")).toBeInTheDocument();
     expect(screen.getAllByRole("tab")).toHaveLength(2);
   });
+
+  it("does not offer a guide-less tab kind in the add menu", async () => {
+    const user = userEvent.setup();
+    unregisters.push(
+      registerWorkspaceTab({
+        id: "@test/config-only",
+        kind: "config-only",
+        title: () => "Config only",
+        icon: <FileOutlined />,
+        guide: undefined,
+        render: () => <div data-testid="config-only-body" />,
+      }),
+    );
+    renderRail();
+
+    await user.click(screen.getByTestId("workspace-rail-expand"));
+    await user.click(screen.getByTestId("workspace-rail-add"));
+
+    expect(screen.queryByText("Config only")).not.toBeInTheDocument();
+  });
 });
 
 // ---------------------------------------------------------------------------

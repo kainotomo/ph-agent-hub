@@ -96,10 +96,14 @@ def test_describe_run_shape():
         "status": "completed",
         "depth": 1,
         "model_role": "@general",
+        "provider": "hub",
         "tokens": 15,
         "steps": 2,
         "last_message": "the answer",
     }
+    # Issue #760 — an external-provider child reports which provider ran it.
+    external = SimpleNamespace(**{**row.__dict__, "provider": "a2a"})
+    assert run_svc.describe_run(external)["provider"] == "a2a"
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +302,30 @@ async def test_send_to_subagent_reports_a_child_failure(monkeypatch):
     )
     assert payload["reason"] == "control_error"
     assert "child died" in payload["error"]
+
+
+async def test_send_to_subagent_refuses_a_child_from_an_external_provider(monkeypatch):
+    """Issue #760 — an external provider executes once; it cannot be continued."""
+    called: list = []
+
+    async def _fake_run_child(**kwargs):
+        called.append(kwargs)
+        return "should not run", {"tokens_in": 0, "tokens_out": 0}
+
+    monkeypatch.setattr(subagent_mod, "_run_child", _fake_run_child)
+    _patch_control_env(
+        monkeypatch, row=_run_row(provider="a2a"), tool_row=_persona_row()
+    )
+
+    tools = _control_tools()
+    payload = json.loads(
+        await tools[0].func(_ctx(), child_id="child-1", message="more")
+    )
+
+    assert payload["reason"] == "provider_not_continuable"
+    assert "a2a" in payload["error"]
+    assert "executes once" in payload["guidance"]
+    assert called == []
 
 
 # ---------------------------------------------------------------------------

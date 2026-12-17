@@ -252,6 +252,9 @@ def describe_run(row: Any) -> dict:
         "status": row.status or "",
         "depth": int(row.depth or 0),
         "model_role": row.model_role or "",
+        # Issue #760 — which provider ran the child ("hub" = in-process, the
+        # only provider whose child can be continued with send_to_subagent).
+        "provider": str(getattr(row, "provider", None) or "hub"),
         "tokens": int(row.tokens_in or 0) + int(row.tokens_out or 0),
         "steps": int(row.steps or 0),
         "last_message": _last_text(transcript),

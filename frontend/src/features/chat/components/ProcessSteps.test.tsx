@@ -530,6 +530,24 @@ describe("ProcessSteps subagent rendering", () => {
     expect(rows[1].textContent).toContain("Coder");
     expect(rows[1].textContent).toContain("depth 1");
   });
+
+  it("shows the provider for a child that ran on an external provider (Issue #760)", async () => {
+    const user = userEvent.setup();
+    renderProcessSteps({ steps: [subagentStep({ provider: "a2a" })] });
+    await user.click(screen.getByRole("button"));
+
+    const row = screen.getByTestId("subagent-row");
+    expect(row.textContent).toContain("via a2a");
+  });
+
+  it("does not repeat the provider for the in-process hub child", async () => {
+    const user = userEvent.setup();
+    renderProcessSteps({ steps: [subagentStep({ provider: "hub" })] });
+    await user.click(screen.getByRole("button"));
+
+    const row = screen.getByTestId("subagent-row");
+    expect(row.textContent).not.toContain("via hub");
+  });
 });
 
 // ---------------------------------------------------------------------------

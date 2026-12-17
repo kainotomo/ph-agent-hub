@@ -94,6 +94,11 @@ _GUIDANCE = {
         "The persona that ran this sub-agent no longer exists, so it cannot be "
         "continued. Delegate the work again to an active persona."
     ),
+    "provider_not_continuable": (
+        "That sub-agent ran on an external provider (Issue #760), which "
+        "executes once and keeps no conversation the hub can continue. "
+        "Delegate the work again instead."
+    ),
     "control_error": "The sub-agent control call failed; see the error field.",
 }
 
@@ -165,6 +170,22 @@ def build_subagent_control_tools(
             return _error("control_error", f"Sub-agent lookup failed: {exc}", child_id)
 
         config = dict(getattr(tool_row, "config", None) or {})
+        # Issue #760 — an external provider executes once and keeps no
+        # conversation the hub can continue, so a child that ran there is
+        # refused instead of silently re-running on the in-process provider.
+        from ..agents.subagent_providers import PROVIDER_HUB, normalise_provider
+
+        run_provider = normalise_provider(
+            getattr(row, "provider", None) or config.get("provider")
+        )
+        if run_provider != PROVIDER_HUB:
+            return _error(
+                "provider_not_continuable",
+                f"Sub-agent '{child_id}' ran on the '{run_provider}' provider, "
+                "which executes once and cannot be continued. Delegate the "
+                "work again instead.",
+                child_id,
+            )
         grant = workspace_gate.resolve_child_grant_for_context(
             config.get("workspace_grant") or workspace_gate.DEFAULT_SUBAGENT_GRANT
         )

@@ -54,6 +54,8 @@ export interface SubagentPayload {
   prompt?: string;
   model_role?: string;
   model_name?: string;
+  /** Issue #760 — the child provider that ran this child ("hub" default). */
+  provider?: string;
   tools?: string[];
   omitted?: string[];
   depth?: number;

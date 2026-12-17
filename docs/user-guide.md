@@ -255,7 +255,7 @@ A subagent is **continuable**: the assistant can send it a follow-up message lat
 
 A subagent may also run in parallel with its siblings (the assistant can ask several at once) and may be required to return a machine-readable answer instead of prose — your administrator configures that on the persona; you see the same subagent fold in **Process Steps**.
 
-Some subagents run on another platform's agent instead of inside PH Agent Hub (your administrator configures that as the `a2a` child provider). The fold in **Process Steps** looks the same, but that agent brings its own tools, model and permissions, so it does not get your workspace access or your conversation history, and it cannot be told to return a fixed JSON shape. Its run is recorded in the audit log.
+Some subagents run on another platform's agent instead of inside PH Agent Hub (your administrator configures that as the `a2a` child provider). The fold in **Process Steps** looks the same — its header says `via a2a` — but that agent brings its own tools, model and permissions, so it does not get your workspace access or your conversation history, and it cannot be told to return a fixed JSON shape. Its run is recorded in the audit log.
 
 ### 6.3 Always-On Tools
 

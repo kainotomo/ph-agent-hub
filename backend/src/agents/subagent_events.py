@@ -35,6 +35,8 @@ def _new_record(cid: str) -> dict:
         "prompt": "",
         "model_role": "",
         "model_name": "",
+        # Issue #760 — which backend ran this child ("hub" = in-process).
+        "provider": "hub",
         "tools": [],
         "omitted": [],
         "depth": 0,
@@ -105,6 +107,7 @@ def accumulate_subagent_event(event_dict: dict, state: dict) -> bool:
         record["prompt"] = payload.get("prompt", "")
         record["model_role"] = payload.get("model_role", "")
         record["model_name"] = payload.get("model_name", "")
+        record["provider"] = str(payload.get("provider") or "hub")
         record["tools"] = list(payload.get("tools") or [])
         record["omitted"] = list(payload.get("omitted") or [])
         record["depth"] = int(payload.get("depth") or 0)
@@ -202,6 +205,8 @@ def _payload(state: dict, record: dict, seen: set[str]) -> dict:
         "prompt": _clip(record["prompt"], MAX_PROMPT_CHARS),
         "model_role": record["model_role"],
         "model_name": record["model_name"],
+        # Issue #760 — the child provider the fold recorded ("hub" default).
+        "provider": record.get("provider", "hub"),
         "tools": list(record["tools"]),
         "omitted": list(record["omitted"]),
         "depth": record["depth"],

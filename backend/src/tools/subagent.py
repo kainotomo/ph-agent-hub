@@ -1307,6 +1307,7 @@ async def _run_child(
             "prompt": task,
             "model_role": role,
             "model_name": getattr(model, "name", "") or "",
+            "provider": str(getattr(child, "provider", "hub") or "hub"),
             "tools": [getattr(t, "name", "") for t in child_pool],
             "omitted": list(omitted),
             "history_messages": history_messages,

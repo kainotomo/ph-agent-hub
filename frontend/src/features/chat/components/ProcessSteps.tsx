@@ -459,6 +459,8 @@ function SubagentRow({
     duration,
     tokens > 0 ? `${tokens} tok` : null,
     typeof sub.depth === "number" && sub.depth > 0 ? `depth ${sub.depth}` : null,
+    // Issue #760 — a child that ran on an external provider says so.
+    sub.provider && sub.provider !== "hub" ? `via ${sub.provider}` : null,
   ].filter(Boolean) as string[];
 
   return (

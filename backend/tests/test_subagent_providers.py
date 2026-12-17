@@ -426,3 +426,94 @@ async def test_hub_persona_still_uses_the_in_process_child(delegate_env, monkeyp
 
     assert called == ["Use the hub child."]
     assert answer.startswith("hub answer")
+
+
+# ---------------------------------------------------------------------------
+# 5. Observability of the provider (events fold, audit row)
+# ---------------------------------------------------------------------------
+
+
+def _ev(event_name: str, **payload):
+    return {"event": event_name, "data": json.dumps(payload)}
+
+
+def test_event_fold_keeps_the_child_provider():
+    from src.agents.subagent_events import accumulate_subagent_event, new_state
+
+    state = new_state()
+    assert accumulate_subagent_event(
+        _ev(
+            "subagent_start",
+            parent_call_id="call-1",
+            provider="a2a",
+            name="Remote",
+            tool_name="delegate_to_remote",
+            prompt="do it",
+        ),
+        state,
+    )
+    payload = state["subagents"]["call-1"]
+    assert payload["provider"] == "a2a"
+
+    # a start event without the field keeps the hub default
+    state2 = new_state()
+    accumulate_subagent_event(
+        _ev("subagent_start", parent_call_id="call-2", name="Hub"), state2
+    )
+    assert state2["subagents"]["call-2"]["provider"] == "hub"
+
+
+async def test_external_run_audit_payload_names_the_provider(monkeypatch):
+    import src.services.audit_service as audit_mod
+    from src.agents import subagent_providers as providers_mod
+
+    captured: dict = {}
+
+    class _Ctx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+    async def _actor(db, user_id):
+        return SimpleNamespace(id="user-1", tenant_id="tenant-1")
+
+    async def _write(db, **kwargs):
+        captured.update(kwargs)
+        return object()
+
+    import src.db.base as db_base
+
+    monkeypatch.setattr(db_base, "AsyncSessionLocal", lambda *a, **k: _Ctx())
+    monkeypatch.setattr(audit_mod, "resolve_audit_actor", _actor)
+    monkeypatch.setattr(audit_mod, "write_audit_log", _write)
+
+    request = ChildRequest(
+        task="do it",
+        config={},
+        child=SimpleNamespace(
+            persona_name="Remote", child_id="child-a"
+        ),
+        session_id=SESSION_ID,
+        tenant_id="tenant-1",
+        session_data={"user_id": "user-1"},
+        parent_call_id="call-9",
+    )
+    await providers_mod._audit_external_run(
+        request,
+        provider=PROVIDER_A2A,
+        target_id="server-1",
+        payload={"skill_id": "s1", "duration_ms": 12, "ok": True},
+    )
+
+    assert captured["action"] == "subagent.external_run"
+    assert captured["target_type"] == "subagent_provider"
+    assert captured["target_id"] == "server-1"
+    body = captured["payload"]
+    assert body["provider"] == PROVIDER_A2A
+    assert body["session_id"] == SESSION_ID
+    assert body["parent_call_id"] == "call-9"
+    assert body["persona"] == "Remote"
+    assert body["child_id"] == "child-a"
+    assert body["skill_id"] == "s1"

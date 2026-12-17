@@ -37,7 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   duration, ok).  `structured_output.provider_supports_structured_output`
   now reads the registry instead of a hardcoded set, and `tool_service`
   validates `provider` (known name, `a2a` requires `a2a_server_id` and
-  `skill_id`, no capability the provider lacks).
+  `skill_id`, no capability the provider lacks).  `subagent_start` now
+  carries `provider`, the folded transcript (`subagent_events.py`) keeps it,
+  and `ProcessSteps.tsx` shows `via <provider>` on the sub-agent header for a
+  child that ran on an external provider (nothing for the in-process `hub`).
+  An external child executes once: `send_to_subagent` refuses a child that
+  ran on a provider other than `hub` with `provider_not_continuable`, and
+  `describe_run` (so `list_subagents`) carries the `provider` of every child.
 
 - **Sub-agent parallel fan-out bound and structured child output (Issue #759)** —
   two additions to the delegate call contract.  **Fan-out:** new

@@ -2,18 +2,42 @@
 
 import json
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, event, select, text
 
 from src.core.exceptions import ConflictError
+from src.db.base import AsyncSessionLocal, async_engine
 from src.db.orm.chat_run_approvals import ChatRunApproval
 from src.db.orm.workspace_connections import WorkspaceConnection
 from src.services import workspace_approvals
 
 pytestmark = [pytest.mark.integration]
+
+_IS_MYSQL = async_engine.dialect.name == "mysql"
+
+
+@contextmanager
+def _capture_sql():
+    """Collect every statement sent to the database inside the block."""
+
+    statements: list[str] = []
+
+    def _listener(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(async_engine.sync_engine, "before_cursor_execute", _listener)
+    try:
+        yield statements
+    finally:
+        event.remove(async_engine.sync_engine, "before_cursor_execute", _listener)
+
+
+def _locks_a_range(statements: list[str]) -> bool:
+    return any("FOR UPDATE" in s.upper() for s in statements)
 
 
 async def _connection(db_session, tenant, user) -> WorkspaceConnection:
@@ -278,3 +302,132 @@ async def test_deny_write_audits_workspace_write(
     assert kwargs["path"] == "src/a.py"
     assert kwargs["before_sha256"] == "d" * 64
     assert kwargs["approval_id"] == approval.id
+
+
+# ---------------------------------------------------------------------------
+# Issue #755 — a no-match FOR UPDATE must not leave InnoDB gap locks behind
+# ---------------------------------------------------------------------------
+
+
+async def test_cancel_pending_no_match_takes_no_range_lock(
+    db_session, test_tenant, test_user
+):
+    with _capture_sql() as statements:
+        count = await workspace_approvals.cancel_pending(
+            db_session,
+            actor_user_id=test_user.id,
+            tenant_id=test_tenant.id,
+            session_id=str(uuid.uuid4()),
+            reason="superseded_by_new_message",
+        )
+    assert count == 0
+    assert not _locks_a_range(statements), statements
+
+
+async def test_cancel_pending_no_match_ends_the_transaction():
+    session = AsyncSessionLocal()
+    try:
+        count = await workspace_approvals.cancel_pending(
+            session,
+            actor_user_id=str(uuid.uuid4()),
+            tenant_id=str(uuid.uuid4()),
+            session_id=str(uuid.uuid4()),
+            reason="superseded_by_new_message",
+        )
+        assert count == 0
+        assert session.in_transaction() is False
+    finally:
+        await session.close()
+
+
+async def test_expire_stale_nothing_expired_takes_no_lock(
+    db_session, test_tenant, test_user, test_session
+):
+    connection = await _connection(db_session, test_tenant, test_user)
+    # One open request that is not due yet: the sweep must not lock the table.
+    await _pending(db_session, test_tenant, test_user, test_session, connection)
+    with _capture_sql() as statements:
+        count = await workspace_approvals.expire_stale(db_session)
+    assert count == 0
+    assert not _locks_a_range(statements), statements
+
+
+async def test_expire_stale_nothing_expired_ends_the_transaction():
+    session = AsyncSessionLocal()
+    try:
+        count = await workspace_approvals.expire_stale(session)
+        assert count == 0
+        assert session.in_transaction() is False
+    finally:
+        await session.close()
+
+
+@pytest.mark.skipif(
+    not _IS_MYSQL, reason="InnoDB gap locks only exist on MySQL/MariaDB"
+)
+async def test_create_pending_succeeds_while_cancelled_holder_stays_open():
+    """Issue #755 regression: the gate's INSERT must not block.
+
+    Mirrors ``POST /chat/session/{id}/message``: one session runs a no-match
+    ``cancel_pending()`` and stays open for the whole SSE stream while the
+    workspace gate inserts its approval row on a second connection.  With the
+    gap lock in place the INSERT fails with 1205 after
+    ``innodb_lock_wait_timeout``; it is lowered here so a regression fails in
+    ~2 s instead of 50 s.
+    """
+
+    session_id = str(uuid.uuid4())
+    tenant_id = str(uuid.uuid4())
+    created_id: str | None = None
+    holder = AsyncSessionLocal()
+    try:
+        count = await workspace_approvals.cancel_pending(
+            holder,
+            actor_user_id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            session_id=session_id,
+            reason="superseded_by_new_message",
+        )
+        assert count == 0
+        assert holder.in_transaction() is False
+
+        async with AsyncSessionLocal() as writer:
+            await writer.execute(text("SET SESSION innodb_lock_wait_timeout = 2"))
+            approval = await workspace_approvals.create_pending(
+                writer,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                run_id=str(uuid.uuid4()),
+                user_id=str(uuid.uuid4()),
+                connection={
+                    "id": str(uuid.uuid4()),
+                    "name": "Dev box",
+                    "host": "dev.example.com",
+                    "root_path": "/srv/app",
+                },
+                tool_name="workspace_exec",
+                remote_tool="exec",
+                tool_call_id=str(uuid.uuid4()),
+                arguments={
+                    "command": "rm -f build",
+                    "cwd": "",
+                    "env": {},
+                    "timeout_seconds": 0,
+                },
+                command="rm -f build",
+                cwd=None,
+                command_hash="a" * 64,
+                policy=[{"rule": "rm", "match": "rm"}],
+                env_keys=[],
+                context_excerpt="clean the build",
+            )
+            created_id = approval.id
+            assert approval.status == "pending"
+    finally:
+        await holder.close()
+        if created_id:
+            async with AsyncSessionLocal() as cleanup:
+                await cleanup.execute(
+                    delete(ChatRunApproval).where(ChatRunApproval.id == created_id)
+                )
+                await cleanup.commit()

@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Workspace approval gap lock (Issue #755)** — `workspace_approvals.cancel_pending()`
+  and `expire_stale()` no longer leave InnoDB gap locks behind when the
+  `SELECT … FOR UPDATE` matches nothing.  The candidate probe is lock-free, only
+  the matching rows are locked (re-selected with `populate_existing=True`), and
+  an empty lock result ends the transaction; `mark_consumed()` / `mark_failed()`
+  release the same way on a missing request.  `delete_credential()` now cancels
+  pending approvals *before* staging the credential delete, so the commit that
+  ends an empty probe can never persist a half-finished deletion.  An
+  approval-gated `workspace_exec` (parent or delegated child) persists its row
+  and completes in seconds instead of failing with `1205 Lock wait timeout`
+  after ~100 s.
+
 ## [4.5.0] — 2026-12-17
 
 ### Added

@@ -422,6 +422,20 @@ async def deny(
     return approval
 
 
+async def _end_lock_probe(db: AsyncSession) -> None:
+    """End the caller's transaction after a lock probe matched nothing.
+
+    Issue #755 — a ``SELECT ... FOR UPDATE`` that matches no row leaves InnoDB
+    gap locks on the table until the transaction ends.  The caller is often a
+    request session held open for a whole SSE stream, which made the workspace
+    gate's ``INSERT`` (separate session) wait ``innodb_lock_wait_timeout`` and
+    fail with 1205.  Committing drops those locks immediately.
+    """
+
+    if db.in_transaction():
+        await db.commit()
+
+
 async def cancel_pending(
     db: AsyncSession,
     *,
@@ -436,20 +450,44 @@ async def cancel_pending(
 
     Used when the user cancels a paused run, sends a new message, or disables/
     deletes a connection or key.  Returns the number cancelled.
+
+    Issue #755 — the candidate probe runs **without** ``FOR UPDATE`` and only
+    the matching rows are locked.  A no-match ``SELECT ... FOR UPDATE`` still
+    leaves InnoDB gap locks on ``chat_run_approvals`` until the transaction
+    ends, and the caller is typically the request session, which stays open
+    for the whole SSE stream: the workspace gate's own ``INSERT`` from a
+    separate session then blocked for ``innodb_lock_wait_timeout`` and failed
+    with 1205.  This function may therefore commit the caller's transaction
+    when the probe (or the locked re-select) matched nothing.
     """
 
-    stmt = select(ChatRunApproval).where(ChatRunApproval.status == STATUS_PENDING)
+    conditions = [ChatRunApproval.status == STATUS_PENDING]
     if session_id is not None:
-        stmt = stmt.where(ChatRunApproval.session_id == session_id)
+        conditions.append(ChatRunApproval.session_id == session_id)
     if connection_id is not None:
-        stmt = stmt.where(ChatRunApproval.connection_id == connection_id)
+        conditions.append(ChatRunApproval.connection_id == connection_id)
     if user_id is not None:
-        stmt = stmt.where(ChatRunApproval.user_id == user_id)
+        conditions.append(ChatRunApproval.user_id == user_id)
     if tenant_id is not None:
-        stmt = stmt.where(ChatRunApproval.tenant_id == tenant_id)
-    result = await db.execute(stmt.with_for_update())
+        conditions.append(ChatRunApproval.tenant_id == tenant_id)
+
+    probe = await db.execute(select(ChatRunApproval.id).where(*conditions))
+    candidate_ids = list(probe.scalars().all())
+    if not candidate_ids:
+        await _end_lock_probe(db)
+        return 0
+
+    result = await db.execute(
+        select(ChatRunApproval)
+        .where(*conditions, ChatRunApproval.id.in_(candidate_ids))
+        .with_for_update()
+        # The probe loaded these rows into the identity map; refresh them so a
+        # concurrently decided row is seen as it is now.
+        .execution_options(populate_existing=True)
+    )
     approvals = list(result.scalars().all())
     if not approvals:
+        await _end_lock_probe(db)
         return 0
 
     now = _now()
@@ -477,29 +515,50 @@ async def cancel_pending(
     return len(approvals)
 
 
+def _should_expire(approval: ChatRunApproval, now: datetime) -> bool:
+    if approval.status == STATUS_PENDING:
+        expires = _aware(approval.expires_at)
+        return not (expires is None or expires > now)
+    if approval.status == STATUS_APPROVED:
+        token_expires = _aware(approval.token_expires_at)
+        if approval.consumed_at is not None:
+            return False
+        return not (token_expires is None or token_expires > now)
+    return False  # pragma: no cover - defensive
+
+
 async def expire_stale(db: AsyncSession) -> int:
-    """Expire pending requests and unused approved tokens; audit each."""
+    """Expire pending requests and unused approved tokens; audit each.
+
+    Issue #755 — the probe is lock-free; only the rows that actually expire
+    are locked, so an empty sweep leaves no InnoDB gap lock behind.
+    """
 
     now = _now()
     result = await db.execute(
-        select(ChatRunApproval)
-        .where(ChatRunApproval.status.in_(_OPEN_STATUSES))
-        .with_for_update()
+        select(ChatRunApproval).where(ChatRunApproval.status.in_(_OPEN_STATUSES))
     )
-    rows = list(result.scalars().all())
+    expiring_ids = [
+        approval.id
+        for approval in result.scalars().all()
+        if _should_expire(approval, now)
+    ]
+    if not expiring_ids:
+        await _end_lock_probe(db)
+        return 0
+
+    locked = await db.execute(
+        select(ChatRunApproval)
+        .where(
+            ChatRunApproval.id.in_(expiring_ids),
+            ChatRunApproval.status.in_(_OPEN_STATUSES),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     expired: list[ChatRunApproval] = []
-    for approval in rows:
-        if approval.status == STATUS_PENDING:
-            expires = _aware(approval.expires_at)
-            if expires is None or expires > now:
-                continue
-        elif approval.status == STATUS_APPROVED:
-            token_expires = _aware(approval.token_expires_at)
-            if approval.consumed_at is not None:
-                continue
-            if token_expires is None or token_expires > now:
-                continue
-        else:  # pragma: no cover - defensive
+    for approval in locked.scalars().all():
+        if not _should_expire(approval, now):
             continue
         approval.status = STATUS_EXPIRED
         approval.error_code = "approval_expired"
@@ -507,6 +566,7 @@ async def expire_stale(db: AsyncSession) -> int:
         expired.append(approval)
 
     if not expired:
+        await _end_lock_probe(db)
         return 0
     await db.commit()
 
@@ -542,6 +602,7 @@ async def mark_consumed(
 ) -> None:
     approval = await _lock_by_request_id(db, request_id)
     if approval is None:
+        await _end_lock_probe(db)
         return
     approval.status = STATUS_CONSUMED
     approval.consumed_at = _now()
@@ -556,6 +617,7 @@ async def mark_failed(
 ) -> None:
     approval = await _lock_by_request_id(db, request_id)
     if approval is None:
+        await _end_lock_probe(db)
         return
     approval.status = STATUS_FAILED
     approval.error_code = str(error_code)[:64]

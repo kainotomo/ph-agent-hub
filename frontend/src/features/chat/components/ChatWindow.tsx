@@ -8,7 +8,7 @@
 
 import React, { useRef, useState, useCallback, useMemo, useEffect } from "react";
 import { Virtuoso, VirtuosoHandle } from "react-virtuoso";
-import { Badge, Button, Drawer, Grid, Input, Select, Slider, Space, Spin, Empty, Alert, Switch, Tag, Typography, Upload, message, notification } from "antd";
+import { Badge, Button, Drawer, Grid, Input, Segmented, Select, Slider, Space, Spin, Empty, Alert, Switch, Tag, Typography, Upload, message, notification } from "antd";
 import {
   SendOutlined,
   StopOutlined,
@@ -302,6 +302,8 @@ export const ChatWindow = React.memo(function ChatWindow({
     temperature?: number;
     sessionData?: Record<string, unknown>;
     autopilot: boolean;
+    /** Issue #762 — the turn was sent in plan mode (read-only answer). */
+    plan?: boolean;
   } | null>(null);
   const [streamingTokens, setStreamingTokens] = useState<{ tokens_in: number; tokens_out: number } | null>(null);
   // Workflow step progress (MAF 1.19.0 multi-step workflows)
@@ -334,12 +336,34 @@ export const ChatWindow = React.memo(function ChatWindow({
 
   // ---- Autopilot mode (Issue #446) ----------------------------------------
   const [isAutopilotMode, setIsAutopilotMode] = useState(false);
+  // ---- Plan mode (Issue #762) ----------------------------------------------
+  // One read-only answer: the backend strips the write-capable tools for that
+  // run and injects the plan guidance.  Request-scoped, never stored on the
+  // session, and mutually exclusive with Goal (autopilot).
+  const [isPlanMode, setIsPlanMode] = useState(false);
+  // The last plan answer, kept so the user can promote it to a Goal in one
+  // click ("Use as goal" puts it in the composer and switches mode).
+  const [planReady, setPlanReady] = useState<string | null>(null);
   // ---- Background task mode (Issue #449) -----------------------------------
   const [isBackgroundMode, setIsBackgroundMode] = useState(false);
   const [autopilotState, setAutopilotState] = useState(INITIAL_AUTOPILOT_STATE);
   // Tracks whether the autopilot is in paused state.
   // Set to true in onAutopilotPause, cleared in onAutopilotResume/handleAutopilotResume.
   const autopilotPausedRef = useRef(false);
+
+  /**
+   * Issue #762 — the composer's three modes (Chat | Plan | Goal) are mutually
+   * exclusive.  "Goal" is the autopilot flag that already existed (Issue
+   * #446); "Plan" is the per-message read-only flag.
+   */
+  const setComposerMode = useCallback(
+    (mode: "chat" | "plan" | "goal") => {
+      setIsAutopilotMode(mode === "goal");
+      setIsPlanMode(mode === "plan");
+      if (mode !== "goal") setIsBackgroundMode(false);
+    },
+    [],
+  );
 
   // When the session doesn't exist yet (isPending), we accumulate settings
   // changes locally and submit them as session_data on the first message.
@@ -1111,6 +1135,9 @@ export const ChatWindow = React.memo(function ChatWindow({
     setLocalCrossSessionMemory(crossSessionMemoryEnabled ?? null);
     setAutopilotState(INITIAL_AUTOPILOT_STATE);
     setIsAutopilotMode(false);
+    // Issue #762 — a new conversation starts in Chat mode with no plan ready.
+    setIsPlanMode(false);
+    setPlanReady(null);
     queryClient.invalidateQueries({ queryKey: ["memory"] });
   }, [sessionId, queryClient, resetStream]);
 
@@ -1952,6 +1979,8 @@ export const ChatWindow = React.memo(function ChatWindow({
       temperature: sessionTemperature ?? undefined,
       sessionData,
       autopilot: isAutopilotMode,
+      // Issue #762 — a plan answer is retried as a plan answer.
+      plan: isPlanMode && !isAutopilotMode,
     };
 
     // Prevent the mount-time reconnect effect from firing after
@@ -2027,6 +2056,8 @@ export const ChatWindow = React.memo(function ChatWindow({
       // handle clearing the streaming bubble and scrolling once the persisted
       // row arrives.
       const sendHandlers = buildStreamHandlers('send');
+      // Issue #762 — plan mode is carried on this one request only.
+      setPlanReady(null);
       startStream(
         sessionId,
         content,
@@ -2035,6 +2066,14 @@ export const ChatWindow = React.memo(function ChatWindow({
         sessionData,
         {
           ...sendHandlers,
+          onMessageComplete: (data) => {
+            sendHandlers.onMessageComplete?.(data);
+            // Keep the plan answer so the "Use as goal" bar can hand it to
+            // Goal mode without the user re-typing it.
+            if (isPlanMode && data?.content) {
+              setPlanReady(data.content);
+            }
+          },
           onSessionBusy: () => {
             // Another client owns this conversation (Issue #604/#609).
             dispatchRunState({ type: "busy" });
@@ -2064,9 +2103,13 @@ export const ChatWindow = React.memo(function ChatWindow({
             setStreamingStart(Date.now());
           },
         },
+        // Issue #762 — not autopilot, not background: plan mode only.
+        false,
+        false,
+        isPlanMode,
       );
     }
-  }, [inputValue, streaming, sessionId, startStream, queryClient, pendingFiles, editingMsgId, pendingFlag, folderId, pendModelId, pendTemplateId, pendSkillId, pendAutoRoute, pendAutoSelectTools, pendActiveToolIds, pendToolAccounts, pendWorkspaceId, pendWorkspaceAccess, pendWorkspacePath, thinkingEnabled, reasoningEffort, sessionTemperature, isAutopilotMode, setAutopilotState, beginRun, dispatchRunState, addStreamingSession]);
+  }, [inputValue, streaming, sessionId, startStream, queryClient, pendingFiles, editingMsgId, pendingFlag, folderId, pendModelId, pendTemplateId, pendSkillId, pendAutoRoute, pendAutoSelectTools, pendActiveToolIds, pendToolAccounts, pendWorkspaceId, pendWorkspaceAccess, pendWorkspacePath, thinkingEnabled, reasoningEffort, sessionTemperature, isAutopilotMode, isPlanMode, setAutopilotState, beginRun, dispatchRunState, addStreamingSession]);
 
   /**
    * Issue #609 — retry the last submitted turn after a failed/lost run.
@@ -2131,6 +2174,9 @@ export const ChatWindow = React.memo(function ChatWindow({
         },
       },
       last?.autopilot ?? false,
+      // last?.autopilot is never true together with plan (mutually exclusive).
+      undefined,
+      last?.plan ?? false,
     );
   }, [
     streaming, sessionId, messages, beginRun, dispatchRunState, startStream,
@@ -3476,27 +3522,33 @@ export const ChatWindow = React.memo(function ChatWindow({
         )}
 
         <div style={{ display: "flex", alignItems: "flex-end", gap: 8, width: "100%" }}>
-          {/* Mode toggles stacked vertically — only for normal chat */}
+          {/* Composer mode (Issue #762): Chat | Plan | Goal, plus the
+              background sub-option of Goal (Issue #449) */}
           {!demo && !widget && !editingMsgId && !isTemporary ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              {/* Autopilot mode toggle (Issue #446) */}
-              <Button
+              <Segmented
                 size="small"
-                type={isAutopilotMode ? "primary" : "default"}
-                onClick={() => {
-                  setIsAutopilotMode(!isAutopilotMode);
-                  if (!isAutopilotMode) setIsBackgroundMode(false);
-                }}
-                title={isAutopilotMode ? "Switch to Chat mode" : "Switch to Autopilot mode"}
-                style={{
-                  fontSize: 11,
-                  padding: "0 6px",
-                  height: 22,
-                  lineHeight: "20px",
-                }}
-              >
-                {isAutopilotMode ? "🤖 AP" : "💬"}
-              </Button>
+                value={isPlanMode ? "plan" : isAutopilotMode ? "goal" : "chat"}
+                onChange={(value) =>
+                  setComposerMode(value as "chat" | "plan" | "goal")
+                }
+                options={[
+                  { label: "Chat", value: "chat", title: "Answer normally" },
+                  {
+                    label: "Plan",
+                    value: "plan",
+                    title:
+                      "Plan mode: answer with an implementation plan. Write-capable tools are removed for this answer.",
+                  },
+                  {
+                    label: "Goal",
+                    value: "goal",
+                    title:
+                      "Goal mode: work autonomously toward the objective until it is done",
+                  },
+                ]}
+                style={{ fontSize: 11 }}
+              />
               {/* Background mode toggle (Issue #449) — only when autopilot is active */}
               {isAutopilotMode && (
                 <Button
@@ -3559,6 +3611,8 @@ export const ChatWindow = React.memo(function ChatWindow({
                   ? "Edit message…"
                   : isAutopilotMode
                   ? "Describe your goal… (autopilot)"
+                  : isPlanMode
+                  ? "Describe what to plan… (plan mode, read-only)"
                   : isTemporary
                   ? "Type a message…"
                   : isMobile
@@ -3598,10 +3652,56 @@ export const ChatWindow = React.memo(function ChatWindow({
               onClick={handleSend}
               disabled={!inputValue.trim()}
             >
-              {editingMsgId ? "Edit & Send" : isAutopilotMode ? "Start Autopilot" : "Send"}
+              {editingMsgId
+                ? "Edit & Send"
+                : isAutopilotMode
+                ? "Start Autopilot"
+                : isPlanMode
+                ? "Plan"
+                : "Send"}
             </Button>
           )}
         </div>
+        {/* Issue #762 — the plan → goal handoff.  A finished plan answer can
+            be promoted to the Goal mode objective in one click (the plan is
+            placed in the composer so it can be trimmed before sending). */}
+        {planReady && !streaming && !editingMsgId && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              marginTop: 6,
+              padding: "4px 10px",
+              background: "#f6ffed",
+              border: "1px solid #b7eb8f",
+              borderRadius: 6,
+            }}
+          >
+            <Text type="secondary" style={{ fontSize: 12, flex: 1 }}>
+              Plan ready — hand it to Goal mode to execute it autonomously
+            </Text>
+            <Button
+              size="small"
+              type="primary"
+              icon={<RobotOutlined />}
+              onClick={() => {
+                setInputValue(planReady);
+                setComposerMode("goal");
+                setPlanReady(null);
+              }}
+            >
+              Use as goal
+            </Button>
+            <Button
+              size="small"
+              type="text"
+              icon={<CloseOutlined />}
+              onClick={() => setPlanReady(null)}
+              title="Dismiss"
+            />
+          </div>
+        )}
         {!pendingFlag && !demo && !widget && (
           <SessionUsageToolbar
             sessionId={sessionId}

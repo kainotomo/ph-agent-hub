@@ -124,13 +124,19 @@ def _strip_read_only_write_tools(
     tools: list,
     *,
     skill_title: str = "",
+    reason: str = "",
 ) -> list:
     """Return a copy of *tools* with write-capable tools removed.
 
-    When a goal-based skill carries the ``read_only`` constraint the agent
-    must not modify any data.  This helper removes tools whose ``name``
-    starts with a write prefix, while preserving the read/scheduling tools
-    listed in ``_EXEMPT_TOOLS`` (memory writes are *not* exempt).
+    Two callers need this filter: a goal-based skill carrying the
+    ``read_only`` constraint (Issue #448), and **plan mode** on a single
+    message (Issue #762) — a plan must not touch anything, so the pool is
+    reduced rather than merely instructed.  This helper removes tools whose
+    ``name`` starts with a write prefix, while preserving the
+    read/scheduling tools listed in ``_EXEMPT_TOOLS`` (memory writes are
+    *not* exempt).
+
+    *reason* overrides the log label (plan mode is not a skill).
     """
     before = len(tools)
     filtered = [
@@ -141,12 +147,72 @@ def _strip_read_only_write_tools(
     ]
     removed = before - len(filtered)
     if removed:
+        label = reason or f"goal_based skill '{skill_title}'"
         logger.info(
-            "read_only constraint removed %d write tool(s) "
-            "for goal_based skill '%s'",
-            removed, skill_title,
+            "read_only filter (%s) removed %d write tool(s)",
+            label, removed,
         )
     return filtered
+
+
+#: The only workspace helper tools a plan-mode run may keep (Issue #762).
+#: Everything else in the container can change something: ``exec`` and
+#: ``run_start`` run a shell, ``write_file`` / ``edit_file`` / ``delete_file``
+#: mutate files, ``run_cancel`` kills a run and ``state_reset`` resets the
+#: helper's working directory.  An **allowlist** on purpose — a tool the helper
+#: adds later stays out of plan mode until it is listed here.
+_PLAN_MODE_WORKSPACE_TOOLS = frozenset({
+    "read_file", "search", "git_status", "git_diff", "run_output",
+})
+
+
+def _restrict_workspace_tools_for_plan_mode(tools: list) -> list:
+    """Keep only the read helpers of every workspace MCP container (Issue #762).
+
+    :func:`_strip_read_only_write_tools` matches on the model-visible tool
+    name, but a bound remote workspace reaches the model as **one**
+    ``MCPStdioTool`` container (``workspace_<connection-id>``) whose individual
+    tools are ``workspace_exec``, ``workspace_write_file``, … — none of them
+    starts with a write prefix, and a shell is not a write at all yet can
+    change anything.  Plan mode therefore prunes the container's ``_functions``
+    list in place (the same list ``install_workspace_gate`` edits — the pool is
+    rebuilt per run) down to :data:`_PLAN_MODE_WORKSPACE_TOOLS`.  A container
+    with no function list at all cannot be pruned, so it is dropped: plan mode
+    fails closed.
+    """
+
+    from .workspace_gate import remote_tool_name
+
+    result: list = []
+    for tool in tools:
+        if not getattr(tool, "_phub_workspace_connection_id", None):
+            result.append(tool)
+            continue
+        functions = getattr(tool, "_functions", None)
+        if not isinstance(functions, list):
+            logger.info(
+                "plan mode dropped workspace container %s — its tool list "
+                "cannot be restricted",
+                getattr(tool, "name", "?"),
+            )
+            continue
+        allowed = [
+            fn for fn in functions
+            if remote_tool_name(fn) in _PLAN_MODE_WORKSPACE_TOOLS
+        ]
+        removed = len(functions) - len(allowed)
+        if removed:
+            logger.info(
+                "plan mode removed %d workspace helper tool(s) from %s "
+                "(kept: %s)",
+                removed,
+                getattr(tool, "name", "?"),
+                ", ".join(sorted(remote_tool_name(fn) for fn in allowed)) or "none",
+            )
+        functions[:] = allowed
+        if allowed:
+            result.append(tool)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -196,11 +262,19 @@ async def _resolve_session_config(
     #    building the system prompt, so we can gate memory writes).
     skill = await _resolve_skill(db, session_data)
 
-    read_only = (
-        skill
-        and skill.execution_type == "goal_based"
-        and skill.constraints
-        and "read_only" in skill.constraints
+    # Issue #762 — plan mode is a per-message, request-scoped flag that makes
+    # this one run read-only: a plan must not change anything, so it goes
+    # through the same tool filter as a read_only goal-based skill.
+    plan_mode = bool(session_data.get("_plan_mode"))
+
+    read_only = bool(
+        plan_mode
+        or (
+            skill
+            and skill.execution_type == "goal_based"
+            and skill.constraints
+            and "read_only" in skill.constraints
+        )
     )
 
     # 3. Build system prompt (includes cross-session memory retrieval if enabled)
@@ -322,10 +396,23 @@ async def _resolve_session_config(
 
     # 6. Constraint-aware tool filtering (Goal-Based Skills, Issue #448) --
     # When a goal_based skill has a "read_only" constraint, strip write
-    # tools so the agent cannot modify data.
+    # tools so the agent cannot modify data.  Plan mode (Issue #762) uses
+    # the same strip for a single message.
     if read_only:
         active_tool_callables = _strip_read_only_write_tools(
-            active_tool_callables, skill_title=skill.title or "",
+            active_tool_callables,
+            skill_title=(skill.title or "") if skill is not None else "",
+            reason="plan mode" if plan_mode else "",
+        )
+
+    # 6b. Plan mode inside a remote workspace (Issue #762) -- the workspace
+    # tools live inside one MCP container whose tools no name prefix can
+    # catch, so the container is pruned to the read helpers as well.  Applied
+    # to plan mode only: a `read_only` goal-based skill keeps its shell
+    # (Issue #448 behaviour unchanged).
+    if plan_mode:
+        active_tool_callables = _restrict_workspace_tools_for_plan_mode(
+            active_tool_callables
         )
 
     # Issue #752 — announce the delegated sub-agents that survived the pool
@@ -1756,9 +1843,12 @@ async def run_agent(
     )
 
     # ---- Inject scheduling tools (Issue #297) - always available ----------
-    from ..tools.propose_schedule import propose_schedule
-    from ..tools.confirm_schedule import confirm_schedule
-    _tools = list(_tools) + [propose_schedule, confirm_schedule]
+    # Plan mode (Issue #762) is a read-only answer: ``confirm_schedule``
+    # creates a real scheduled task, so the pair is withheld there.
+    if not session_data.get("_plan_mode"):
+        from ..tools.propose_schedule import propose_schedule
+        from ..tools.confirm_schedule import confirm_schedule
+        _tools = list(_tools) + [propose_schedule, confirm_schedule]
 
     # ---- Inject extra tools (autopilot task_complete, etc.) ----------------
     if extra_tools:
@@ -2243,6 +2333,33 @@ def _seed_invocation_kwargs(
     return function_invocation_kwargs
 
 
+#: System-prompt block injected for a single message sent in **plan mode**
+#: (Issue #762).  The tool pool is filtered to read-only tools for that same
+#: run, so the model is both told what a plan looks like and unable to act on
+#: it.  Kept as one constant so the wording lives in one place.
+PLAN_MODE_GUIDANCE = """## Plan Mode
+
+You are in **plan mode**. The user wants an implementation plan, not an
+execution.  Write-capable tools have been removed from your tool set for this
+answer, so you cannot create, update, delete, send, upload or schedule
+anything — do not try.
+
+1. **Investigate first.** Use the read-only tools you have to establish the
+   current state of the code, data or system the request refers to.  Never
+   describe a file, function, record or endpoint you have not actually read.
+2. **Then answer with the plan**, in this shape:
+   - **Goal** — the objective in one or two sentences.
+   - **Current state** — what exists today, naming the files, endpoints or
+     records that matter (real paths).
+   - **Steps** — numbered and ordered; each step concrete enough to execute
+     without further questions and naming the files it touches.
+   - **Risks and open questions** — what could go wrong, and any decision that
+     needs the user's input before work starts.
+   - **Verification** — the commands or checks that prove the change works.
+3. **Do not do the work.** Do not edit files, run mutating commands, or claim
+   the change is complete.  Delivering the plan is the deliverable."""
+
+
 async def _build_system_prompt(
     db: AsyncSession,
     session_data: dict,
@@ -2608,6 +2725,14 @@ async def _build_system_prompt(
             "email depends on search"
         )
         parts.append(parallel_guidance)
+
+    # ---- Plan Mode (Issue #762) -------------------------------------------
+    # A per-message, request-scoped flag (``session_data["_plan_mode"]``, set
+    # by the chat API).  The tool pool is filtered down to read-only tools by
+    # ``_resolve_session_config`` for the same run; this block tells the model
+    # what to produce instead of doing the work.
+    if session_data.get("_plan_mode"):
+        parts.append(PLAN_MODE_GUIDANCE)
 
     # ---- Goal-Based Skill context (Issue #448) ----------------------------
     # When the session has a goal_based skill selected, inject the goal,
@@ -4980,7 +5105,10 @@ async def run_agent_stream(
             tenant_id=tenant_id,
             is_temporary=bool(is_temporary),
             user_message=user_message,
-            access=_workspace_access,
+            # Issue #762 — a plan-mode run is read-only for anything that asks
+            # the gate (delegated sub-agents resolve their grant against this
+            # level, so a child cannot be handed the shell a plan run lacks).
+            access="read_only" if session_data.get("_plan_mode") else _workspace_access,
             workspace_path=session_data.get("workspace_path"),
         )
         # ---- 1-6. Resolve session config --------------------------------
@@ -5009,9 +5137,12 @@ async def run_agent_stream(
             function_invocation_kwargs, session_data
         )
 
-        from ..tools.propose_schedule import propose_schedule
-        from ..tools.confirm_schedule import confirm_schedule
-        _stream_tools = list(_stream_tools) + [propose_schedule, confirm_schedule]
+        # Plan mode (Issue #762) withholds the scheduling pair: it is a
+        # read-only answer and ``confirm_schedule`` creates a real task.
+        if not session_data.get("_plan_mode"):
+            from ..tools.propose_schedule import propose_schedule
+            from ..tools.confirm_schedule import confirm_schedule
+            _stream_tools = list(_stream_tools) + [propose_schedule, confirm_schedule]
         if extra_tools:
             _stream_tools = list(_stream_tools) + list(extra_tools)
 

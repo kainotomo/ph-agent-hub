@@ -322,6 +322,12 @@ class MessageCreate(BaseModel):
     progress tracking and notification on completion.  Implies
     ``autopilot=True``.  The user can close the browser and come
     back later to see results.  (Issue #449)"""
+    plan: bool = False
+    """When True, runs this one message in **plan mode** (Issue #762): the
+    agent answers with an implementation plan and its write-capable tools are
+    removed for the run, so a plan cannot change anything.  Request-scoped —
+    it is never stored on the session, and it cannot be combined with
+    ``autopilot``/``background``."""
 
 
 # =============================================================================
@@ -2393,6 +2399,15 @@ async def send_message(
         accept = request.headers.get("accept", "")
         is_streaming = "text/event-stream" in accept.lower()
 
+        # ---- Plan mode is one read-only answer, never an autonomous run ----
+        # Issue #762: plan mode must not be combined with autopilot/background
+        # — the plan-mode flag stays on ``data`` for every turn of an autopilot
+        # run, which would silently make each of them read-only.
+        if body.plan and (body.autopilot or body.background):
+            raise ValidationError(
+                "Plan mode cannot be combined with autopilot or a background task"
+            )
+
         # ---- Background task implies autopilot -----------------------------
         if body.background:
             body.autopilot = True
@@ -2416,7 +2431,7 @@ async def send_message(
         _goal_based_goal: str | None = None
         _goal_based_max_turns: int | None = None
         skill_id = data.get("selected_skill_id")
-        if skill_id and not (body.autopilot is False and body.background is False):
+        if skill_id and not body.plan and not (body.autopilot is False and body.background is False):
             try:
                 from ..db.orm.skills import Skill as SkillORM
                 from sqlalchemy import select as _sa_select
@@ -2451,6 +2466,9 @@ async def send_message(
             # Inject per-message temperature override into session_data
             if body.temperature is not None:
                 data["_message_temperature"] = body.temperature
+            # Issue #762 — request-scoped plan mode (one read-only answer).
+            if body.plan:
+                data["_plan_mode"] = True
 
             # ---- Autopilot mode (Issue #446) — streaming path ----------------
             if body.autopilot:
@@ -2485,6 +2503,9 @@ async def send_message(
         # Inject per-message temperature override into session_data
         if body.temperature is not None:
             data["_message_temperature"] = body.temperature
+        # Issue #762 — request-scoped plan mode (one read-only answer).
+        if body.plan:
+            data["_plan_mode"] = True
 
         # ---- Autopilot mode (Issue #446) --------------------------------------
         if body.autopilot:

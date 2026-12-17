@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Delegated sub-agents now get the session's workspace access in full,
+  shell included, and are actually visible to the parent model (Issue #752)**
+  — two changes to sub-agent delegation inside a workspace session.
+  1. `workspace_gate.resolve_child_grant` no longer caps a child at `write`
+     when the session is at `workspace` access: `inherit` resolves to `full`,
+     and an explicit persona `full` is honoured instead of being capped, so a
+     delegated child receives `workspace_exec` / `workspace_run_start` exactly
+     as the chat window does.  The child runs inside the parent's helper, its
+     Landlock root and the same session folder, so the kernel still confines
+     it to what the session user allowed; explicit `off` / `write` on the
+     persona stay the operator's restriction.  A gated child command is
+     resolved through the existing auto-approval path (one
+     `chat_run_approvals` row, policy `delegation_grant`, one audit row).
+  2. The parent model saw a persona only through its delegate tool's
+     description, which fell back to "Delegate a task to the <name>
+     sub-agent." when the row had no description (the live tenant's persona
+     did), while `config.instructions` stayed invisible in the child's system
+     prompt — so a model handling a task its own workspace tools could answer
+     never delegated.  `build_delegate_description` now composes the
+     description from the row description, else the opening line of
+     `config.instructions`, plus one fixed usage sentence ("Give it one
+     complete, self-contained task; it does not see this conversation…"),
+     capped at 400 chars with the usage sentence always preserved; and
+     `_build_delegation_block` appends a short **Delegating a sub-task**
+     section to the system prompt whenever the resolved pool contains a
+     delegate tool, listing the available `delegate_to_*` names with their
+     descriptions and the rule not to delegate a single tool call the session's
+     own tools can answer.  Docs updated: `docs/remote-workspaces.md`,
+     `docs/remote-workspaces-gate.md`, `docs/admin-guide.md`,
+     `docs/user-guide.md`.
+
 ## [4.4.0] — 2026-12-17
 
 ### Added

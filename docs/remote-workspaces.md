@@ -126,9 +126,12 @@ execution, one audit row). Their approval policy is
 pauses: file mutations are refused by the gate with `session_read_only` and a
 shell write is denied at the kernel (Landlock).
 
-A delegated child is capped by its parent session's effective level:
-`read_only` → grant `off`; `workspace` → at most `write`; `ask`/`full` keep
-the persona's grant as configured.
+A delegated child is capped by its parent session's effective level, and only
+that level: `read_only` → grant `off`; `ask` → `off` under `inherit`;
+`workspace` and `full` → the full tool set the session itself has (shell
+included, since Issue #752 — the child runs in the parent's helper and
+Landlock root, so the kernel still confines it to the session folder). An
+explicit persona `off` / `write` stays the operator's restriction.
 
 The helper state key now includes the session id
 (`connection_id:user_id:session_id`), so two sessions of one user no longer

@@ -27,15 +27,18 @@ plane. The gate tests themselves only set it in-process.
 A delegated child runs as a stream inside the parent's run and cannot pause
 (`pauses_allowed=false` on its workspace run context).
 
-**Issue #730 — the grant inherits the session level by default.** The persona's
+**Issue #730 — the grant inherits the session level by default (Issue #752 —
+shell included at `workspace` access).** The persona's
 `workspace_grant` defaults to `inherit` and is resolved to `off`/`write`/`full`
 against the session's effective access (`workspace_gate.resolve_child_grant`)
 *before* the child's tool pool is built: `full` resolves to `full`,
-`workspace` to `write` (shell stays withheld), `ask` and `read_only` to `off`.
-An explicit `off`/`write`/`full` on the persona is still capped by the session.
-The pool filter, the child's capability instructions and the executed grant all
+`workspace` to `full`, `ask` and `read_only` to `off`. An explicit
+`off`/`write`/`full` on the persona is honoured as written. The pool filter,
+the child's capability instructions and the executed grant all
 use that one resolved value, so the child never holds a tool every call of
-which the gate would refuse.
+which the gate would refuse.  The child shares the parent's helper, Landlock
+root and session folder, so a `workspace` session's shell is still confined to
+the session folder — the grant never widens what the kernel allows.
 
 The gate resolves a child's gated call in one of three ways:
 

@@ -328,6 +328,13 @@ async def _resolve_session_config(
             active_tool_callables, skill_title=skill.title or "",
         )
 
+    # Issue #752 — announce the delegated sub-agents that survived the pool
+    # filter, with the rule for using one.  Appended here because the prompt is
+    # built before the tool pool is resolved.
+    delegation_block = _build_delegation_block(active_tool_callables)
+    if delegation_block:
+        system_prompt = f"{system_prompt}\n\n{delegation_block}"
+
     return SessionConfig(
         model=model,
         model_client=model_client,
@@ -2137,6 +2144,46 @@ def _build_workspace_delivery_block(session_data: dict) -> str | None:
         "(often not pushed yet); `no_credentials` or `network_unreachable` means "
         "the hub itself cannot act.",
     ])
+
+
+def _build_delegation_block(tool_callables: list) -> str | None:
+    """Return the delegation guidance, or None when no persona is available.
+
+    Issue #752 — a persona's ``config.instructions`` are the child's system
+    prompt and never enter the parent's context, so without this block the
+    only hint that a hand-off exists is the delegate tool's description.
+    Emitted only when the resolved pool contains a delegate tool, so sessions
+    without sub-agents are unchanged.
+    """
+    delegates = [
+        t for t in (tool_callables or [])
+        if getattr(t, "_delegate_tool", False)
+    ]
+    if not delegates:
+        return None
+    lines = [
+        "## Delegating a sub-task",
+        "",
+        "These sub-agents are available in this session. Each runs in its own "
+        "context with a copy of this session's tools, so a long or "
+        "self-contained piece of work can be handed off instead of filling "
+        "this conversation:",
+        "",
+    ]
+    for tool in delegates:
+        description = " ".join(str(getattr(tool, "description", "") or "").split())
+        if len(description) > 200:
+            description = description[:199].rstrip() + "…"
+        lines.append(f"- `{getattr(tool, 'name', '')}` — {description}")
+    lines += [
+        "",
+        "Call one when the work is a self-contained sub-task that would "
+        "otherwise take many steps or fill this conversation; do not delegate "
+        "a single tool call the tools you already have can answer. Give it "
+        "one complete task: it does not see this conversation, and its result "
+        "comes back to you as text.",
+    ]
+    return "\n".join(lines)
 
 
 def _substitute_session_placeholders(prompt: str, session_data: dict) -> str:

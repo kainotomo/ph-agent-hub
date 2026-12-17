@@ -545,18 +545,18 @@ A `subagent` tool is a persona, not a capability of its own: the parent session'
 
 **Diagnostics.** If a delegate cannot be built for an enabled persona (for example a malformed config on an old row), the run continues and emits a `warning` SSE event with `code = "subagent_delegate_build_failed"` plus the tool id/name; the backend also logs `subagent_delegate_build_failed` at ERROR. Auto-select logs the personas it retained and any excluded by Public/group at INFO.
 
-**Delegated agents and workspace approvals (Issue #706, #730).** A delegated child runs as a stream inside the parent's run: it has no run id, approval row, SSE channel or resume path of its own, so it can never pause for a human approval. What it may do is decided by the persona's `workspace_grant`, the session's access level (`read_only`, `workspace`, `full` or `ask`; chosen per session) and the workspace connection's `review_mode`.
+**Delegated agents and workspace approvals (Issue #706, #730, #752).** A delegated child runs as a stream inside the parent's run: it has no run id, approval row, SSE channel or resume path of its own, so it can never pause for a human approval. What it may do is decided by the persona's `workspace_grant`, the session's access level (`read_only`, `workspace`, `full` or `ask`; chosen per session) and the workspace connection's `review_mode`.
 
 `workspace_grant` is resolved to a concrete `off` / `write` / `full` **before** the child's tool list is built (Issue #730):
 
 | Session access | `inherit` (default) | `off` | `write` | `full` |
 |---|---|---|---|---|
 | `full` | `full` | `off` | `write` | `full` |
-| `workspace` | `write` | `off` | `write` | `write` |
+| `workspace` | `full` | `off` | `write` | `full` |
 | `ask` | `off` | `off` | `write` | `full` |
 | `read_only` | `off` | `off` | `off` | `off` |
 
-The session's level is a ceiling: a child can never exceed it. `inherit` at an `ask` or `read_only` session resolves to read-only, because a child cannot pause for the approval those levels need — so "as the main chat" only reaches the levels the chat window itself runs unattended. An explicit `off` / `write` / `full` on the persona is the operator's restriction and still applies, capped by the session. The resolved value decides the child's tool pool, its instructions and the grant it executes under together, so the child never receives a tool every call of which would be refused.
+The session's level is a ceiling: a child can never exceed it. `inherit` at an `ask` or `read_only` session resolves to read-only, because a child cannot pause for the approval those levels need — so "as the main chat" only reaches the levels the chat window itself runs unattended. Since Issue #752 a `workspace` session is one of those levels in full: the delegated child gets the shell as well, because it runs in the parent's helper, Landlock root and session folder — the kernel still confines it to exactly what the session user allowed. An explicit `off` / `write` / `full` on the persona is the operator's restriction and applies as written. The resolved value decides the child's tool pool, its instructions and the grant it executes under together, so the child never receives a tool every call of which would be refused.
 
 | Resolved grant | Approval-gated workspace tools the child receives | Effect |
 |---|---|---|

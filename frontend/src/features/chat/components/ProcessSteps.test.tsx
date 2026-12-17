@@ -491,6 +491,45 @@ describe("ProcessSteps subagent rendering", () => {
     expect(screen.queryByTestId("subagent-row")).not.toBeInTheDocument();
     expect(screen.getByTestId("step-row-tool_result")).toBeInTheDocument();
   });
+
+  it("renders a nested subagent inside the child that delegated it (Issue #757)", async () => {
+    const user = userEvent.setup();
+    renderProcessSteps({
+      steps: [
+        subagentStep({
+          steps: [
+            {
+              type: "function_call",
+              name: "delegate_to_coder",
+              id: "inner-call",
+            },
+            {
+              type: "function_result",
+              name: "delegate_to_coder",
+              id: "inner-call",
+              output: "coded",
+              subagent: {
+                name: "Coder",
+                status: "complete",
+                depth: 1,
+                steps: [],
+              },
+            },
+          ],
+        }),
+      ],
+    });
+    await user.click(screen.getByRole("button"));
+
+    let rows = screen.getAllByTestId("subagent-row");
+    expect(rows).toHaveLength(1);
+    await user.click(within(rows[0]).getByTestId("subagent-header"));
+
+    rows = screen.getAllByTestId("subagent-row");
+    expect(rows).toHaveLength(2);
+    expect(rows[1].textContent).toContain("Coder");
+    expect(rows[1].textContent).toContain("depth 1");
+  });
 });
 
 // ---------------------------------------------------------------------------

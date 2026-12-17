@@ -576,6 +576,18 @@ function SubagentRow({
           ) : (
             rows.map((row, i) => {
               if (row.type === "step") {
+                // Issue #757 — a child that delegated further carries its
+                // own children as nested subagent payloads on its delegate
+                // steps; render them as nested folds too.
+                if (row.step.kind === "tool_result" && row.step.subagent) {
+                  return (
+                    <SubagentRow
+                      key={row.step.key}
+                      step={row.step}
+                      sessionId={sessionId}
+                    />
+                  );
+                }
                 return (
                   <StepRow
                     key={row.step.key}
@@ -589,15 +601,23 @@ function SubagentRow({
               const batch = row as ProcessRowBatch;
               return (
                 <div key={`subagent-batch-${i}`}>
-                  {batch.steps.map((s) => (
-                    <StepRow
-                      key={s.key}
-                      step={s}
-                      sessionId={sessionId}
-                      messageId=""
-                      nested
-                    />
-                  ))}
+                  {batch.steps.map((s) =>
+                    s.kind === "tool_result" && s.subagent ? (
+                      <SubagentRow
+                        key={s.key}
+                        step={s}
+                        sessionId={sessionId}
+                      />
+                    ) : (
+                      <StepRow
+                        key={s.key}
+                        step={s}
+                        sessionId={sessionId}
+                        messageId=""
+                        nested
+                      />
+                    ),
+                  )}
                 </div>
               );
             })

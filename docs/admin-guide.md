@@ -409,7 +409,7 @@ Tools extend agent capabilities — they can call external APIs, query ERPNext i
 | **sql_query** | Enterprise | Read-only SQL against tenant-configured DB (PostgreSQL, MySQL, MariaDB) | `connection_string`, `row_limit` |
 | **stock_data** | Financial | Stock quotes, historical prices, financials, analyst ratings (yfinance) | None |
 | **stock_screener** | Financial | Stock screening by custom criteria — region, sector, P/E, dividend yield, etc. (yfinance EquityQuery) | None |
-| **subagent** | Agents | Delegated sub-agent persona — the parent agent hands a focused task to a child that runs in its own context. One level of nesting only. | `instructions` (required), `model_role` (required: `@reasoning`, `@general` or `@fast`), `tool_deny`, `temperature`, `timeout_s` |
+| **subagent** | Agents | Delegated sub-agent persona — the parent agent hands a focused task to a child that runs in its own context. One level of nesting by default; `max_depth` + `SUBAGENT_MAX_DEPTH` allow a deeper delegation tree (Issue #757). | `instructions` (required), `model_role` (required: `@reasoning`, `@general` or `@fast`), `tool_deny`, `temperature`, `timeout_s`, `max_depth` |
 | **tasks** | Productivity | Create, update, and list tasks via Google Tasks or Microsoft To Do. Requires per-user OAuth. Users connect via Account Settings. | None |
 | **weather** | Utility | Weather via wttr.in | None |
 | **web_search** | Web | SearXNG-backed web search | `searxng_url` |
@@ -519,7 +519,9 @@ local TF-IDF-like hashing (256‑dim).
 
 ### 7.4 Subagents (delegated agents)
 
-A `subagent` tool is a persona, not a capability of its own: the parent session's agent calls `delegate_to_<slug>` and the child runs with a copy of the parent session's already-resolved tool set. Delegated tools are removed from that copy (nesting is exactly one level), `tool_deny` subtracts further, and approval-gated tools are withheld unless the persona's `workspace_grant` covers them. A persona can therefore never grant a capability the parent session did not already have; a grant only decides whether the child may execute the approval-gated workspace tools it already inherits (see below). Since Issue #730 the grant defaults to `inherit` — the session's own access level, capped by it — so a persona needs no grant to behave like the main chat window.
+A `subagent` tool is a persona, not a capability of its own: the parent session's agent calls `delegate_to_<slug>` and the child runs with a copy of the parent session's already-resolved tool set. Delegated tools are removed from that copy, `tool_deny` subtracts further, and approval-gated tools are withheld unless the persona's `workspace_grant` covers them. A persona can therefore never grant a capability the parent session did not already have; a grant only decides whether the child may execute the approval-gated workspace tools it already inherits (see below). Since Issue #730 the grant defaults to `inherit` — the session's own access level, capped by it — so a persona needs no grant to behave like the main chat window.
+
+Nesting is **one level by default**: a child never receives a delegate tool, so it cannot delegate further. Since Issue #757 the ceiling is `SUBAGENT_MAX_DEPTH` (default `1`) and a persona may lower it with `max_depth`; at a ceiling of 2 or more a child below the ceiling is offered delegate tools for the *sibling* personas only — never its own persona, never an ancestor in the chain (see "Delegation trees" below).
 
 **Configuration**
 
@@ -532,6 +534,7 @@ A `subagent` tool is a persona, not a capability of its own: the parent session'
 | `timeout_s` | no | Child run timeout in seconds; falls back to `SUBAGENT_TIMEOUT`. |
 | `workspace_grant` | no | `inherit` (default), `off`, `write` or `full`: which approval-gated workspace tools the child may execute without pausing. `inherit` runs the child at the session's own access level (capped by it), `off` leaves it read-only, `write` limits it to file edits, `full` lets it write and run shell commands; see "Delegated agents and workspace approvals" below. |
 | `max_steps` | no | Tool-round cap for the child (1–500); falls back to `SUBAGENT_MAX_STEPS`. |
+| `max_depth` | no | Depth ceiling for this persona's subtree (1–10; Issue #757). Capped by the global `SUBAGENT_MAX_DEPTH` — a persona can tighten it, never widen it. Absent means the global ceiling; `1` keeps today's one-level behaviour. |
 | **Approval required** (top-level) | no | When ON, the `delegate_to_*` call itself requires approval. |
 
 **Activation chain — from Create to a delegated read**
@@ -544,6 +547,26 @@ A `subagent` tool is a persona, not a capability of its own: the parent session'
 6. The model sees `delegate_to_<slug>` (the slug comes from the tool name) and can hand it a `task`.
 
 **Diagnostics.** If a delegate cannot be built for an enabled persona (for example a malformed config on an old row), the run continues and emits a `warning` SSE event with `code = "subagent_delegate_build_failed"` plus the tool id/name; the backend also logs `subagent_delegate_build_failed` at ERROR. Auto-select logs the personas it retained and any excluded by Public/group at INFO.
+
+**Delegation trees (Issue #757).** Depth is the number of delegation hops from the root turn: the chat agent is depth 0, a direct child depth 1, its child depth 2, and so on. Two settings bound it:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SUBAGENT_MAX_DEPTH` | `1` | Global ceiling on hops. `1` reproduces the pre-#757 behaviour (a child cannot delegate); `0` disables delegation entirely. |
+| persona `max_depth` | absent | Optional per-persona tightening of the global ceiling (`min(persona, global)` at run time). |
+| `SUBAGENT_MAX_CHILD_RUNS` | `8` | Cap on child runs one turn's tree may start, counted across every depth (`0` = no cap). |
+| `SUBAGENT_TREE_MAX_INPUT_TOKENS` | `0` | Optional tree-wide input-token budget (`0` = unlimited). Child usage is reported when a child stream ends, so the budget refuses the *next* delegation rather than cutting off a running one. |
+
+What the tree guarantees:
+
+- **No cycles.** A child is never offered the delegate tool of its own persona or of any ancestor in the chain; the persona tool-row ids travel with the run as the child's ancestry.
+- **One shared budget.** Nesting × fan-out is multiplicative, so the whole tree counts against one `TreeBudget` shared by reference from the root run — every child, at every depth, spends from it.
+- **One shared deadline.** A nested child's timeout is clamped to what is left of its parent's, so a grandchild can never outlive the root turn.
+- **Same access rules at every depth.** `workspace_grant` resolution is unchanged and idempotent, so a grandchild can never be wider than its parent: a `read_only` session, an `ask` session's `inherit`, or a plan-mode run all resolve to `off` at depth 2 just as at depth 1.
+- **Named refusals.** A refusal before the child starts returns a structured error with `reason` = `depth_limit` (ceiling reached), `delegation_cycle` (persona already in the chain) or `tree_budget` (child-run or token budget spent), plus `guidance` telling the parent what to do.
+- **Events.** Every `subagent_*` SSE event carries `child_id`, `parent_child_id` and `depth` (display depth: a direct child is `0`, a grandchild `1`). The transcript fold nests a grandchild's record into its parent child's delegate step, and **Process Steps** renders the nested fold.
+
+Raise both the global ceiling and the persona's `max_depth` to let a delegation tree go deeper: for example `SUBAGENT_MAX_DEPTH=2` with `max_depth: 2` on the delegating persona. Remember that every child bills the parent turn and that a `workspace`/`full` session hands the whole session-verified workspace access to the whole tree.
 
 **Delegated agents and workspace approvals (Issue #706, #730, #752).** A delegated child runs as a stream inside the parent's run: it has no run id, approval row, SSE channel or resume path of its own, so it can never pause for a human approval. What it may do is decided by the persona's `workspace_grant`, the session's access level (`read_only`, `workspace`, `full` or `ask`; chosen per session) and the workspace connection's `review_mode`.
 

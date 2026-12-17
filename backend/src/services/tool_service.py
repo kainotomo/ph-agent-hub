@@ -14,6 +14,10 @@ from ..db.orm.skills import SkillAllowedTool
 from ..db.orm.sessions import SessionActiveTool
 from ..db.orm.user_tool_preferences import UserToolPreference
 
+#: Issue #757 — sanity bound for a subagent persona's ``max_depth``.  The
+#: effective ceiling is always ``min(persona, SUBAGENT_MAX_DEPTH)``.
+_SUBAGENT_MAX_DEPTH_LIMIT = 10
+
 VALID_TOOL_TYPES = {
     "erpnext", "membrane", "custom", "datetime", "web_search",
     "fetch_url", "weather", "calculator", "wikipedia", "rss_feed",
@@ -235,6 +239,20 @@ def _validate_subagent_config(config: dict | None) -> None:
         ):
             raise ValidationError(
                 f"Subagent 'max_steps' must be an integer between 1 and {ceiling}."
+            )
+
+    max_depth = config.get("max_depth")
+    if max_depth is not None:
+        # Issue #757 — a persona's own depth ceiling; the global
+        # SUBAGENT_MAX_DEPTH stays the hard ceiling at run time.
+        if (
+            isinstance(max_depth, bool)
+            or not isinstance(max_depth, int)
+            or not 1 <= max_depth <= _SUBAGENT_MAX_DEPTH_LIMIT
+        ):
+            raise ValidationError(
+                "Subagent 'max_depth' must be an integer between 1 and "
+                f"{_SUBAGENT_MAX_DEPTH_LIMIT}."
             )
 
     include_session_context = config.get("include_session_context")

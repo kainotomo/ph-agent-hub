@@ -445,4 +445,17 @@ describe("buildSubagentSteps", () => {
     expect((rows[0] as ProcessRowBatch).type).toBe("toolBatch");
     expect((rows[0] as ProcessRowBatch).steps).toHaveLength(2);
   });
+
+  it("keeps a nested child record on the delegate result (Issue #757)", () => {
+    const steps = buildSubagentSteps([
+      {
+        type: "function_result",
+        name: "delegate_to_coder",
+        output: "coded",
+        subagent: { name: "Coder", status: "complete", depth: 1 },
+      },
+    ]);
+
+    expect(steps[0].subagent).toMatchObject({ name: "Coder", depth: 1 });
+  });
 });

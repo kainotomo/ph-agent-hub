@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Sub-agent delegation trees: depth, ancestry and a tree-wide budget
+  (Issue #757)** — nesting is no longer hard-capped at one level.  A new pure
+  module `agents/child_run.py` defines the **`ChildRun`** identity record
+  (child id, parent call id, parent child id, depth, persona ancestry,
+  provider, subtree ceiling) and one **`TreeBudget`** shared *by reference*
+  down the tree, so nesting × fan-out counts against a single child-run /
+  input-token budget.  New settings: `SUBAGENT_MAX_DEPTH` (default `1` —
+  today's behaviour; `0` disables delegation), `SUBAGENT_MAX_CHILD_RUNS`
+  (default `8`) and `SUBAGENT_TREE_MAX_INPUT_TOKENS` (default `0`).
+  A persona may tighten the ceiling with `max_depth` (1–10, validated in
+  `tool_service`), never widen it.
+  `WorkspaceRunContext` carries `delegation_depth`, `ancestry`, `max_depth`,
+  `deadline`, `tree_budget` and `child`; `begin_child_run()` installs the
+  child's place in the tree and clamps its deadline to the parent's.
+  Below the ceiling the child is offered delegate tools for the **sibling**
+  personas only (never its own persona, never an ancestor — the cycle guard),
+  built by the same `build_delegate_tools()` loop the root pool now uses.
+  Refusals before a child starts return a structured payload with `reason`
+  `depth_limit`, `delegation_cycle` or `tree_budget` plus parent-facing
+  guidance.  Every `subagent_*` SSE event now carries `child_id`,
+  `parent_child_id` and the display `depth` (a direct child is `0`); the
+  transcript fold nests a grandchild's record into its parent child's delegate
+  step and **Process Steps** renders the nested fold.
+
 ### Fixed
 
 - **Workspace approval gap lock (Issue #755)** — `workspace_approvals.cancel_pending()`

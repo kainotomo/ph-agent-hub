@@ -24,6 +24,13 @@
 # the opening line of its instructions — plus one usage sentence, because
 # that description is the only thing the parent model ever sees about the
 # persona it is offered.
+# Issue #757.  Nesting is no longer hard-capped at one level: a child below
+# the depth ceiling keeps the sibling delegate tools (never its own persona
+# or an ancestor, and never past the tree's ``max_depth``), and every child
+# run carries a ``ChildRun`` identity — child id, parent call id, depth,
+# persona ancestry — that the SSE events, the transcript fold and, later,
+# persistence and cancellation all key on.  One ``TreeBudget`` is shared by
+# reference down the tree so nesting and fan-out count against one budget.
 # =============================================================================
 
 from dataclasses import dataclass
@@ -400,6 +407,25 @@ def _failure_guidance(
         return "The sub-agent was cancelled with the session."
     if reason == "model_role_unbound":
         return "Bind the persona's model role under Admin -> Model Roles."
+    if reason == "depth_limit":
+        return (
+            "Delegation has reached the maximum depth allowed for this tree, "
+            "so this sub-agent cannot delegate further. Do the work at this "
+            "level, or raise `max_depth` on the persona (it is capped by the "
+            "global `SUBAGENT_MAX_DEPTH`)."
+        )
+    if reason == "delegation_cycle":
+        return (
+            "This persona is already in the delegation chain that led here; "
+            "delegating to it again would loop. Use a different persona or "
+            "do the work at this level."
+        )
+    if reason == "tree_budget":
+        return (
+            "This turn's delegation budget is spent (the tree's child-run "
+            "count or input-token budget). Finish with what you have, or let "
+            "the user start a new turn for more."
+        )
     return (
         "The sub-agent failed unexpectedly. Its partial work is in "
         "`partial_output` when present."
@@ -415,6 +441,7 @@ def _failure_payload(
     used_tools: list[str],
     withheld: list[str],
     max_steps: int,
+    child_id: str = "",
 ) -> str:
     """Render a structured child failure the parent model can act on."""
 
@@ -422,6 +449,7 @@ def _failure_payload(
         {
             "error": error,
             "reason": reason,
+            "child_id": child_id,
             "partial_output": partial,
             "steps_completed": steps,
             "tools_used": list(used_tools),
@@ -450,6 +478,8 @@ async def _run_child(
     grant: str = "off",
     approval_withheld: list | None = None,
     partial_sink: list[str] | None = None,
+    child: Any = None,
+    max_depth: int | None = None,
 ) -> tuple[str, dict]:
     """Run the delegated child agent, streaming ``subagent_*`` events onto *bus*.
 
@@ -460,6 +490,14 @@ async def _run_child(
     carrying the child's partial work, the tools it used and the tools that
     were withheld (Issue #706), so the parent LLM can act on it rather than
     re-run the whole delegation.
+
+    Issue #757 — *child* is the run's identity record (a
+    :class:`~..agents.child_run.ChildRun`) and *max_depth* the subtree's
+    depth ceiling; both are installed on the child's workspace context so a
+    nested delegate call resolves the right depth and ancestry.  Every
+    ``subagent_*`` event carries that record's ``child_id``,
+    ``parent_child_id`` and display ``depth``, and the child's input tokens
+    are counted against the tree budget shared with its parent.
     """
     import asyncio
     import time
@@ -484,16 +522,17 @@ async def _run_child(
     persona = getattr(tool, "name", "") or "sub-agent"
     withheld = [str(name) for name in (approval_withheld or []) if name]
 
-    configured_steps = config.get("max_steps")
-    if configured_steps is None or isinstance(configured_steps, bool):
-        max_steps = int(settings.SUBAGENT_MAX_STEPS)
-    else:
-        try:
-            max_steps = int(configured_steps)
-        except (TypeError, ValueError):
-            max_steps = int(settings.SUBAGENT_MAX_STEPS)
-    if max_steps <= 0:
-        max_steps = int(settings.SUBAGENT_MAX_STEPS)
+    # Issue #757 — the identity fields every event of this run carries.  A
+    # direct ``_run_child`` call without a ChildRun (unit tests) keeps the old
+    # payload shape: depth 0 and no ids.
+    identity = (
+        child.to_event_fields()
+        if child is not None
+        else {"child_id": "", "parent_child_id": None, "depth": 0}
+    )
+    child_id = str(identity.get("child_id") or "")
+
+    max_steps = _configured_max_steps(config)
 
     # Resolve the role on a short-lived session: the caller's session is live
     # inside ``agent.run()`` and async sessions are not concurrency-safe.
@@ -513,6 +552,7 @@ async def _run_child(
                 "parent_call_id": parent_call_id,
                 "message": message,
                 "reason": "model_role_unbound",
+                **identity,
             },
         )
         return (
@@ -524,6 +564,7 @@ async def _run_child(
                 used_tools=[],
                 withheld=withheld,
                 max_steps=max_steps,
+                child_id=child_id,
             ),
             {"tokens_in": 0, "tokens_out": 0},
         )
@@ -582,6 +623,19 @@ async def _run_child(
         else int(settings.SUBAGENT_TIMEOUT)
     )
 
+    # Issue #757 — a nested child's timeout is clamped to what is left of its
+    # parent's: the deadline travels down the tree instead of ``timeout_s``
+    # restarting at every level.  The tree budget is the parent's object,
+    # shared by reference, so every level counts against one budget.
+    _parent_ctx = workspace_gate.current_context()
+    _parent_deadline = getattr(_parent_ctx, "deadline", None)
+    _tree_budget = getattr(_parent_ctx, "tree_budget", None)
+    if _parent_deadline is not None:
+        _remaining_parent = int(
+            max(0.0, float(_parent_deadline) - time.monotonic())
+        )
+        timeout_s = min(int(timeout_s), _remaining_parent)
+
     _emit(
         bus,
         "subagent_start",
@@ -594,7 +648,7 @@ async def _run_child(
             "model_name": getattr(model, "name", "") or "",
             "tools": [getattr(t, "name", "") for t in child_pool],
             "omitted": list(omitted),
-            "depth": 0,
+            **identity,
         },
     )
 
@@ -612,7 +666,12 @@ async def _run_child(
     # Issue #730 — *grant* is already resolved; begin_child_run resolves it
     # again against the parent level, which is idempotent for off/write/full,
     # so the executed grant can never be wider than the one that chose the pool.
-    child_token = workspace_gate.begin_child_run(grant)
+    # Issue #757 — the run's ChildRun record, its subtree ceiling and its
+    # deadline go on the context; begin_child_run clamps the deadline to the
+    # parent's, so a grandchild can never outlive its root turn.
+    child_token = workspace_gate.begin_child_run(
+        grant, child, max_depth=max_depth, deadline=deadline,
+    )
     iterator = None
 
     try:
@@ -675,7 +734,11 @@ async def _run_child(
                         _emit(
                             bus,
                             "subagent_token",
-                            {"parent_call_id": parent_call_id, "delta": delta},
+                            {
+                                "parent_call_id": parent_call_id,
+                                "delta": delta,
+                                **identity,
+                            },
                         )
                 elif ctype == "text_reasoning":
                     delta = getattr(content, "text", "") or ""
@@ -683,7 +746,11 @@ async def _run_child(
                         _emit(
                             bus,
                             "subagent_reasoning_token",
-                            {"parent_call_id": parent_call_id, "delta": delta},
+                            {
+                                "parent_call_id": parent_call_id,
+                                "delta": delta,
+                                **identity,
+                            },
                         )
                 elif ctype in ("function_call", "tool_call"):
                     _handle_streaming_function_call(content, pending_calls)
@@ -710,6 +777,7 @@ async def _run_child(
                             "arguments": _resolve_tool_arguments(
                                 pending.get("args_str"), output,
                             ),
+                            **identity,
                         },
                     )
                     _emit(
@@ -722,6 +790,7 @@ async def _run_child(
                             "success": not _is_tool_error(output),
                             "result_summary": _summarise_tool_result(output),
                             "output": _stringify_output(output),
+                            **identity,
                         },
                     )
                     step_count += 1
@@ -783,6 +852,11 @@ async def _run_child(
     usage_out = {"tokens_in": tokens_in, "tokens_out": tokens_out}
     duration_ms = int((time.monotonic() - started_at) * 1000)
 
+    # Issue #757 — the child's input tokens count against the tree budget the
+    # whole delegation tree shares (checked before the next child starts).
+    if _tree_budget is not None:
+        _tree_budget.add_input_tokens(tokens_in)
+
     if error_message:
         _emit(
             bus,
@@ -791,6 +865,7 @@ async def _run_child(
                 "parent_call_id": parent_call_id,
                 "message": error_message,
                 "reason": reason or "child_error",
+                **identity,
             },
         )
         return (
@@ -802,6 +877,7 @@ async def _run_child(
                 used_tools=used_tools,
                 withheld=withheld,
                 max_steps=max_steps,
+                child_id=child_id,
             ),
             usage_out,
         )
@@ -816,9 +892,135 @@ async def _run_child(
             "tokens_in": tokens_in,
             "tokens_out": tokens_out,
             "steps": step_count,
+            **identity,
         },
     )
     return child_text or "(sub-agent returned no output)", usage_out
+
+
+SUBAGENT_DELEGATE_BUILD_FAILED = "subagent_delegate_build_failed"
+
+
+def _configured_max_steps(config: dict) -> int:
+    """Resolve a persona's tool-round cap (``max_steps``) with the global fallback."""
+    configured_steps = config.get("max_steps")
+    if configured_steps is None or isinstance(configured_steps, bool):
+        return int(settings.SUBAGENT_MAX_STEPS)
+    try:
+        value = int(configured_steps)
+    except (TypeError, ValueError):
+        return int(settings.SUBAGENT_MAX_STEPS)
+    return value if value > 0 else int(settings.SUBAGENT_MAX_STEPS)
+
+
+def _build_nested_delegates(
+    sibling_rows: list,
+    *,
+    pool: list,
+    deny: Any,
+    excluded_row_ids: set[str],
+    tenant_id: str,
+    session_id: str,
+    session_data: dict | None,
+    parent_temperature: float,
+    diagnostics: list[dict] | None = None,
+) -> list:
+    """Build the delegate tools a delegated child is offered (Issue #757).
+
+    Sibling personas only: the child's own persona and every ancestor in the
+    chain are skipped by *excluded_row_ids* (the cycle guard), and any name
+    the persona's ``tool_deny`` lists is dropped from the result.  The tools
+    are wrapped with the runner's output cap so the longer delegate timeout
+    (``timeout_s + 30``) still applies below the first level — otherwise the
+    generic 90 s tool timeout would cut a grandchild off before its own
+    timeout could report a clean error.
+    """
+    from ..agents.runner import _wrap_tools_with_output_cap
+
+    nested = build_delegate_tools(
+        sibling_rows,
+        pool=pool,
+        tenant_id=tenant_id,
+        session_id=session_id,
+        session_data=session_data,
+        parent_temperature=parent_temperature,
+        used_names={getattr(t, "name", "") for t in pool},
+        excluded_row_ids=excluded_row_ids,
+        diagnostics=diagnostics,
+    )
+    deny_set = {d for d in (deny or []) if isinstance(d, str) and d}
+    if deny_set:
+        nested = [t for t in nested if getattr(t, "name", "") not in deny_set]
+    if not nested:
+        return []
+    return _wrap_tools_with_output_cap(nested)
+
+
+def build_delegate_tools(
+    rows: list,
+    *,
+    pool: list,
+    tenant_id: str,
+    session_id: str,
+    session_data: dict | None = None,
+    parent_temperature: float = 0.7,
+    used_names: set[str] | None = None,
+    excluded_row_ids: set[str] | None = None,
+    diagnostics: list[dict] | None = None,
+) -> list:
+    """Build one delegate ``FunctionTool`` per active ``subagent`` persona row.
+
+    Issue #757 — the loop lives here so the root agent (``runner``) and a
+    delegated child (below the depth ceiling) build their delegate tools the
+    same way.  *pool* is the resolved tool list the child inherits; the caller
+    passes it *before* appending any delegate from this batch, so no delegate
+    sees itself or a sibling through inherited tools.
+
+    A row whose id is in *excluded_row_ids* is skipped (the current persona
+    and its ancestors — the cycle guard).  A failure to build one row is
+    recorded in *diagnostics* (and logged at ERROR) instead of disappearing
+    into a log line (Issue #635).
+    """
+    if not rows:
+        return []
+
+    names = set(used_names or ())
+    excluded = {str(v) for v in (excluded_row_ids or ()) if v}
+    built: list = []
+    for row in rows:
+        tool_id = str(getattr(row, "id", "") or "")
+        if tool_id and tool_id in excluded:
+            continue
+        try:
+            built.append(
+                build_subagent_delegate(
+                    tool=row,
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    pool=pool,
+                    session_data=session_data,
+                    parent_temperature=parent_temperature,
+                    used_names=names,
+                    sibling_rows=rows,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - surfaced as a run warning
+            tool_name = getattr(row, "name", "")
+            logger.error(
+                "subagent_delegate_build_failed tool_id=%s name=%s: %s",
+                tool_id,
+                tool_name,
+                exc,
+                exc_info=True,
+            )
+            if diagnostics is not None:
+                diagnostics.append({
+                    "code": SUBAGENT_DELEGATE_BUILD_FAILED,
+                    "tool_id": tool_id,
+                    "tool_name": tool_name,
+                    "message": str(exc),
+                })
+    return built
 
 
 def build_subagent_delegate(
@@ -830,6 +1032,7 @@ def build_subagent_delegate(
     session_data: dict | None = None,
     parent_temperature: float = 0.7,
     used_names: set[str] | None = None,
+    sibling_rows: list | None = None,
 ) -> FunctionTool:
     """Build a MAF FunctionTool that delegates a task to a sub-agent.
 
@@ -837,6 +1040,14 @@ def build_subagent_delegate(
     delegated tools, minus an operator deny list, minus approval-gated tools
     the persona's ``workspace_grant`` — default ``inherit``, resolved against
     the session's access level (Issue #730) — does not cover.
+
+    Issue #757 — *sibling_rows* are the other active ``subagent`` personas of
+    the session.  When the child sits below the delegation ceiling it is
+    offered delegate tools for those siblings (never itself, never an
+    ancestor), so a delegation tree can go deeper than one level.  Depth,
+    ancestry and the tree budget are read from the live run context at call
+    time — never captured here — so one closure built for a child sees the
+    child's own place in the tree.
     """
     name = build_delegate_tool_name(
         getattr(tool, "name", "") or "",
@@ -861,6 +1072,12 @@ def build_subagent_delegate(
         consume this conversation's context.
         """
         from ..agents import workspace_gate
+        from ..agents.child_run import (
+            ChildRun,
+            may_delegate,
+            new_child_id,
+            resolve_max_depth,
+        )
 
         config = dict(tool.config or {})
         parent_call_id = str((ctx.metadata or {}).get("call_id") or "")
@@ -871,16 +1088,115 @@ def build_subagent_delegate(
             config.get("workspace_grant")
             or workspace_gate.DEFAULT_SUBAGENT_GRANT
         )
-        selection = _build_child_pool(pool, config.get("tool_deny"), grant)
+
+        # Issue #757 — where this delegation sits in the tree comes from the
+        # live run context (the *caller's* context), not from build time.
+        parent_ctx = workspace_gate.current_context()
+        persona_id = str(getattr(tool, "id", "") or "")
+        persona_name = getattr(tool, "name", "") or "sub-agent"
+        parent_depth = (
+            int(parent_ctx.delegation_depth) if parent_ctx is not None else 0
+        )
+        ancestry = tuple(parent_ctx.ancestry) if parent_ctx is not None else ()
+        ceiling = resolve_max_depth(config, settings)
+        if parent_ctx is not None:
+            ceiling = min(ceiling, int(parent_ctx.max_depth))
+        parent_child = getattr(parent_ctx, "child", None) if parent_ctx else None
+        child = ChildRun(
+            child_id=new_child_id(),
+            parent_call_id=parent_call_id,
+            parent_child_id=getattr(parent_child, "child_id", None),
+            depth=parent_depth + 1,
+            ancestry=ancestry + ((persona_id,) if persona_id else ()),
+            persona_tool_id=persona_id,
+            persona_name=persona_name,
+            max_depth=ceiling,
+        )
+        max_steps = _configured_max_steps(config)
         partial: list[str] = []
         bus = get_bus(session_id)
+
+        def _refuse(reason: str, message: str) -> str:
+            """Reject the delegation before any child is created."""
+            logger.info("Subagent '%s' refused: %s", persona_name, reason)
+            _emit(
+                bus,
+                "subagent_error",
+                {
+                    "parent_call_id": parent_call_id,
+                    "message": message,
+                    "reason": reason,
+                    **child.to_event_fields(),
+                },
+            )
+            return _failure_payload(
+                reason=reason,
+                error=message,
+                partial="",
+                steps=0,
+                used_tools=[],
+                withheld=[],
+                max_steps=max_steps,
+                child_id=child.child_id,
+            )
+
+        if persona_id and persona_id in ancestry:
+            return _refuse(
+                "delegation_cycle",
+                f"The {persona_name} sub-agent is already in the delegation "
+                "chain that led here, so delegating to it again would loop.",
+            )
+        if parent_ctx is not None and not may_delegate(parent_depth, ceiling):
+            return _refuse(
+                "depth_limit",
+                f"Delegation depth limit reached (max_depth={ceiling}): "
+                f"{persona_name} cannot start another sub-agent.",
+            )
+        budget = getattr(parent_ctx, "tree_budget", None) if parent_ctx else None
+        if budget is not None:
+            spent = budget.refusal_reason()
+            if spent == "child_runs":
+                return _refuse(
+                    "tree_budget",
+                    "This turn's delegation budget is spent: the tree already "
+                    f"started {budget.child_runs} sub-agent run(s).",
+                )
+            if spent == "input_tokens":
+                return _refuse(
+                    "tree_budget",
+                    "This turn's delegation token budget is spent: the tree "
+                    f"used {budget.input_tokens} input tokens.",
+                )
+            if not budget.try_start_child():
+                return _refuse(
+                    "tree_budget",
+                    "This turn's delegation budget is spent.",
+                )
+
+        selection = _build_child_pool(pool, config.get("tool_deny"), grant)
+        child_pool = list(selection.tools)
+        # Issue #757 — below the ceiling the child keeps delegate tools for
+        # the sibling personas: never its own persona, never an ancestor.
+        if sibling_rows and may_delegate(child.depth, ceiling):
+            child_pool.extend(
+                _build_nested_delegates(
+                    sibling_rows,
+                    pool=list(selection.tools),
+                    deny=config.get("tool_deny"),
+                    excluded_row_ids=set(child.ancestry),
+                    tenant_id=tenant_id,
+                    session_id=session_id,
+                    session_data=session_data,
+                    parent_temperature=parent_temperature,
+                )
+            )
         try:
             text, usage = await _run_child(
                 tool=tool,
                 delegate_name=name,
                 config=config,
                 task=task,
-                child_pool=selection.tools,
+                child_pool=child_pool,
                 omitted=selection.omitted,
                 session_id=session_id,
                 tenant_id=tenant_id,
@@ -891,6 +1207,8 @@ def build_subagent_delegate(
                 grant=grant,
                 approval_withheld=selection.approval_withheld,
                 partial_sink=partial,
+                child=child,
+                max_depth=ceiling,
             )
         except Exception as exc:
             logger.warning(
@@ -906,6 +1224,7 @@ def build_subagent_delegate(
                     "parent_call_id": parent_call_id,
                     "message": str(exc),
                     "reason": "child_error",
+                    **child.to_event_fields(),
                 },
             )
             return _failure_payload(
@@ -915,7 +1234,8 @@ def build_subagent_delegate(
                 steps=0,
                 used_tools=[],
                 withheld=selection.approval_withheld,
-                max_steps=int(settings.SUBAGENT_MAX_STEPS),
+                max_steps=max_steps,
+                child_id=child.child_id,
             )
 
         if bus is not None and isinstance(usage, dict):
@@ -931,6 +1251,7 @@ def build_subagent_delegate(
     )
     tool_obj._delegate_tool = True
     tool_obj._subagent_row_id = getattr(tool, "id", "")
+    tool_obj._subagent_sibling_rows = list(sibling_rows or [])
     #: Outer output-cap wrapper uses this so the child's own timeout fires
     #: first and can report a clean error instead of a generic tool timeout.
     configured_timeout = (tool.config or {}).get("timeout_s")

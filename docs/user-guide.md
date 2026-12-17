@@ -247,6 +247,8 @@ choice applies to this session only and is remembered when you reopen it.
 
 **Subagents.** A subagent appears as `delegate_to_<name>` when the AI decides to hand work off. With **Auto Tool Selection** on (the default), a subagent your administrator shared with you is offered automatically and is not dropped by the selection limit. With it off, activate the subagent here or mark it **Always-on**. If you cannot see a subagent, ask your administrator to make it Public or add you to its group. The delegated agent works in the same workspace you bound and with the same access you gave the session (unless your administrator restricted the persona): in a `read_only` or `ask` session it can only read and search and returns the edits for the assistant to apply after you approve each diff; in a `workspace` or `full` session it changes files **and** runs commands itself, recording every action in the workspace audit log.
 
+A subagent can, in turn, hand part of its work to another subagent when your administrator allows a delegation tree deeper than one level. You do not configure this: the depth ceiling is an administrator setting, and a subagent never delegates to itself or to one already in the chain. In **Process Steps** a deeper delegation appears as a fold nested inside the subagent that started it, with a `depth N` badge on the header (a direct subagent has no badge; its own subagent shows `depth 1`).
+
 ### 6.3 Always-On Tools
 
 You can mark a tool as **always-on** — it will be automatically activated for every new session you create. In the tool selector, toggle the always-on switch next to a tool. Your preference is saved and applied to all future sessions.

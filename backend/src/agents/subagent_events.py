@@ -28,6 +28,8 @@ def _new_record(cid: str) -> dict:
     """Build the initial per-sub-agent state record for ``cid``."""
     return {
         "parent_call_id": cid,
+        "child_id": "",
+        "parent_child_id": None,
         "name": "",
         "tool_name": "",
         "prompt": "",
@@ -106,6 +108,8 @@ def accumulate_subagent_event(event_dict: dict, state: dict) -> bool:
         record["tools"] = list(payload.get("tools") or [])
         record["omitted"] = list(payload.get("omitted") or [])
         record["depth"] = int(payload.get("depth") or 0)
+        record["child_id"] = str(payload.get("child_id") or "")
+        record["parent_child_id"] = payload.get("parent_child_id") or None
         record["status"] = "running"
     elif name == "subagent_reasoning_token":
         record["pending_reasoning"] += payload.get("delta", "") or ""
@@ -132,6 +136,9 @@ def accumulate_subagent_event(event_dict: dict, state: dict) -> bool:
             {
                 "type": "function_result",
                 "name": payload.get("tool_name", ""),
+                # Issue #757 — kept so a nested child's record can be folded
+                # into this step (the call id is the link).
+                "id": payload.get("tool_call_id", ""),
                 "output": _clip(payload.get("output"), MAX_STEP_TEXT),
                 "is_error": not bool(payload.get("success", True)),
             },
@@ -150,12 +157,45 @@ def accumulate_subagent_event(event_dict: dict, state: dict) -> bool:
     return True
 
 
-def get_payload_for_call(state: dict, tool_call_id: str) -> dict | None:
-    """Return a copy of the record for ``tool_call_id``, or ``None``."""
-    if not tool_call_id or tool_call_id not in state["subagents"]:
-        return None
+def _nested_record(state: dict, parent: dict, call_id: str) -> dict | None:
+    """Return the child record folded into *parent*'s step *call_id*.
 
-    record = state["subagents"][tool_call_id]
+    Issue #757 — a grandchild's events arrive with their own
+    ``parent_call_id`` (the call id of the delegate call inside the child's
+    stream) and ``parent_child_id`` pointing at *parent*'s ``child_id``.  A
+    record whose parent id is set but belongs to a *different* child is not
+    this parent's — a call id reused across two runs must never graft one
+    tree's branch onto another.
+    """
+    if not call_id:
+        return None
+    parent_child_id = str(parent.get("child_id") or "")
+    for rec in state["subagents"].values():
+        if rec is parent:
+            continue
+        if rec.get("parent_call_id") != call_id:
+            continue
+        rec_parent = str(rec.get("parent_child_id") or "")
+        if parent_child_id and rec_parent and rec_parent != parent_child_id:
+            continue
+        return rec
+    return None
+
+
+def _payload(state: dict, record: dict, seen: set[str]) -> dict:
+    """Render one record's payload, folding nested children into its steps."""
+    steps: list[dict] = []
+    for step in record["steps"]:
+        item = dict(step)
+        if item.get("type") == "function_result":
+            nested = _nested_record(state, record, str(item.get("id") or ""))
+            nested_key = str(nested.get("parent_call_id") or "") if nested else ""
+            if nested is not None and nested_key and nested_key not in seen:
+                item["subagent"] = _payload(
+                    state, nested, seen | {nested_key},
+                )
+        steps.append(item)
+
     payload = {
         "name": record["name"],
         "tool_name": record["tool_name"],
@@ -169,9 +209,26 @@ def get_payload_for_call(state: dict, tool_call_id: str) -> dict | None:
         "duration_ms": record["duration_ms"],
         "tokens_in": record["tokens_in"],
         "tokens_out": record["tokens_out"],
-        "steps": list(record["steps"]),
+        "steps": steps,
         "steps_truncated": record["steps_truncated"],
     }
+    if record.get("child_id"):
+        payload["child_id"] = record["child_id"]
+    if record.get("parent_child_id"):
+        payload["parent_child_id"] = record["parent_child_id"]
     if record.get("error"):
         payload["error"] = record["error"]
     return payload
+
+
+def get_payload_for_call(state: dict, tool_call_id: str) -> dict | None:
+    """Return a copy of the record for ``tool_call_id``, or ``None``.
+
+    Issue #757 — a record that delegated further carries its children as
+    ``subagent`` payloads on the matching ``function_result`` steps, so the
+    UI and the persisted transcript render a whole delegation tree from one
+    root lookup.
+    """
+    if not tool_call_id or tool_call_id not in state["subagents"]:
+        return None
+    return _payload(state, state["subagents"][tool_call_id], {tool_call_id})

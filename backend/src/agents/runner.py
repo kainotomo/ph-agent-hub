@@ -4244,9 +4244,6 @@ def _wrap_mcp_tool_output(
     return wrapped
 
 
-SUBAGENT_DELEGATE_BUILD_FAILED = "subagent_delegate_build_failed"
-
-
 def _append_subagent_delegates(
     callables: list,
     subagent_rows: list,
@@ -4260,8 +4257,11 @@ def _append_subagent_delegates(
 
     The child's tool set is derived from *callables* as it stands at this
     point — the session's resolved pool.  The snapshot is taken *before*
-    any delegate is appended, so no delegate ever sees itself or a sibling
-    (Issue #574: one level of nesting only).
+    any delegate is appended, so at the root level no delegate ever sees
+    itself or a sibling through inherited tools.  Since Issue #757 the loop
+    itself lives in :func:`~..tools.subagent.build_delegate_tools`, because a
+    delegated child below the depth ceiling builds its own delegate tools for
+    the sibling personas the same way (never itself, never an ancestor).
 
     A failure to build a delegate is recorded in *diagnostics* (and logged
     at ERROR) instead of disappearing into a log line (Issue #635).
@@ -4269,42 +4269,21 @@ def _append_subagent_delegates(
     if not subagent_rows:
         return
 
-    from ..tools.subagent import build_subagent_delegate
+    from ..tools.subagent import build_delegate_tools
 
     pool = list(callables)
-    used_names = {getattr(c, "name", "") for c in callables}
-    for row in subagent_rows:
-        try:
-            callables.append(
-                build_subagent_delegate(
-                    tool=row,
-                    tenant_id=tenant_id,
-                    session_id=session_id,
-                    pool=pool,
-                    session_data=session_data,
-                    parent_temperature=float(
-                        session_data.get("temperature") or 0.7
-                    ),
-                    used_names=used_names,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001 - surfaced as a run warning
-            tool_id = getattr(row, "id", "")
-            tool_name = getattr(row, "name", "")
-            logger.error(
-                "subagent_delegate_build_failed tool_id=%s name=%s: %s",
-                tool_id,
-                tool_name,
-                exc,
-                exc_info=True,
-            )
-            if diagnostics is not None:
-                diagnostics.append({
-                    "code": SUBAGENT_DELEGATE_BUILD_FAILED,
-                    "tool_id": tool_id,
-                    "tool_name": tool_name,
-                    "message": str(exc),
-                })
+    callables.extend(
+        build_delegate_tools(
+            subagent_rows,
+            pool=pool,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            session_data=session_data,
+            parent_temperature=float(session_data.get("temperature") or 0.7),
+            used_names={getattr(c, "name", "") for c in callables},
+            diagnostics=diagnostics,
+        )
+    )
 
 
 def _build_compaction_strategy(

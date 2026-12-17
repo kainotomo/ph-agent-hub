@@ -249,6 +249,8 @@ choice applies to this session only and is remembered when you reopen it.
 
 A subagent can, in turn, hand part of its work to another subagent when your administrator allows a delegation tree deeper than one level. You do not configure this: the depth ceiling is an administrator setting, and a subagent never delegates to itself or to one already in the chain. In **Process Steps** a deeper delegation appears as a fold nested inside the subagent that started it, with a `depth N` badge on the header (a direct subagent has no badge; its own subagent shows `depth 1`).
 
+If your administrator enabled history mode on a subagent persona, that subagent also sees your conversation up to the point where it was asked to take over — so you do not have to repeat context, and the assistant does not have to restate it in the delegated task. It still works with the same tools and the same workspace access the session has.
+
 ### 6.3 Always-On Tools
 
 You can mark a tool as **always-on** — it will be automatically activated for every new session you create. In the tool selector, toggle the always-on switch next to a tool. Your preference is saved and applied to all future sessions.

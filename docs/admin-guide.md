@@ -535,6 +535,7 @@ Nesting is **one level by default**: a child never receives a delegate tool, so 
 | `workspace_grant` | no | `inherit` (default), `off`, `write` or `full`: which approval-gated workspace tools the child may execute without pausing. `inherit` runs the child at the session's own access level (capped by it), `off` leaves it read-only, `write` limits it to file edits, `full` lets it write and run shell commands; see "Delegated agents and workspace approvals" below. |
 | `max_steps` | no | Tool-round cap for the child (1–500); falls back to `SUBAGENT_MAX_STEPS`. |
 | `max_depth` | no | Depth ceiling for this persona's subtree (1–10; Issue #757). Capped by the global `SUBAGENT_MAX_DEPTH` — a persona can tighten it, never widen it. Absent means the global ceiling; `1` keeps today's one-level behaviour. |
+| `history_mode` | no | `none` (default) or `prefix` (Issue #756). `prefix` seeds the child with the parent conversation up to — but not including — the current turn, so the delegating model does not have to restate the context in `task`. History is context only: the child's tool pool, `workspace_grant` and non-pausable context are unchanged. The replayed prefix is re-sent to the child's model and billed to the parent turn. |
 | **Approval required** (top-level) | no | When ON, the `delegate_to_*` call itself requires approval. |
 
 **Activation chain — from Create to a delegated read**
@@ -567,6 +568,14 @@ What the tree guarantees:
 - **Events.** Every `subagent_*` SSE event carries `child_id`, `parent_child_id` and `depth` (display depth: a direct child is `0`, a grandchild `1`). The transcript fold nests a grandchild's record into its parent child's delegate step, and **Process Steps** renders the nested fold.
 
 Raise both the global ceiling and the persona's `max_depth` to let a delegation tree go deeper: for example `SUBAGENT_MAX_DEPTH=2` with `max_depth: 2` on the delegating persona. Remember that every child bills the parent turn and that a `workspace`/`full` session hands the whole session-verified workspace access to the whole tree.
+
+**History-seeded children — fork (Issue #756).** By default a delegated child starts from an empty conversation: it receives only the `task` string, which is why the delegate tool description tells the model to give a complete, self-contained task. With `history_mode: prefix` on the persona, the child's system prompt also carries a `## Parent conversation (context only)` block: the parent session's messages rendered exactly as the main chat replays history (`[Previous conversation]`, built by the runner's `_build_history`), up to — but not including — the message that asked for the delegation. The in-flight turn is identified by the id of the just-persisted user message, so the block is balanced by construction: there is never a dangling tool call or result from the current round.
+
+- **Context, not authority.** The child's tool pool, its resolved `workspace_grant`, its depth/ancestry and its non-pausable context are identical to a `none` fork; only the prompt is seeded.
+- **Bounded.** The block honours the same token budget the main chat uses for history (based on the child model's `context_length`) and skips messages already summarised, so an oversize conversation is trimmed newest-first rather than overflowing the child's window.
+- **Cost.** The prefix is re-sent to the child's model on every child turn and billed to the parent turn (`SubagentBus.add_usage`), exactly like all other child tokens.
+- **Diagnostics.** `subagent_start` reports `history_messages` — how many parent messages were replayed (0 for `none`, or when the session has no history yet).
+- **Temporary sessions** work too: their history is read from the same helper (Redis rather than the database).
 
 **Delegated agents and workspace approvals (Issue #706, #730, #752).** A delegated child runs as a stream inside the parent's run: it has no run id, approval row, SSE channel or resume path of its own, so it can never pause for a human approval. What it may do is decided by the persona's `workspace_grant`, the session's access level (`read_only`, `workspace`, `full` or `ask`; chosen per session) and the workspace connection's `review_mode`.
 

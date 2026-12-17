@@ -255,6 +255,15 @@ def _validate_subagent_config(config: dict | None) -> None:
                 f"{_SUBAGENT_MAX_DEPTH_LIMIT}."
             )
 
+    history_mode = config.get("history_mode")
+    if history_mode is not None:
+        # Issue #756 — ``none`` (default) is today's empty-conversation child;
+        # ``prefix`` seeds it with the parent conversation before this turn.
+        if history_mode not in ("none", "prefix"):
+            raise ValidationError(
+                "Subagent 'history_mode' must be one of: none, prefix."
+            )
+
     include_session_context = config.get("include_session_context")
     if include_session_context is not None and not isinstance(
         include_session_context, bool

@@ -5033,6 +5033,12 @@ async def run_agent_stream(
             user_message=user_message,
         )
 
+    # Issue #756 — a ``history_mode: prefix`` fork replays the conversation up
+    # to, but not including, this turn: the just-persisted user message is the
+    # one the chat is being asked to answer, so it must not appear inside the
+    # child's context block as well.
+    session_data["_in_flight_message_id"] = user_msg_id or ""
+
     # Link file uploads to the user message
     if file_ids and not is_temporary and current_user is not None:
         from ..services import upload_service as _upload_svc

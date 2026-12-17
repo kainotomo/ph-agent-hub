@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Sub-agent fork: history-seeded children (Issue #756)** — a `subagent`
+  persona may set `history_mode: "prefix"` (default `"none"` = today's
+  empty-conversation child).  In `prefix` mode the child's system prompt
+  carries a `## Parent conversation (context only)` block: the parent
+  session's messages rendered exactly as the main chat replays history
+  (`_build_history`, honouring the child model's token budget and skipping
+  summarised messages), **excluding** the in-flight turn identified by the
+  just-persisted user message id (`session_data["_in_flight_message_id"]`).
+  History is context only — the child's tool pool, resolved `workspace_grant`,
+  depth/ancestry and non-pausable context are identical to a `none` fork.
+  `subagent_start` reports `history_messages`; temporary (Redis) sessions are
+  supported; the replayed prefix is billed to the parent turn like every other
+  child token.  Validated in `tool_service`.
+
 - **Sub-agent delegation trees: depth, ancestry and a tree-wide budget
   (Issue #757)** — nesting is no longer hard-capped at one level.  A new pure
   module `agents/child_run.py` defines the **`ChildRun`** identity record

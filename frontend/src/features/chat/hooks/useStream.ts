@@ -657,6 +657,7 @@ export function useStream(apiPrefix: string = "chat") {
       },
       autopilot?: boolean,
       background?: boolean,
+      plan?: boolean,
     ) => {
       const controller = new AbortController();
       abortRef.current = controller;
@@ -701,6 +702,7 @@ export function useStream(apiPrefix: string = "chat") {
               ...(sessionData ? { session_data: sessionData } : {}),
               ...(autopilot ? { autopilot: true } : {}),
               ...(background ? { background: true } : {}),
+              ...(plan ? { plan: true } : {}),
             }),
           });
           if (!res.ok) {
@@ -755,6 +757,7 @@ export function useStream(apiPrefix: string = "chat") {
               ...(sessionData ? { session_data: sessionData } : {}),
               ...(autopilot ? { autopilot: true } : {}),
               ...(background ? { background: true } : {}),
+              ...(plan ? { plan: true } : {}),
             }),
             // Issue #610 — refresh once on 401 and retry the same POST.
             // Issue #604 — inspect 409s before fetch-event-source turns

@@ -9,6 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.5.0] — 2026-12-17
+
+### Added
+
+- **Composer modes: Chat | Plan | Goal, with a one-click plan → goal handoff
+  (Issue #762)** — the composer's autopilot toggle is now a three-way
+  segmented control.  **Chat** is a normal answer; **Goal** is the existing
+  autopilot run (Issue #446) under a clearer name, with the `BG` background
+  sub-option (Issue #449); **Plan** is new and answers with an implementation
+  plan only.  Plan mode is request-scoped (`plan: true` on
+  `POST /chat/session/{id}/message`, never stored on the session) and
+  physically cannot change anything: the run goes out read-only, so
+  write-prefixed tools are stripped (`create_`, `update_`, `delete_`, `save_`,
+  `send_`, `upload_`, … including `save_memory` / `delete_memory`, while the
+  read-only `list_memory` and `propose_schedule` are exempt), the scheduling
+  pair is withheld outright there because `confirm_schedule` creates a real
+  task, a bound remote workspace's MCP container is pruned to its read
+  helpers
+  (`read_file`, `search`, `git_status`, `git_diff`, `run_output` — dropping
+  `exec`, `run_start`, `write_file`, `edit_file`, `delete_file`, `run_cancel`,
+  `state_reset` and failing closed when the container cannot be pruned), the
+  workspace gate run context is set to `read_only` so a delegated child can
+  never resolve a shell grant, and the `## Plan Mode` prompt block asks for
+  Goal / Current state / Steps / Risks & open questions / Verification.  Plan
+  mode cannot be combined with `autopilot` or `background` (HTTP 422), and a
+  goal-based skill no longer forces autopilot when the turn is a plan.  A
+  finished plan answer shows a *Plan ready* bar whose **Use as goal** button
+  puts the plan in the composer and switches to Goal mode.  A retry keeps the
+  mode it was sent in.  Docs: `docs/user-guide.md` §13 rewritten from
+  "Autopilot Mode" (it told users to toggle Autopilot in session settings,
+  which no longer exists) to *Composer Modes: Chat, Plan and Goal*.  Tests:
+  `backend/tests/test_plan_mode.py` (guidance block, workspace container
+  pruning, fail-closed container, `_resolve_session_config` strip and normal
+  run) and two `plan_mode` cases in `backend/tests/test_chat_api.py`.
+
+## [4.4.1] — 2026-12-17
+
 ### Fixed
 
 - **Delegated sub-agents now get the session's workspace access in full,

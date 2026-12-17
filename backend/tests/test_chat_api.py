@@ -1219,6 +1219,35 @@ class TestSendMessage:
         assert resp.status_code == 200, resp.text
 
     @patch("src.api.chat.run_agent")
+    async def test_send_message_plan_mode_flag_reaches_runner(
+        self, mock_run_agent, async_client, auth_headers, test_user, test_session
+    ):
+        """Issue #762: plan=true is a request-scoped flag on session_data."""
+        mock_run_agent.return_value = ("Plan response!", str(uuid.uuid4()))
+        headers = auth_headers(test_user)
+        payload = {"content": "Plan the change", "plan": True}
+        resp = await async_client.post(
+            f"/api/chat/session/{test_session.id}/message",
+            json=payload,
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        assert mock_run_agent.call_args.kwargs["session_data"]["_plan_mode"] is True
+
+    async def test_send_message_plan_mode_rejects_autopilot(
+        self, async_client, auth_headers, test_user, test_session
+    ):
+        """Issue #762: plan mode is one read-only answer, not an autonomous run."""
+        headers = auth_headers(test_user)
+        payload = {"content": "Plan it", "plan": True, "autopilot": True}
+        resp = await async_client.post(
+            f"/api/chat/session/{test_session.id}/message",
+            json=payload,
+            headers=headers,
+        )
+        assert resp.status_code == 422, resp.text
+
+    @patch("src.api.chat.run_agent")
     async def test_send_message_auto_title(
         self, mock_run_agent, async_client, auth_headers, test_user, test_model
     ):

@@ -908,8 +908,8 @@ Background tasks let you run long agent operations without keeping the chat page
 ### 12.1 Starting a Background Task
 
 1. Configure your session with the desired model, tools, and skill
-2. Send your message
-3. Click the **Run in Background** button (or toggle) to switch to background mode
+2. Set the composer mode to **Goal** and click the **BG** button beside it
+3. Send your message
 4. The task starts and runs independently of your current view
 
 ### 12.2 Monitoring Progress
@@ -930,32 +930,76 @@ Click **Cancel** on any running background task. The agent stops at the next saf
 
 ---
 
-## 13. Autopilot Mode
+## 13. Composer Modes: Chat, Plan and Goal
 
-Autopilot mode enables autonomous multi-turn execution — the agent continues working without requiring a new prompt after each response.
+The composer has a three-way mode control — beside the message field, in the input area — that
+decides what the next message does.  The three modes are mutually exclusive.
 
-### 13.1 Enabling Autopilot
+| Mode | What a message does |
+| --- | --- |
+| **Chat** | A normal answer — the agent replies and stops. |
+| **Plan** | A read-only answer: an implementation plan, with the write-capable tools removed for that one run. |
+| **Goal** | Autonomous multi-turn execution toward an objective (the former **Autopilot** mode). |
 
-1. Start a new session or use an existing one
-2. In the session settings, toggle **Autopilot** on
-3. Send your initial instruction — the agent will work through it step by step
+The mode control is not shown for temporary chats, embedded chats or the widget.
 
-### 13.2 How It Works
+### 13.1 Plan Mode (read-only)
+
+Plan mode answers with a plan instead of doing the work.  It is **request-scoped**: it applies to
+the message you are sending and is never stored on the session, so the next message is back in
+whatever mode you choose.
+
+What changes for a plan-mode message:
+
+- **The write-capable tools are removed from the tool set** — `create_*`, `update_*`, `delete_*`,
+  `save_*`, `send_*`, `upload_*`, `write_*` and the other write prefixes, including
+  `save_memory` / `delete_memory`.  Read tools stay available, so the plan is based on what
+  actually exists: `list_memory` survives, and the scheduling pair is withheld outright because
+  `confirm_schedule` would create a real scheduled task.
+- **In a session bound to a remote workspace**, the workspace tool container is pruned to its read
+  helpers only (`read_file`, `search`, `git_status`, `git_diff`, `run_output`): no `exec`,
+  `run_start`, `write_file`, `edit_file` or `delete_file`.
+- **A `## Plan Mode` block** is added to the system prompt, asking for the plan in a fixed shape —
+  Goal, Current state, Steps, Risks and open questions, Verification — and telling the agent not
+  to perform the work.
+
+Plan mode cannot be combined with Goal mode or a background task; such a request is rejected.
+A goal-based skill is not switched to autonomous execution by a plan message.
+
+### 13.2 Plan → Goal handoff
+
+When a plan answer finishes, a bar appears above the composer:
+
+> Plan ready — hand it to Goal mode to execute it autonomously
+
+**Use as goal** puts the plan text into the composer and switches the mode to **Goal**; the plan
+stays editable, so you can trim it before sending.  Dismiss the bar with ✕ to ignore it.
+
+### 13.3 Goal Mode (autonomous execution)
+
+Goal mode enables autonomous multi-turn execution — the agent continues working without requiring
+a new prompt after each response.
+
+Select **Goal** in the mode control and send your objective; the agent works through it step by
+step.  A **BG** button appears beside the mode control while Goal is selected — it runs the task in
+the background so it continues after you close the browser, and notifies you when it finishes.
+
+**How it works**
 
 - The agent loops autonomously: picks the next action, executes it, evaluates the result, and decides what to do next
 - Progress is streamed to the chat window in real time
 - You can see the agent's intermediate results and tool calls
 
-### 13.3 Controls
+**Controls**
 
-- **Pause** — suspends the autopilot loop; the agent stops after its current action
+- **Pause** — suspends the loop; the agent stops after its current action, and you can send a steering instruction before resuming
 - **Resume** — continues execution from where it paused
-- **Stop** — terminates the autopilot session permanently
+- **Stop** — terminates the run permanently
 
-### 13.4 Safeguards
+**Safeguards**
 
-- **Max turns**: The autopilot stops after a configurable number of turns (default 20) to prevent runaway execution
-- **Max tokens**: An optional cumulative token limit (input + output) — when reached, the autopilot stops
+- **Max turns**: the run stops after a configurable number of turns (default 20) to prevent runaway execution
+- **Max tokens**: an optional cumulative token limit (input + output) — when reached, the run stops
 - You can always intervene manually by sending a new message to redirect the agent
 
 ---

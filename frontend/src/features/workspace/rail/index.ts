@@ -10,6 +10,7 @@ export {
   registerWorkspaceTab,
   listWorkspaceTabs,
   listWorkspaceKinds,
+  listOpenableWorkspaceKinds,
   getWorkspaceTabByKind,
   subscribeWorkspaceTabs,
   safeTabTitle,

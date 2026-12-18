@@ -188,6 +188,42 @@ describe("WorkspaceRail — gating", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Collapsed strip — openable kinds only (Issue #769)
+// ---------------------------------------------------------------------------
+
+describe("WorkspaceRail — collapsed strip offers only openable kinds", () => {
+  it("shows guide-bearing kinds but never a guide-less one", () => {
+    unregisters.push(
+      registerWorkspaceTab({
+        id: "@test/config-only",
+        kind: "config-only",
+        title: () => "Config only",
+        icon: <FileOutlined />,
+        guide: undefined,
+        render: () => <div data-testid="config-only-body" />,
+      }),
+    );
+    renderRail();
+
+    expect(screen.getByTestId("workspace-rail-expand")).toBeInTheDocument();
+    expect(screen.getByTestId("workspace-rail-kind-files")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("workspace-rail-kind-config-only"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("opens the tab when a strip icon is clicked", async () => {
+    const user = userEvent.setup();
+    renderRail();
+
+    await user.click(screen.getByTestId("workspace-rail-kind-files"));
+
+    expect(screen.getByTestId("workspace-rail-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("files-body")).toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Strip <-> panel
 // ---------------------------------------------------------------------------
 

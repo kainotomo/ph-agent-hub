@@ -125,6 +125,18 @@ export function listWorkspaceKinds(): RegisteredWorkspaceTab[] {
   return kinds;
 }
 
+/**
+ * One representative definition per kind, restricted to the kinds a user may
+ * open stand-alone (the collapsed strip, the start page and the add menu).
+ * `guide` is the "user-openable" marker: a kind that needs params, such as
+ * Preview, has no guide and is opened by its owner instead (Issue #769).
+ */
+export function listOpenableWorkspaceKinds(): RegisteredWorkspaceTab[] {
+  return listWorkspaceKinds().filter(
+    (definition) => definition.guide !== undefined,
+  );
+}
+
 export function subscribeWorkspaceTabs(listener: () => void): () => void {
   listeners.add(listener);
   return () => {

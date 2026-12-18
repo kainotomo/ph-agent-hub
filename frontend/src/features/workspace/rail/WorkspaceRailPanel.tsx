@@ -33,7 +33,7 @@ import {
 } from "./layout";
 import {
   getWorkspaceTabByKind,
-  listWorkspaceKinds,
+  listOpenableWorkspaceKinds,
   safeTabTitle,
 } from "./registry";
 import type { SessionRailStore } from "./store";
@@ -104,9 +104,7 @@ function AddTabMenu({ onOpen }: AddTabMenuProps) {
   useRegisteredTabs();
   // Only kinds with a guide are user-openable stand-alone tabs.  A tab such as
   // Preview needs params (a file path) and is opened from its owner instead.
-  const kinds = listWorkspaceKinds().filter(
-    (definition) => definition.guide !== undefined,
-  );
+  const kinds = listOpenableWorkspaceKinds();
   const items: MenuProps["items"] =
     kinds.length > 0
       ? kinds.map((definition) => ({

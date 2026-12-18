@@ -34,6 +34,7 @@ import {
   EyeInvisibleOutlined,
   EyeOutlined,
   FileOutlined,
+  FileTextOutlined,
   FolderOpenOutlined,
   FolderOutlined,
   CloseOutlined,
@@ -50,6 +51,7 @@ import {
   type SessionFileSearchResult,
 } from "../../../services/workspaces";
 import { openWorkspacePreview } from "../preview/navigation";
+import { useComposerReference } from "../reference";
 import { useWorkspaceSession, useWorkspaceTab } from "../rail/useWorkspaceRail";
 import {
   describeFileFailure,
@@ -113,6 +115,10 @@ function isAbortError(error: unknown): boolean {
 export function FilesTab() {
   const tab = useWorkspaceTab<FilesTabParams>();
   const session = useWorkspaceSession();
+  // Issue #754 — the composer of the session this rail belongs to, or `null`
+  // when there is none (a Files tab rendered without a chat composer).  `null`
+  // is what hides the "reference in the message" action and its `R` key.
+  const composerReference = useComposerReference();
 
   // Issue #736 — the preview hands a directory address to the Files tab
   // through `params.path`.  It is view state (not identity): expand its
@@ -539,6 +545,22 @@ export function FilesTab() {
   const handleRowKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>, row: VisibleRow) => {
       const key = event.key;
+      // Issue #754 — "R" references this row in the message box.
+      if (
+        (key === "r" || key === "R") &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        composerReference &&
+        row.entry.type !== "other"
+      ) {
+        event.preventDefault();
+        composerReference.insertReference({
+          path: row.path,
+          type: row.entry.type === "directory" ? "directory" : "file",
+        });
+        return;
+      }
       if (key === "Enter" || key === " ") {
         event.preventDefault();
         setCurrentPath(row.path);
@@ -589,6 +611,7 @@ export function FilesTab() {
     },
     [
       activateRow,
+      composerReference,
       expandedSet,
       focusRow,
       toggleDirectory,
@@ -695,6 +718,21 @@ export function FilesTab() {
     row: SearchTreeRow,
   ) => {
     const key = event.key;
+    // Issue #754 — "R" references this row in the message box.
+    if (
+      (key === "r" || key === "R") &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      composerReference
+    ) {
+      event.preventDefault();
+      composerReference.insertReference({
+        path: row.path,
+        type: row.type === "directory" ? "directory" : "file",
+      });
+      return;
+    }
     if (key === "Enter" || key === " ") {
       event.preventDefault();
       setSearchCurrentPath(row.path);
@@ -868,10 +906,40 @@ export function FilesTab() {
         )}
         <span
           title={entry.name}
-          style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+          style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
         >
           {entry.name}
         </span>
+        {composerReference && !isOther ? (
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label={`Reference ${path} in the message`}
+            title="Reference in the message (R)"
+            data-testid={`workspace-files-reference-${path}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              composerReference.insertReference({
+                path,
+                type: isDirectory ? "directory" : "file",
+              });
+            }}
+            style={{
+              marginLeft: "auto",
+              display: "inline-flex",
+              alignItems: "center",
+              padding: "0 2px",
+              border: "none",
+              background: "transparent",
+              color: "#1677ff",
+              cursor: "pointer",
+              fontSize: 12,
+              lineHeight: 1,
+            }}
+          >
+            <FileTextOutlined />
+          </button>
+        ) : null}
       </div>
     );
   };
@@ -1006,10 +1074,40 @@ export function FilesTab() {
         )}
         <span
           title={row.path}
-          style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+          style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}
         >
           {renderHighlightedName(row.name)}
         </span>
+        {composerReference ? (
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label={`Reference ${row.path} in the message`}
+            title="Reference in the message (R)"
+            data-testid={`workspace-files-search-reference-${row.path}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              composerReference.insertReference({
+                path: row.path,
+                type: row.type === "directory" ? "directory" : "file",
+              });
+            }}
+            style={{
+              marginLeft: "auto",
+              display: "inline-flex",
+              alignItems: "center",
+              padding: "0 2px",
+              border: "none",
+              background: "transparent",
+              color: "#1677ff",
+              cursor: "pointer",
+              fontSize: 12,
+              lineHeight: 1,
+            }}
+          >
+            <FileTextOutlined />
+          </button>
+        ) : null}
       </div>
     );
   };

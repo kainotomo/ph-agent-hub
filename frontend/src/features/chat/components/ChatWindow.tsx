@@ -20,6 +20,8 @@ import {
   ToolOutlined,
   DatabaseOutlined,
   CloudServerOutlined,
+  FileOutlined,
+  FolderOutlined,
 } from "@ant-design/icons";
 import { useQuery, useInfiniteQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { MessageBubble } from "./MessageBubble";
@@ -60,7 +62,13 @@ import {
   WorkspaceApprovalCard,
 } from "./";
 import { AUTO_ROUTE_VALUE } from "./ModelSelector";
-import { WorkspaceRail } from "../../workspace/rail";
+import { WorkspaceRail, isWorkspaceRailVisible } from "../../workspace/rail";
+import { ComposerReferenceContext } from "../../workspace/reference";
+import { useWorkspaceMentions } from "../hooks/useWorkspaceMentions";
+import {
+  COMPOSER_FILE_PICKER_ID,
+  ComposerFilePicker,
+} from "./ComposerFilePicker";
 import type { ContentPart } from "../utils/buildSteps";
 import {
   appendReasoningDelta,
@@ -414,6 +422,64 @@ export const ChatWindow = React.memo(function ChatWindow({
       ? null
       : (WORKSPACE_ACCESS_LABELS[activeWorkspaceAccess] ??
         activeWorkspaceAccess);
+
+  // Issue #754 — referencing a workspace file or folder in the message.  The
+  // `@` picker and the Files-tab row action exist exactly when the rail does,
+  // so the two surfaces cannot drift: `isWorkspaceRailVisible` is the one rule.
+  const canReferenceWorkspace = isWorkspaceRailVisible({
+    workspaceConnectionId:
+      workspaceConnectionId ?? materializedWorkspaceConnectionId,
+    isPending: pendingFlag && !materializedWorkspaceConnectionId,
+    demo,
+    widget,
+    embedded,
+  });
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const setTextareaNode = useCallback((node: unknown) => {
+    // antd's TextArea forwards a TextAreaRef (`resizableTextArea.textArea` /
+    // `nativeElement`); a plain textarea element is accepted too.
+    const record = node as {
+      resizableTextArea?: { textArea?: HTMLTextAreaElement };
+      nativeElement?: unknown;
+    } | null;
+    const fromResizable = record?.resizableTextArea?.textArea ?? null;
+    const native = record?.nativeElement;
+    textareaRef.current =
+      fromResizable ??
+      (native instanceof HTMLTextAreaElement ? native : null) ??
+      (node instanceof HTMLTextAreaElement ? node : null);
+  }, []);
+  const [composerCaret, setComposerCaret] = useState(0);
+  const mentions = useWorkspaceMentions({
+    sessionId,
+    enabled: canReferenceWorkspace,
+    value: inputValue,
+    caret: composerCaret,
+    setValue: setInputValue,
+    textareaRef,
+  });
+  const composerReferenceApi = useMemo(
+    () =>
+      canReferenceWorkspace
+        ? { insertReference: mentions.insertReference }
+        : null,
+    [canReferenceWorkspace, mentions.insertReference],
+  );
+
+  // The composer caret lives in state so the `@` picker knows where the query
+  // ends.  Typing updates it directly; this effect covers the programmatic
+  // writers (a picked reference, a chip removed, an edited message restored, a
+  // plan promoted to the goal) by reading the caret the textarea really has.
+  // It runs after the hook's own caret effect, which puts the caret after an
+  // inserted token.
+  useEffect(() => {
+    const element = textareaRef.current;
+    setComposerCaret(
+      element && document.activeElement === element
+        ? (element.selectionStart ?? inputValue.length)
+        : inputValue.length,
+    );
+  }, [inputValue]);
 
   // Sync pendingFlag with isPending on every change.
   // When navigating from an existing session to a new one (React Router
@@ -2598,7 +2664,11 @@ export const ChatWindow = React.memo(function ChatWindow({
     setPendingFiles((prev) => prev.filter((f) => f.file_id !== fileId));
   }, []);
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // An IME composition owns its keys: neither the picker nor Enter-to-send
+    // should act on them (Issue #754).
+    if (e.nativeEvent?.isComposing) return;
+    if (mentions.handleKeyDown(e)) return;
     if (e.key === "Enter" && !e.shiftKey && !isMobile) {
       e.preventDefault();
       handleSend();
@@ -2696,13 +2766,14 @@ export const ChatWindow = React.memo(function ChatWindow({
   }, [displayMessages]);
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        background: "#fff",
-      }}
+    <ComposerReferenceContext.Provider value={composerReferenceApi}>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100%",
+          background: "#fff",
+        }}
       onDragOver={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -3478,6 +3549,50 @@ export const ChatWindow = React.memo(function ChatWindow({
           </div>
         )}
 
+        {/* Issue #754 — workspace references in this draft.  The message text
+            is the source of truth; a chip only mirrors a token. */}
+        {mentions.chips.length > 0 && (
+          <div
+            data-testid="composer-reference-chips"
+            style={{ marginBottom: 8, display: "flex", flexWrap: "wrap", gap: 4 }}
+          >
+            {mentions.chips.map((chip) => (
+              <Tag
+                key={chip.token}
+                icon={
+                  chip.type === "directory" ? (
+                    <FolderOutlined />
+                  ) : (
+                    <FileOutlined />
+                  )
+                }
+                closable
+                onClose={(event) => {
+                  event.preventDefault();
+                  mentions.removeChip(chip.token);
+                }}
+                title={chip.token}
+                data-testid="composer-reference-chip"
+                color="geekblue"
+              >
+                <span
+                  style={{
+                    display: "inline-block",
+                    maxWidth: 240,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    verticalAlign: "bottom",
+                  }}
+                >
+                  {chip.path}
+                  {chip.type === "directory" ? "/" : ""}
+                </span>
+              </Tag>
+            ))}
+          </div>
+        )}
+
         {/* Pending file chips */}
         {pendingFiles.length > 0 && (
           <div style={{ marginBottom: 8, display: "flex", flexWrap: "wrap", gap: 4 }}>
@@ -3601,10 +3716,57 @@ export const ChatWindow = React.memo(function ChatWindow({
               />
             </Upload>
           )}
-          <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ flex: 1, minWidth: 0, position: "relative" }}>
+            {mentions.open && (
+              <ComposerFilePicker
+                items={mentions.items}
+                activeIndex={mentions.activeIndex}
+                loading={mentions.loading}
+                error={mentions.error}
+                note={mentions.note}
+                emptyLabel={mentions.emptyLabel}
+                onPick={mentions.pick}
+                onHover={mentions.setActiveIndex}
+              />
+            )}
             <TextArea
+              ref={setTextareaNode}
               value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
+              onChange={(e) => {
+                setInputValue(e.target.value);
+                setComposerCaret(
+                  e.target.selectionStart ?? e.target.value.length,
+                );
+              }}
+              onKeyUp={(e) =>
+                setComposerCaret(
+                  e.currentTarget.selectionStart ?? inputValue.length,
+                )
+              }
+              onClick={(e) =>
+                setComposerCaret(
+                  e.currentTarget.selectionStart ?? inputValue.length,
+                )
+              }
+              onSelect={(e) =>
+                setComposerCaret(
+                  (e.currentTarget as HTMLTextAreaElement).selectionStart ?? 0,
+                )
+              }
+              {...(mentions.open
+                ? {
+                    "aria-autocomplete": "list" as const,
+                    "aria-expanded": true,
+                    "aria-controls": COMPOSER_FILE_PICKER_ID,
+                    "aria-activedescendant":
+                      mentions.items.length > 0
+                        ? `composer-file-option-${Math.min(
+                            mentions.activeIndex,
+                            mentions.items.length - 1,
+                          )}`
+                        : undefined,
+                  }
+                : {})}
               onKeyDown={handleKeyDown}
               placeholder={
                 editingMsgId
@@ -3764,7 +3926,8 @@ export const ChatWindow = React.memo(function ChatWindow({
           }}
         />
       )}
-    </div>
+      </div>
+    </ComposerReferenceContext.Provider>
   );
 });
 

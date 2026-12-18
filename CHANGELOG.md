@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.6.2] — 2026-12-18
+
+### Fixed
+
+- **Collapsed workspace rail no longer offers a dead Preview button (Issue
+  #769)** — the collapsed icon strip rendered every registered tab kind, so the
+  guide-less Preview tab (removed from the start page and add menu in c8d8086)
+  stayed behind as an icon that opened an empty "No file selected" tab.
+  `listOpenableWorkspaceKinds()` in the rail registry is now the single rule
+  for "a kind a user may open stand-alone" (guide-bearing kinds only), used by
+  the collapsed strip, the start page and the add menu so the three surfaces
+  cannot drift apart.  Preview still opens from a Files row or a chat file
+  link, and a Preview tab opened the old way stays closable.
+
 ## [4.6.1] — 2026-12-18
 
 ### Fixed

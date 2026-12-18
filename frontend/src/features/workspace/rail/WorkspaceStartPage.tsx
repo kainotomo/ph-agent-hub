@@ -7,7 +7,7 @@
 // =============================================================================
 
 import { useMemo } from "react";
-import { safeTabTitle } from "./registry";
+import { listOpenableWorkspaceKinds, safeTabTitle } from "./registry";
 import { useRegisteredTabs } from "./useWorkspaceRail";
 import type { RegisteredWorkspaceTab } from "./types";
 
@@ -16,20 +16,15 @@ interface WorkspaceStartPageProps {
 }
 
 export function WorkspaceStartPage({ onOpen }: WorkspaceStartPageProps) {
+  // Subscribe so a kind registered later appears without a remount; the
+  // snapshot identity changes on every registry mutation, which is the memo
+  // dependency.  Only openable (guide-bearing) kinds are listed, in guide
+  // order — the same set the collapsed strip and the add menu offer.
   const tabs = useRegisteredTabs();
-
-  // Registry order already sorts by guide.order (guide-less kinds sort last);
-  // skip guide-less kinds and keep one entry per kind.
-  const entries = useMemo(() => {
-    const seen = new Set<string>();
-    const out: RegisteredWorkspaceTab[] = [];
-    for (const definition of tabs) {
-      if (!definition.guide || seen.has(definition.kind)) continue;
-      seen.add(definition.kind);
-      out.push(definition);
-    }
-    return out;
-  }, [tabs]);
+  const entries = useMemo<RegisteredWorkspaceTab[]>(
+    () => listOpenableWorkspaceKinds(),
+    [tabs],
+  );
 
   return (
     <div

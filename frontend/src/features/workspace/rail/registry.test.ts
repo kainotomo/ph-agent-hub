@@ -5,6 +5,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getWorkspaceTabByKind,
+  listOpenableWorkspaceKinds,
   listWorkspaceKinds,
   listWorkspaceTabs,
   registerWorkspaceTab,
@@ -143,6 +144,37 @@ describe("getWorkspaceTabByKind / listWorkspaceKinds", () => {
     expect(getWorkspaceTabByKind("terminal")?.bodyLayout).toBe("fill");
     // No bodyLayout => the panel keeps scrolling (the default).
     expect(getWorkspaceTabByKind("files")?.bodyLayout).toBeUndefined();
+  });
+});
+
+describe("listOpenableWorkspaceKinds (Issue #769)", () => {
+  it("returns only guide-bearing kinds", () => {
+    register({
+      id: "@t/files-open",
+      kind: "files",
+      guide: { order: 10, description: "Browse the session workspace." },
+    });
+    register({ id: "@t/preview-closed", kind: "preview" });
+
+    const kinds = listOpenableWorkspaceKinds().map((d) => d.kind);
+    expect(kinds).toContain("files");
+    expect(kinds).not.toContain("preview");
+  });
+
+  it("lists one entry per kind in guide order", () => {
+    register({
+      id: "@t/terminal-open",
+      kind: "terminal",
+      guide: { order: 20, description: "terminal" },
+    });
+    register({
+      id: "@t/files-open",
+      kind: "files",
+      guide: { order: 10, description: "files" },
+    });
+
+    const kinds = listOpenableWorkspaceKinds().map((d) => d.kind);
+    expect(kinds).toEqual(["files", "terminal"]);
   });
 });
 

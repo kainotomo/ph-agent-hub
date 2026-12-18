@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerWorkspaceTab } from "./registry";
 import { getSessionRailStore } from "./store";
 import type { WorkspaceTabDefinition, WorkspaceTabInstance } from "./types";
+import { WorkspaceRail } from "./WorkspaceRail";
 import { WorkspaceTabStrip } from "./WorkspaceTabStrip";
 import { previewTabDefinition } from "../preview";
 
@@ -86,6 +87,23 @@ describe("Workspace rail — initialParams", () => {
 describe("Workspace rail — preview tab is file-owned", () => {
   it("does not offer the preview tab as a stand-alone guide entry", () => {
     expect(previewTabDefinition.guide).toBeUndefined();
+  });
+
+  it("does not show a preview button in the collapsed strip (Issue #769)", () => {
+    render(
+      <WorkspaceRail
+        sessionId="strip-preview"
+        workspaceConnectionId="conn-1"
+      />,
+    );
+
+    expect(screen.getByTestId("workspace-rail-strip")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("workspace-rail-kind-preview"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Preview" }),
+    ).not.toBeInTheDocument();
   });
 });
 

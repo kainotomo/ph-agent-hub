@@ -11,10 +11,12 @@
 # Dependencies: httpx (already installed)
 # =============================================================================
 
+import asyncio
 import base64
 import hashlib
 import logging
 import re
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -2466,6 +2468,10 @@ def build_github_tools(
         message: str,
         files: list[dict],
         expected_head_sha: str = "",
+        author_name: str = "",
+        author_email: str = "",
+        committer_name: str = "",
+        committer_email: str = "",
     ) -> dict:
         """Create one GitHub commit that writes or deletes multiple files on a branch.
 
@@ -2500,14 +2506,25 @@ def build_github_tools(
                 ``committed`` is false.
             expected_head_sha: Optional branch head SHA; refuse with
                 ``head_mismatch`` if the branch moved.
+            author_name: Optional git author name; must be passed together
+                with ``author_email``.
+            author_email: Optional git author email.
+            committer_name: Optional git committer name; must be passed
+                together with ``committer_email``.
+            committer_email: Optional git committer email.
 
         Returns:
             A dict with ``branch``, ``commit_sha``, ``parent_sha``,
             ``files`` (path/action, and ``replacements``/``before_sha``/
-            ``after_sha`` for ``edited``), ``committed: true`` or an error
-            with ``stage`` and ``ref_updated: false`` when the branch was not
-            changed.  ``committed: false`` with ``note`` means every entry was
-            a no-op.
+            ``after_sha`` for ``edited``), ``author``, ``committer``,
+            ``committed: true`` or an error with ``stage`` and
+            ``ref_updated: false`` when the branch was not changed.
+            ``committed: false`` with ``note`` means every entry was a no-op.
+
+        Without an explicit author the commit is attributed to the token's
+        GitHub identity; the local git identity is never inferred here, so
+        pass ``author_name``/``author_email`` to keep authorship.  The commit
+        date is chosen by GitHub.
         """
         repo_clean = (repo or "").strip()
         branch_clean = _normalize_ref_name(branch, "refs/heads/")
@@ -2519,6 +2536,35 @@ def build_github_tools(
             return _validation_error("No branch provided", repo_clean, branch=branch)
         if not message_clean:
             return _validation_error("No commit message provided", repo_clean, branch=branch_clean)
+
+        def _identity(name: str, email: str, role: str) -> tuple[dict[str, str] | None, dict | None]:
+            name_clean = (name or "").strip()
+            email_clean = (email or "").strip()
+            if not name_clean and not email_clean:
+                return None, None
+            if not name_clean or not email_clean:
+                return None, _validation_error(
+                    f"{role}_name and {role}_email must be provided together",
+                    repo_clean,
+                    branch=branch_clean,
+                )
+            if "@" not in email_clean:
+                return None, _validation_error(
+                    f"{role}_email '{email_clean}' is not an email address",
+                    repo_clean,
+                    branch=branch_clean,
+                )
+            return {"name": name_clean, "email": email_clean}, None
+
+        author_obj, author_err = _identity(author_name, author_email, "author")
+        if author_err is not None:
+            return author_err
+        committer_obj, committer_err = _identity(
+            committer_name, committer_email, "committer"
+        )
+        if committer_err is not None:
+            return committer_err
+
         if not _check_repo_allowed(repo_clean, allowed_repos):
             return _delivery_error(
                 "repo_not_allowed",
@@ -3068,15 +3114,22 @@ def build_github_tools(
             err["ref_updated"] = False
             return err
 
+        commit_payload: dict[str, Any] = {
+            "message": message_clean,
+            "tree": new_tree_sha,
+            "parents": [head_sha],
+        }
+        # Issue #770 — carry the author/committer when the caller supplied
+        # one.  GitHub fills the date; neither field is sent unless asked for.
+        if author_obj is not None:
+            commit_payload["author"] = author_obj
+        if committer_obj is not None:
+            commit_payload["committer"] = committer_obj
         commit_result = await _github_request(
             f"/repos/{repo_clean}/git/commits",
             token_value,
             method="POST",
-            json_data={
-                "message": message_clean,
-                "tree": new_tree_sha,
-                "parents": [head_sha],
-            },
+            json_data=commit_payload,
             timeout=timeout,
             api_base=api_base,
             repo=repo_clean,
@@ -3127,7 +3180,7 @@ def build_github_tools(
                 ).strip()
             return _with_fallback(patch_result, repo_clean, branch=branch_clean)
 
-        return {
+        result_payload: dict[str, Any] = {
             "branch": branch_clean,
             "commit_sha": new_commit_sha,
             "parent_sha": head_sha,
@@ -3135,8 +3188,11 @@ def build_github_tools(
             "count": len(written),
             "committed": True,
             "message": message_clean,
+            "author": author_obj,
+            "committer": committer_obj,
             "rate_limit_remaining": patch_result.get("rate_limit_remaining", last_rate),
         }
+        return result_payload
 
     # ------------------------------------------------------------------
     @tool
@@ -3654,6 +3710,173 @@ def build_github_tools(
             ),
         }
 
+    # ------------------------------------------------------------------
+    @tool
+    async def wait_for_workflow_run(
+        repo: str,
+        run_id: int = 0,
+        branch: str = "",
+        timeout_seconds: int = 60,
+        poll_seconds: int = 5,
+    ) -> dict:
+        """Wait briefly for a GitHub Actions workflow run to finish, then report it.
+
+        Polls at most ``timeout_seconds`` (capped at 60) so the call stays
+        inside the tool timeout.  When the run has not finished in time the
+        answer is ``state: "in_progress"`` with the run id: call again rather
+        than assuming success.  Use ``list_workflow_runs`` to find a run id or
+        to inspect older runs.
+
+        Note: Workflow runs are currently only supported for GitHub.
+        GitLab support may be added in a future update.
+
+        Args:
+            repo: Repository in "owner/name" format.
+            run_id: Workflow run id; 0 means "the newest run" (of ``branch``
+                    when a branch is given).
+            branch: Branch to pick the newest run from when ``run_id`` is 0.
+            timeout_seconds: How long to wait, 1-60 (default 60).
+            poll_seconds: Delay between polls, 1-15 (default 5).
+
+        Returns:
+            A dict with ``state`` (``completed``, ``in_progress`` or
+            ``not_found``), ``run_id``, ``name``, ``status``, ``conclusion``,
+            ``head_sha``, ``head_branch``, ``html_url``, ``failed_jobs``
+            (names, at most 5, only on failure) and ``rate_limit_remaining``.
+        """
+        repo_clean = (repo or "").strip()
+        branch_clean = (branch or "").strip()
+        if not repo_clean:
+            return _err("validation_error", "No repository provided")
+        if not _check_repo_allowed(repo_clean, allowed_repos):
+            return _err(
+                "repo_not_allowed",
+                f"Repository '{repo_clean}' is not in the allowed list",
+            )
+        if is_gitlab:
+            return {"error": "Workflow runs via GitLab are not yet supported"}
+
+        try:
+            run_id_value = int(run_id or 0)
+        except (TypeError, ValueError):
+            return _err("validation_error", "run_id must be an integer")
+        try:
+            timeout_value = float(timeout_seconds if timeout_seconds else 60)
+        except (TypeError, ValueError):
+            timeout_value = 60.0
+        try:
+            poll_value = float(poll_seconds if poll_seconds else 5)
+        except (TypeError, ValueError):
+            poll_value = 5.0
+        timeout_value = max(1.0, min(60.0, timeout_value))
+        poll_value = max(1.0, min(15.0, poll_value))
+
+        token_value = _resolve_github_token()
+        if run_id_value > 0:
+            endpoint = f"/repos/{repo_clean}/actions/runs/{run_id_value}"
+        else:
+            endpoint = f"/repos/{repo_clean}/actions/runs?per_page=1"
+            if branch_clean:
+                endpoint += f"&branch={quote(branch_clean, safe='')}"
+
+        deadline = time.monotonic() + timeout_value
+        last_status = ""
+        while True:
+            result = await _github_request(
+                endpoint,
+                token_value,
+                timeout=timeout,
+                api_base=api_base,
+                repo=repo_clean,
+                resource="workflow_run",
+            )
+            if "error" in result:
+                return result
+            data = result.get("data") or {}
+            if not isinstance(data, dict):
+                data = {}
+            if run_id_value > 0:
+                item = data if data.get("id") is not None else None
+            else:
+                runs = data.get("workflow_runs") or []
+                item = runs[0] if isinstance(runs, list) and runs else None
+            if item is None:
+                return {
+                    "state": "not_found",
+                    "run_id": run_id_value or None,
+                    "branch": branch_clean,
+                    "note": (
+                        "No workflow run was found for that branch yet. Check "
+                        "again, or call list_workflow_runs."
+                    ),
+                    "rate_limit_remaining": result.get(
+                        "rate_limit_remaining", "unknown"
+                    ),
+                }
+
+            summary = {
+                "run_id": item.get("id"),
+                "name": item.get("name", ""),
+                "status": item.get("status", ""),
+                "conclusion": item.get("conclusion"),
+                "head_sha": item.get("head_sha", ""),
+                "head_branch": item.get("head_branch", ""),
+                "html_url": item.get("html_url", ""),
+            }
+            last_status = str(summary["status"] or "")
+            if last_status == "completed":
+                completed: dict[str, Any] = {
+                    "state": "completed",
+                    **summary,
+                    "rate_limit_remaining": result.get(
+                        "rate_limit_remaining", "unknown"
+                    ),
+                }
+                # Issue #770 — job names are only worth an extra API call when
+                # the run actually failed.
+                if summary["conclusion"] == "failure" and summary["run_id"]:
+                    failed_jobs: list[str] = []
+                    jobs_result = await _github_request(
+                        f"/repos/{repo_clean}/actions/runs/{summary['run_id']}/jobs"
+                        "?per_page=100",
+                        token_value,
+                        timeout=timeout,
+                        api_base=api_base,
+                        repo=repo_clean,
+                        resource="workflow_run",
+                    )
+                    if "error" not in jobs_result:
+                        jobs_data = jobs_result.get("data") or {}
+                        jobs = (
+                            jobs_data.get("jobs")
+                            if isinstance(jobs_data, dict)
+                            else None
+                        ) or []
+                        for job in jobs:
+                            if not isinstance(job, dict):
+                                continue
+                            if job.get("conclusion") in ("failure", "timed_out"):
+                                failed_jobs.append(str(job.get("name") or ""))
+                        failed_jobs = failed_jobs[:5]
+                    completed["failed_jobs"] = failed_jobs
+                return completed
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "state": "in_progress",
+                    **summary,
+                    "note": (
+                        "The run is still going; call again later with "
+                        "wait_for_workflow_run (or use list_workflow_runs) to "
+                        "see the result."
+                    ),
+                    "rate_limit_remaining": result.get(
+                        "rate_limit_remaining", "unknown"
+                    ),
+                }
+            await asyncio.sleep(min(poll_value, remaining))
+
     return [
         search_code,
         list_issues,
@@ -3679,4 +3902,5 @@ def build_github_tools(
         create_release,
         # Issue #770 additions — appended so existing positions stay stable.
         delete_branch,
+        wait_for_workflow_run,
     ]

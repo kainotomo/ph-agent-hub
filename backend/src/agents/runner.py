@@ -2233,6 +2233,13 @@ def _build_workspace_delivery_block(session_data: dict) -> str | None:
         "4. `ref_not_found` means the branch/tag/commit is missing on the remote "
         "(often not pushed yet); `no_credentials` or `network_unreachable` means "
         "the hub itself cannot act.",
+        "5. After a merge, a tag or a release, check CI with "
+        "`list_workflow_runs` or `wait_for_workflow_run` and report the "
+        "conclusion. Do not call delivery done from a merge alone.",
+        "6. `git push --force-with-lease` fails with `stale info` when "
+        "`origin/<branch>` was never fetched locally: run "
+        "`git fetch origin <branch>` first, or use plain `--force` only after "
+        "comparing blob SHAs.",
     ])
 
 

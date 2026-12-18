@@ -203,6 +203,15 @@ class TestWorkspaceDeliveryBlock:
         assert "fallback_commands" in block
         assert "ref_not_found" in block
 
+    def test_bound_workspace_mentions_ci_and_lease(self):
+        block = _build_workspace_delivery_block(
+            _session(workspace_connection_id="conn-1")
+        )
+        assert block is not None
+        assert "wait_for_workflow_run" in block
+        assert "stale info" in block
+        assert "git fetch origin" in block
+
     def test_no_workspace_connection_returns_none(self):
         assert _build_workspace_delivery_block(_session()) is None
 

@@ -360,14 +360,16 @@ def test_delivery_verbs_are_registered_after_existing_ones(tools):
         "create_release",
     ):
         assert name in tools
-    # Appended after the pre-existing 15 verbs.
-    assert names[-6:] == [
+    # Appended after the pre-existing 15 verbs, in issue order.
+    assert names[-7:] == [
         "get_repo_access",
         "create_branch",
         "commit_files",
         "create_tag",
         "create_release",
+        # Issue #770 additions — appended so existing positions stay stable.
         "delete_branch",
+        "wait_for_workflow_run",
     ]
 
 
@@ -1668,3 +1670,211 @@ async def test_commit_files_edits_falls_back_to_blob_api_above_one_mib(tools):
     assert result["committed"] is True
     blob_url = client.get.await_args_list[3].args[0]
     assert f"/git/blobs/{old_sha}" in blob_url
+
+
+# ===========================================================================
+# Issue #770 — commit author/committer + wait_for_workflow_run
+# ===========================================================================
+
+
+def _commit_chain(*, commit_post_index: int = 2):
+    """get: head, commit-tree; post: blob, tree, commit; patch: ref."""
+    return _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+        ],
+        post=[
+            _resp(status_code=201, json_data={"sha": "blob-sha"}),
+            _resp(status_code=201, json_data={"sha": "new-tree"}),
+            _resp(status_code=201, json_data={"sha": "new-commit"}),
+        ],
+        patch=_resp(json_data={"ref": "refs/heads/issue/770"}),
+    )
+
+
+def _with_blob_sha(monkeypatch, text: str):
+    from src.tools.github import _git_blob_sha
+
+    monkeypatch.setattr("src.tools.github._git_blob_sha", lambda data: "blob-sha")
+
+
+async def test_commit_files_sends_author_and_committer(tools, monkeypatch):
+    monkeypatch.setattr("src.tools.github._git_blob_sha", lambda data: "blob-sha")
+    client = _commit_chain()
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="fix: thing",
+            files=[{"path": "a.txt", "content": "x"}],
+            author_name="Ada Lovelace",
+            author_email="ada@example.com",
+            committer_name="Grace Hopper",
+            committer_email="grace@example.com",
+        )
+    assert result["committed"] is True
+    commit_payload = client.post.await_args_list[2].kwargs["json"]
+    assert commit_payload["author"] == {
+        "name": "Ada Lovelace",
+        "email": "ada@example.com",
+    }
+    assert commit_payload["committer"] == {
+        "name": "Grace Hopper",
+        "email": "grace@example.com",
+    }
+    assert result["author"]["name"] == "Ada Lovelace"
+
+
+async def test_commit_files_without_author_omits_identity_keys(tools, monkeypatch):
+    monkeypatch.setattr("src.tools.github._git_blob_sha", lambda data: "blob-sha")
+    client = _commit_chain()
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="fix: thing",
+            files=[{"path": "a.txt", "content": "x"}],
+        )
+    assert result["committed"] is True
+    commit_payload = client.post.await_args_list[2].kwargs["json"]
+    assert "author" not in commit_payload
+    assert "committer" not in commit_payload
+
+
+async def test_commit_files_author_name_without_email_is_validation_error(tools):
+    client = _seq_client()
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="fix: thing",
+            files=[{"path": "a.txt", "content": "x"}],
+            author_name="Ada Lovelace",
+        )
+    assert result["error_kind"] == "validation_error"
+    assert "author_email" in result["error"]
+    assert client.get.await_count == 0
+
+
+async def test_commit_files_author_email_without_at_is_validation_error(tools):
+    result = await tools["commit_files"](
+        repo="owner/repo",
+        branch="issue/770",
+        message="fix: thing",
+        files=[{"path": "a.txt", "content": "x"}],
+        author_name="Ada",
+        author_email="not-an-email",
+    )
+    assert result["error_kind"] == "validation_error"
+
+
+# ------------------------------------------------------- wait_for_workflow_run
+
+
+async def test_wait_for_workflow_run_returns_completed_run(tools):
+    client = _seq_client(
+        get=[
+            _resp(
+                json_data={
+                    "id": 42,
+                    "name": "CI",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "head_sha": "abc",
+                    "head_branch": "issue/770",
+                    "html_url": "https://github.com/owner/repo/actions/runs/42",
+                }
+            )
+        ]
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["wait_for_workflow_run"](
+            repo="owner/repo", run_id=42, timeout_seconds=1, poll_seconds=1
+        )
+    assert result["state"] == "completed"
+    assert result["conclusion"] == "success"
+    assert result["run_id"] == 42
+    assert "failed_jobs" not in result
+
+
+async def test_wait_for_workflow_run_failure_lists_failed_jobs(tools):
+    client = _seq_client(
+        get=[
+            _resp(
+                json_data={
+                    "id": 42,
+                    "name": "CI",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_sha": "abc",
+                    "head_branch": "issue/770",
+                }
+            ),
+            _resp(
+                json_data={
+                    "jobs": [
+                        {"name": "backend", "conclusion": "failure"},
+                        {"name": "frontend", "conclusion": "success"},
+                    ]
+                }
+            ),
+        ]
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["wait_for_workflow_run"](
+            repo="owner/repo", run_id=42, timeout_seconds=1, poll_seconds=1
+        )
+    assert result["state"] == "completed"
+    assert result["conclusion"] == "failure"
+    assert result["failed_jobs"] == ["backend"]
+
+
+async def test_wait_for_workflow_run_times_out_as_in_progress(tools, monkeypatch):
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("src.tools.github.asyncio.sleep", _no_sleep)
+    in_progress = _resp(
+        json_data={
+            "id": 42,
+            "name": "CI",
+            "status": "in_progress",
+            "conclusion": None,
+            "head_sha": "abc",
+            "head_branch": "issue/770",
+        }
+    )
+    client = _seq_client(get=in_progress)
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["wait_for_workflow_run"](
+            repo="owner/repo", run_id=42, timeout_seconds=1, poll_seconds=1
+        )
+    assert result["state"] == "in_progress"
+    assert result["run_id"] == 42
+    assert "call again" in result["note"]
+
+
+async def test_wait_for_workflow_run_unknown_branch_is_not_found(tools):
+    client = _seq_client(get=_resp(json_data={"workflow_runs": []}))
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["wait_for_workflow_run"](
+            repo="owner/repo", branch="issue/770", timeout_seconds=1, poll_seconds=1
+        )
+    assert result["state"] == "not_found"
+
+
+async def test_wait_for_workflow_run_rejects_repo_outside_allowlist(tools):
+    result = await tools["wait_for_workflow_run"](repo="other/repo", run_id=1)
+    assert result["error_kind"] == "repo_not_allowed"
+
+
+async def test_wait_for_workflow_run_rejects_gitlab():
+    from src.tools.github import build_github_tools
+
+    gitlab = {
+        t.name: t
+        for t in build_github_tools({"provider": "gitlab", "token": "t"})
+    }
+    result = await gitlab["wait_for_workflow_run"](repo="owner/repo", run_id=1)
+    assert "GitLab" in result["error"]

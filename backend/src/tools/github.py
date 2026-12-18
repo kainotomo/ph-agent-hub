@@ -46,6 +46,12 @@ _REF_404_RE = re.compile(
 )
 _REPO_404_RE = re.compile(r"(?i)(repository not found|not found.*repository)")
 
+# Issue #770 — set when a configured GitHub App could not mint a token.
+# ``_github_request`` reports this instead of a bare ``no_credentials`` so
+# the model learns the real reason (bad key, app not installed, ...).  It
+# is cleared at the start of every token resolution.
+_TOKEN_FAILURE: dict[str, Any] | None = None
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -313,6 +319,15 @@ async def _github_request(
         headers["Authorization"] = f"Bearer {token}"
 
     url = f"{api_base.rstrip('/')}{endpoint}"
+
+    if not token and _TOKEN_FAILURE:
+        return _err(
+            str(_TOKEN_FAILURE.get("code") or "no_credentials"),
+            str(
+                _TOKEN_FAILURE.get("message")
+                or "No GitHub credentials are available for this tool."
+            ),
+        )
 
     if not token and method.upper() != "GET":
         return _err(
@@ -716,6 +731,11 @@ def build_github_tools(
             - ``api_base`` (str): Custom API base URL (for self-hosted instances)
             - ``allowed_repos`` (list[str]): Repo allowlist patterns
             - ``timeout`` (float): Request timeout in seconds (default 30)
+            - ``github_app_id`` / ``github_app_installation_id`` /
+              ``github_app_private_key``: GitHub App installation-token
+              credentials (Issue #770).  When all three are set the App token
+              is used below the per-user credential and above ``token`` (a
+              failing App is a hard error, never a silent PAT fallback).
         user_credentials: Optional list of ``UserToolCredential`` ORM
             instances. Per-user tokens take precedence over the tenant-level
             ``tool_config`` token (Issue #434).
@@ -738,8 +758,17 @@ def build_github_tools(
     # ------------------------------------------------------------------
     # Per-user token resolution (Phase 1: user creds, Phase 2: tenant config)
     # ------------------------------------------------------------------
-    def _resolve_token_and_source() -> tuple[str, str]:
-        """Return ``(source, token)`` where source is user/tenant/none."""
+    async def _resolve_token_and_source() -> tuple[str, str]:
+        """Return ``(source, token)`` where source is user/app/tenant/none.
+
+        Order (Issue #770): a connected per-user credential, then a configured
+        GitHub App installation token, then the tenant PAT.  An App that is
+        configured but fails to mint is recorded in ``_TOKEN_FAILURE`` and no
+        fallback is attempted — the org usually blocks the PAT, so silently
+        using it would hide the real problem.
+        """
+        global _TOKEN_FAILURE
+        _TOKEN_FAILURE = None
         if user_credentials:
             import json as _json
 
@@ -757,14 +786,29 @@ def build_github_tools(
                 if access_token:
                     return "user", access_token
 
+        if not is_gitlab:
+            from ..services import github_app
+
+            if github_app.app_configured(config):
+                app_result = await github_app.installation_token(config)
+                if "error" in app_result:
+                    _TOKEN_FAILURE = {
+                        "code": app_result.get(
+                            "error_kind", "github_app_credentials_invalid"
+                        ),
+                        "message": app_result.get("error", ""),
+                    }
+                    return "app", ""
+                return "app", str(app_result.get("token", "") or "")
+
         # Fall back to tenant-level token (already resolved above)
         if token:
             return "tenant", token
         return "none", ""
 
-    def _resolve_github_token() -> str:
-        """Return the effective token — per-user credential or tenant fallback."""
-        return _resolve_token_and_source()[1]
+    async def _resolve_github_token() -> str:
+        """Return the effective token from user credential, App or tenant PAT."""
+        return (await _resolve_token_and_source())[1]
 
     def _delivery_error(
         kind: str,
@@ -816,7 +860,7 @@ def build_github_tools(
             encoded_repo = quote(repo.replace("/", "%2F"))
             result = await _gitlab_request(
                 f"/projects/{encoded_repo}/search?scope=blobs&search={encoded_query}",
-                _resolve_github_token(),
+                await _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
             )
@@ -825,7 +869,7 @@ def build_github_tools(
             encoded_query = quote(f"{query} repo:{repo}")
             result = await _github_request(
                 f"/search/code?q={encoded_query}",
-                _resolve_github_token(),
+                await _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
             )
@@ -881,14 +925,14 @@ def build_github_tools(
             encoded_repo = quote(repo.replace("/", "%2F"))
             result = await _gitlab_request(
                 f"/projects/{encoded_repo}/issues?state={state}&per_page={per_page}",
-                _resolve_github_token(),
+                await _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
             )
         else:
             result = await _github_request(
                 f"/repos/{repo}/issues?state={state}&per_page={per_page}",
-                _resolve_github_token(),
+                await _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
                 repo=repo,
@@ -971,7 +1015,7 @@ def build_github_tools(
             encoded_ref = quote(ref, safe="")
             result = await _gitlab_request(
                 f"/projects/{encoded_repo}/repository/files/{encoded_path}/raw?ref={encoded_ref}",
-                _resolve_github_token(),
+                await _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
             )
@@ -984,7 +1028,7 @@ def build_github_tools(
         else:
             result = await _github_request(
                 f"/repos/{repo}/contents/{path}?ref={ref}",
-                _resolve_github_token(),
+                await _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
                 repo=repo,
@@ -1051,14 +1095,14 @@ def build_github_tools(
             encoded_repo = quote(repo.replace("/", "%2F"))
             result = await _gitlab_request(
                 f"/projects/{encoded_repo}/merge_requests?state={state}&per_page={per_page}",
-                _resolve_github_token(),
+                await _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
             )
         else:
             result = await _github_request(
                 f"/repos/{repo}/pulls?state={state}&per_page={per_page}",
-                _resolve_github_token(),
+                await _resolve_github_token(),
                 timeout=timeout,
                 api_base=api_base,
                 repo=repo,
@@ -1139,7 +1183,7 @@ def build_github_tools(
 
         result = await _github_request(
             f"/repos/{repo}/issues",
-            _resolve_github_token(),
+            await _resolve_github_token(),
             method="POST",
             json_data={"title": title, "body": body},
             timeout=timeout,
@@ -1210,7 +1254,7 @@ def build_github_tools(
 
         result = await _github_request(
             f"/repos/{repo}/pulls",
-            _resolve_github_token(),
+            await _resolve_github_token(),
             method="POST",
             json_data=payload,
             timeout=timeout,
@@ -1278,7 +1322,7 @@ def build_github_tools(
 
         result = await _github_request(
             f"/repos/{repo}/issues/{issue_number}/comments",
-            _resolve_github_token(),
+            await _resolve_github_token(),
             method="POST",
             json_data={"body": body},
             timeout=timeout,
@@ -1355,7 +1399,7 @@ def build_github_tools(
 
         result = await _github_request(
             f"/repos/{repo}/contents/{path}",
-            _resolve_github_token(),
+            await _resolve_github_token(),
             method="PUT",
             json_data=payload,
             timeout=timeout,
@@ -1425,7 +1469,7 @@ def build_github_tools(
 
         result = await _github_request(
             f"/repos/{repo}/pulls/{pull_number}/merge",
-            _resolve_github_token(),
+            await _resolve_github_token(),
             method="PUT",
             json_data=payload,
             timeout=timeout,
@@ -1521,7 +1565,7 @@ def build_github_tools(
                          "to remove, or both."
             }
 
-        token_value = _resolve_github_token()
+        token_value = await _resolve_github_token()
         rate = "unknown"
 
         if add_names:
@@ -1629,7 +1673,7 @@ def build_github_tools(
 
         result = await _github_request(
             f"/repos/{repo}/issues/{issue_number}",
-            _resolve_github_token(),
+            await _resolve_github_token(),
             timeout=timeout,
             api_base=api_base,
             repo=repo,
@@ -1727,7 +1771,7 @@ def build_github_tools(
 
         result = await _github_request(
             f"/repos/{repo}/issues/{issue_number}",
-            _resolve_github_token(),
+            await _resolve_github_token(),
             method="PATCH",
             json_data=payload,
             timeout=timeout,
@@ -1793,7 +1837,7 @@ def build_github_tools(
 
         result = await _github_request(
             endpoint,
-            _resolve_github_token(),
+            await _resolve_github_token(),
             timeout=timeout,
             api_base=api_base,
             repo=repo,
@@ -1865,7 +1909,7 @@ def build_github_tools(
 
         result = await _github_request(
             f"/repos/{repo}/pulls/{pull_number}",
-            _resolve_github_token(),
+            await _resolve_github_token(),
             timeout=timeout,
             api_base=api_base,
             repo=repo,
@@ -1951,7 +1995,7 @@ def build_github_tools(
 
         result = await _github_request(
             endpoint,
-            _resolve_github_token(),
+            await _resolve_github_token(),
             timeout=timeout,
             api_base=api_base,
             repo=repo,
@@ -2148,8 +2192,19 @@ def build_github_tools(
             })
             return _finalize()
 
-        source, token_value = _resolve_token_and_source()
+        source, token_value = await _resolve_token_and_source()
         report["token"]["source"] = source
+        if not token_value and _TOKEN_FAILURE:
+            report["blockers"].append({
+                "code": str(
+                    _TOKEN_FAILURE.get("code") or "github_app_credentials_invalid"
+                ),
+                "message": str(
+                    _TOKEN_FAILURE.get("message")
+                    or "The GitHub App token could not be minted."
+                ),
+            })
+            return _finalize()
         if not token_value:
             report["blockers"].append({
                 "code": "no_token",
@@ -2183,6 +2238,12 @@ def build_github_tools(
         report["token"]["valid"] = True
         scopes = repo_result.get("oauth_scopes")
         report["token"]["scopes"] = scopes
+        if source == "app":
+            report["warnings"].append(
+                "Using a GitHub App installation token: its permissions come "
+                "from the App installation rather than OAuth scopes, so no "
+                "scope check applies and scopes is null."
+            )
         data = repo_result.get("data") or {}
         if not isinstance(data, dict):
             data = {}
@@ -2235,7 +2296,12 @@ def build_github_tools(
                 "message": f"Repository '{repo_clean}' is archived; GitHub "
                            "refuses writes to archived repositories.",
             })
-        if isinstance(scopes, list) and private and "repo" not in scopes:
+        if (
+            source != "app"
+            and isinstance(scopes, list)
+            and private
+            and "repo" not in scopes
+        ):
             blockers.append({
                 "code": "token_missing_repo_scope",
                 "message": "The token's scopes do not include 'repo', which a "
@@ -2367,7 +2433,7 @@ def build_github_tools(
                 repo=repo_clean,
                 branch=branch_clean,
             )
-        token_value = _resolve_token_and_source()[1]
+        token_value = (await _resolve_token_and_source())[1]
         if not token_value:
             return _delivery_error(
                 "no_credentials",
@@ -2714,7 +2780,7 @@ def build_github_tools(
                 "expected_blob_sha": expected_blob_sha,
             })
 
-        token_value = _resolve_token_and_source()[1]
+        token_value = (await _resolve_token_and_source())[1]
         if not token_value:
             return _delivery_error(
                 "no_credentials",
@@ -3241,7 +3307,7 @@ def build_github_tools(
                 repo=repo_clean,
                 tag=tag_clean,
             )
-        token_value = _resolve_token_and_source()[1]
+        token_value = (await _resolve_token_and_source())[1]
         if not token_value:
             return _delivery_error(
                 "no_credentials",
@@ -3441,7 +3507,7 @@ def build_github_tools(
                 repo=repo_clean,
                 tag=tag_clean,
             )
-        token_value = _resolve_token_and_source()[1]
+        token_value = (await _resolve_token_and_source())[1]
         if not token_value:
             return _delivery_error(
                 "no_credentials",
@@ -3596,7 +3662,7 @@ def build_github_tools(
                 repo=repo_clean,
                 branch=branch_clean,
             )
-        token_value = _resolve_token_and_source()[1]
+        token_value = (await _resolve_token_and_source())[1]
         if not token_value:
             return _delivery_error(
                 "no_credentials",
@@ -3771,7 +3837,7 @@ def build_github_tools(
         timeout_value = max(1.0, min(60.0, timeout_value))
         poll_value = max(1.0, min(15.0, poll_value))
 
-        token_value = _resolve_github_token()
+        token_value = await _resolve_github_token()
         if run_id_value > 0:
             endpoint = f"/repos/{repo_clean}/actions/runs/{run_id_value}"
         else:

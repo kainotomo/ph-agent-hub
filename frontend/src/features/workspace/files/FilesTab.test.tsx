@@ -19,6 +19,10 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { WorkspaceRail } from "../rail/WorkspaceRail";
+import {
+  ComposerReferenceContext,
+  type WorkspaceReference,
+} from "../reference";
 import { registerWorkspaceTab } from "../rail/registry";
 import { unregisterPreviewTab } from "../preview";
 import { getSessionRailStore } from "../rail/store";
@@ -142,6 +146,22 @@ function openFilesTab(sessionId: string) {
   const store = getSessionRailStore(sessionId);
   store.openTab("files", {});
   return store;
+}
+
+function renderRailWithComposer(
+  sessionId: string,
+  insertReference: (ref: WorkspaceReference) => void,
+) {
+  return render(
+    <ComposerReferenceContext.Provider value={{ insertReference }}>
+      <WorkspaceRail
+        sessionId={sessionId}
+        workspaceConnectionId="conn-1"
+        workspaceName="MyBox"
+        workspacePath="app"
+      />
+    </ComposerReferenceContext.Provider>,
+  );
 }
 
 function renderRail(
@@ -688,5 +708,130 @@ describe("FilesTab — keyboard and preview hook", () => {
     } finally {
       restorePreview();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #754 — referencing a row in the message box
+// ---------------------------------------------------------------------------
+
+describe("FilesTab — reference in the message (Issue #754)", () => {
+  it("shows no reference action and ignores R without a composer", async () => {
+    const user = userEvent.setup();
+    const sessionId = newSessionId();
+    useListings({
+      "": listing("", [directory("src"), file("README.md")]),
+      src: listing("src", [file("main.ts")]),
+    });
+    openFilesTab(sessionId);
+    renderRail(sessionId);
+
+    const row = await screen.findByTestId("workspace-files-row-README.md");
+    expect(
+      screen.queryByTestId("workspace-files-reference-README.md"),
+    ).not.toBeInTheDocument();
+
+    row.focus();
+    await user.keyboard("r");
+    // Nothing opened, nothing toggled, no crash.
+    expect(screen.getByTestId("workspace-files-tree")).toBeInTheDocument();
+    expect(getSessionRailStore(sessionId).getSnapshot().tabs).toHaveLength(1);
+  });
+
+  it("references a file and a folder from the row button without opening them", async () => {
+    const user = userEvent.setup();
+    const insertReference = vi.fn();
+    const sessionId = newSessionId();
+    useListings({
+      "": listing("", [directory("src"), file("README.md")]),
+      src: listing("src", [file("main.ts")]),
+    });
+    openFilesTab(sessionId);
+    const store = getSessionRailStore(sessionId);
+    renderRailWithComposer(sessionId, insertReference);
+
+    await user.click(
+      await screen.findByTestId("workspace-files-reference-README.md"),
+    );
+    expect(insertReference).toHaveBeenCalledTimes(1);
+    expect(insertReference).toHaveBeenCalledWith({
+      path: "README.md",
+      type: "file",
+    });
+    // Clicking the action must not also activate the row.
+    expect(
+      store.getSnapshot().tabs.filter((tab) => tab.kind === "preview"),
+    ).toHaveLength(0);
+
+    await user.click(screen.getByTestId("workspace-files-reference-src"));
+    expect(insertReference).toHaveBeenLastCalledWith({
+      path: "src",
+      type: "directory",
+    });
+    // The folder stayed collapsed: the action did not toggle it.
+    expect(listCalls("src")).toBe(0);
+  });
+
+  it("references the focused row with the R key", async () => {
+    const user = userEvent.setup();
+    const insertReference = vi.fn();
+    const sessionId = newSessionId();
+    useListings({ "": listing("", [file("README.md"), file("notes.txt")]) });
+    openFilesTab(sessionId);
+    renderRailWithComposer(sessionId, insertReference);
+
+    const row = await screen.findByTestId("workspace-files-row-notes.txt");
+    row.focus();
+    await user.keyboard("r");
+
+    expect(insertReference).toHaveBeenCalledTimes(1);
+    expect(insertReference).toHaveBeenCalledWith({
+      path: "notes.txt",
+      type: "file",
+    });
+  });
+
+  it("references a search result row with its button and the R key", async () => {
+    const user = userEvent.setup();
+    const insertReference = vi.fn();
+    workspaceMocks.searchSessionFiles.mockResolvedValue({
+      matches: [
+        { path: "src/app.ts", type: "file" },
+        { path: "src", type: "directory" },
+      ],
+      truncated: false,
+      incomplete: false,
+      limit: 500,
+    });
+    useListings({ "": listing("", [directory("src")]) });
+    const sessionId = newSessionId();
+    openFilesTab(sessionId);
+    renderRailWithComposer(sessionId, insertReference);
+
+    await user.click(
+      await screen.findByTestId("workspace-files-search-toggle"),
+    );
+    await user.type(
+      screen.getByTestId("workspace-files-search-input"),
+      "app",
+    );
+
+    await user.click(
+      await screen.findByTestId(
+        "workspace-files-search-reference-src/app.ts",
+      ),
+    );
+    expect(insertReference).toHaveBeenCalledWith({
+      path: "src/app.ts",
+      type: "file",
+    });
+
+    const directoryRow = screen.getByTestId("workspace-files-search-row-src");
+    directoryRow.focus();
+    await user.keyboard("r");
+    expect(insertReference).toHaveBeenLastCalledWith({
+      path: "src",
+      type: "directory",
+    });
   });
 });

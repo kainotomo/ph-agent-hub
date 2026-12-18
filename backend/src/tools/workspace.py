@@ -178,6 +178,33 @@ def workspace_launch_spec(
     return helper_root, helper_workspace, access == "read_only"
 
 
+def workspace_tool_description(
+    connection_name: str,
+    ssh_user: str,
+    host: str,
+    helper_root: str,
+    session_dir: str | None,
+) -> str:
+    """Describe the root the workspace file tools resolve paths against.
+
+    Issue #754 — the model is told the path the user sees in the Files tab, so
+    the description has to name the root those paths are relative to.  For
+    ``ask``/``workspace`` sessions the helper root *is* the session directory
+    (``workspace_launch_spec``); for ``full``/``read_only`` it is the
+    connection root and the session directory is only the starting cwd.  The
+    old description always printed ``connection.root_path``, which is wrong in
+    the first case and silent about the directory in the second.
+    """
+
+    base = f"Remote workspace {connection_name} ({ssh_user}@{host}:{helper_root})"
+    if session_dir:
+        return (
+            base + f"; the session directory is {session_dir} inside this root"
+            " — file tool paths are relative to this root"
+        )
+    return base
+
+
 def build_ssh_args(
     *,
     key_path: str,
@@ -468,7 +495,13 @@ async def build_workspace_mcp_tool(
                 tool_name_prefix="workspace",
                 command="ssh",
                 args=args,
-                description=f"Remote workspace {connection.name} ({connection.ssh_user}@{connection.host}:{connection.root_path})",
+                description=workspace_tool_description(
+                    connection.name,
+                    connection.ssh_user,
+                    connection.host,
+                    helper_root,
+                    helper_workspace,
+                ),
                 approval_mode="never_require",
                 # The helper's structured content is a short summary; the text
                 # block carries the actual command output / file content.

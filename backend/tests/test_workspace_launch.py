@@ -226,3 +226,48 @@ async def test_builder_launches_with_the_expected_boundary(
     assert meta["max_session_access"] == max_access
     assert meta["access"] == expected_access
     assert f"--state-key {ws.state_key('conn-1', 'user-1', 'sess-1')}" in remote
+
+
+def test_workspace_tool_description_names_the_root_the_tools_use():
+    """Issue #754 — the description names the root file paths are relative to."""
+
+    plain = ws.workspace_tool_description(
+        "MyBox", "phalo", "devbox", "/srv/repo", None
+    )
+    assert plain == "Remote workspace MyBox (phalo@devbox:/srv/repo)"
+    assert "session directory" not in plain
+
+    pinned = ws.workspace_tool_description(
+        "MyBox", "phalo", "devbox", "/srv/repo", "projects/app"
+    )
+    assert pinned.startswith(
+        "Remote workspace MyBox (phalo@devbox:/srv/repo)"
+    )
+    assert "projects/app" in pinned
+    assert "relative to this root" in pinned
+
+
+def test_workspace_tool_description_follows_the_launch_spec():
+    """`ask`/`workspace` narrow the root; `full`/`read_only` keep it."""
+
+    root = "/srv/app"
+
+    narrow_root, narrow_session, _ = ws.workspace_launch_spec(
+        root, "ask", "projects/repo"
+    )
+    narrow = ws.workspace_tool_description(
+        "Box", "u", "h", narrow_root, narrow_session
+    )
+    assert "(u@h:/srv/app/projects/repo)" in narrow
+    assert "session directory" not in narrow
+
+    wide_root, wide_session, _ = ws.workspace_launch_spec(
+        root, "full", "projects/repo"
+    )
+    wide = ws.workspace_tool_description("Box", "u", "h", wide_root, wide_session)
+    assert "(u@h:/srv/app)" in wide
+    assert "projects/repo" in wide
+
+    # No pinned directory: nothing extra is said.
+    empty = ws.workspace_tool_description("Box", "u", "h", root, None)
+    assert empty == "Remote workspace Box (u@h:/srv/app)"

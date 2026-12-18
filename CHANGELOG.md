@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.0] — 2026-12-18
+
+### Added
+
+- **Reference a workspace file or folder in a message (Issue #754)** — type
+  `@` in a workspace-bound chat's message box and pick from the session's
+  workspace tree (start typing to search; `↑`/`↓`, `Enter`/`Tab`, `Esc`), or
+  use the new **Reference in the message** action on a Files row (search
+  results too) / the `R` key. What is inserted is the session-root-relative
+  path in single backticks (`` `src/api/chat.py` ``, a folder with a trailing
+  slash) — a **pointer, not an attachment**: nothing is uploaded and no file is
+  read on the user's behalf. The path travels as ordinary message text, so
+  persistence, edit, retry, export/import and model switching need no schema
+  change, and the agent still opens the file with its own workspace tools under
+  the session's access level and review rules. Chips above the message box
+  mirror the references in the draft (closing one removes its path). The picker
+  and the rail action share `isWorkspaceRailVisible`, so they exist exactly
+  where the rail does. The workspace MCP tool description now names the root
+  its file tools resolve against (the pinned session directory for `ask` /
+  `workspace` sessions, the connection root plus the session directory for
+  `full` / `read_only`), so a cited path cannot silently resolve elsewhere.
+
 ## [4.6.2] — 2026-12-18
 
 ### Fixed

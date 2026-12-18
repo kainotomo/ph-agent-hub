@@ -648,10 +648,36 @@ list.
 
 | Tab | What it does |
 |---|---|
-| **Files** | A lazy tree rooted at the session's workspace path. Each directory is listed only when you expand it. The eye toggle shows or hides dotfiles; **Reload** refreshes the visible tree. A failed listing, an empty directory and a listing cut off at the server cap are each drawn as one line under the directory (for example `not_found`, `outside_workspace`, `permission_denied`, or a connection error above), never a silent gap. There is no watching or polling. |
+| **Files** | A lazy tree rooted at the session's workspace path. Each directory is listed only when you expand it. The eye toggle shows or hides dotfiles; **Reload** refreshes the visible tree. A failed listing, an empty directory and a listing cut off at the server cap are each drawn as one line under the directory (for example `not_found`, `outside_workspace`, `permission_denied`, or a connection error above), never a silent gap. There is no watching or polling. The **Reference in the message** action on a row (or the `R` key on a focused row) puts that path in your message box. |
 | **Search** | Click the magnifier in the Files header to search. A query without `/` matches entry names; a query containing `/` matches workspace-relative paths, case-insensitively. **Search settings** opens the exclusion list — by default `.git`, `.hg`, `.svn`, `.next`, `.pnpm-store`, `.turbo`, `.yarn`, `build`, `coverage`, `dist`, `node_modules` and common OS metadata entries — where you can add a name or workspace-relative path, disable or remove a rule, or restore the defaults. A rule with wildcard characters is refused (`invalid_exclude_rule`). **Respect ignore files (.gitignore, etc.)** and the hidden-entries toggle limit what is searched. The result count is shown; 500 matches, the entry/time budget or unreadable directories can make the result truncated or incomplete, and the panel says which. Search rules affect search only, not the file tree. |
 | **Preview** | A read-only view of code, Markdown (GFM and YAML frontmatter), plain text, images and PDF. Text is paged: scroll or use **Load more** until the end. Known binaries with no renderer show **Unsupported preview** without being read; files over the server limit show the `too_large` outcome. Opening a file from a chat deep link reveals the linked line. Wrap, zoom and copy controls are available where they apply. |
 | **Terminal** | A real interactive shell in a tab. One shell per tab and up to 8 live terminals per chat session (32 per user); opening another over the cap reports `terminal_limit`. The terminal is a **plain SSH PTY opened with your own SSH key** and has the **SSH user's full permissions** — no helper, no Landlock confinement and no network denial — so `git push`, package installs and anything that user could do in their own SSH client work. See [workspace-terminal.md](workspace-terminal.md) for the decision record. The session's workspace path is only the starting directory: `cd` in the terminal does not move the agent's working directory, and the agent's working directory does not move the terminal. Closing a tab ends the shell process on the host. Reloading the page reattaches to the saved terminal and replays its screen; if it was reclaimed or is gone, the tab shows **New terminal** instead of allocating automatically. There is no confinement badge. The terminal always fits the visible tab: output scrolls inside the terminal instead of pushing the prompt below the panel, and resizing the rail or the window re-fits the screen. The agent's own shell stays confined as described in [workspace-credentials.md](workspace-credentials.md). |
+
+### Referencing a file or folder in your message
+
+In a chat bound to a workspace you can point the agent at a file or folder
+without leaving the message box:
+
+- type `@` in the message box and pick from the workspace tree — start typing
+  to search by name or by path, `↑`/`↓` move, `Enter`/`Tab` or a click insert,
+  `Esc` closes the list;
+- or use the **Reference in the message** action on a Files row (search
+  results too), or press `R` on the focused row.
+
+What is inserted is the path the Files tab shows, in single backticks —
+`` `src/api/chat.py` `` for a file, `` `src/api/` `` for a folder. Chips above
+the message box list the references the draft contains; closing a chip removes
+the path from the text.
+
+A reference is a **pointer, not an attachment**: nothing is uploaded and no
+file is read on your behalf. The path travels as ordinary message text, so it
+survives editing, retrying, exporting and switching models unchanged — and the
+agent still opens the file with its own workspace tools, under the session's
+access level and review rules. A model with no tool calling gets nothing useful
+from the path, and the file may have changed since you cited it.
+
+The `@` picker (and the row action) exist exactly where the rail does, so they
+never appear for a chat with no workspace, a demo, widget or embedded chat.
 
 ### What is not there yet
 
@@ -664,6 +690,10 @@ list.
 - A subagent conversation as a tab.
 - Landlock confinement, an admin switch or any confinement badge for the
   terminal.
+- Referencing an uploaded file (the paperclip attachment stays the only way)
+  or dragging a file from the rail into the message box — the path is text.
+- Inlining a referenced file's contents, or a clickable mention in the
+  transcript — the agent reads the file with its own workspace tools.
 
 ## 9. File Uploads
 

@@ -77,33 +77,56 @@ vi.mock("./", () => ({
 
 // Issue #732 — the rail is its own slice with its own tests; here it is a stub
 // so that what the assertions see is ChatWindow's mount and its gating.
-vi.mock("../../workspace/rail", () => ({
-  isWorkspaceRailVisible: (state: {
+// Issue #754 — the rail stub also offers a reference button so the test can
+// prove the composer's reference context reaches the rail's own tree.
+vi.mock("../../workspace/rail", async () => {
+  // createElement rather than JSX: a vi.mock factory is hoisted above the
+  // module's own imports, so it must not depend on the JSX runtime binding.
+  const React = await import("react");
+  const { useComposerReference } = await import("../../workspace/reference");
+  type RailState = {
     workspaceConnectionId?: string | null;
     isPending?: boolean;
     demo?: boolean;
     widget?: boolean;
     embedded?: boolean;
-  }) =>
+  };
+  const visible = (state: RailState) =>
     Boolean(state.workspaceConnectionId) &&
     !state.isPending &&
     !state.demo &&
     !state.widget &&
-    !state.embedded,
-  WorkspaceRail: (props: {
-    workspaceConnectionId?: string | null;
-    isPending?: boolean;
-    demo?: boolean;
-    widget?: boolean;
-    embedded?: boolean;
-  }) =>
-    props.workspaceConnectionId &&
-    !props.isPending &&
-    !props.demo &&
-    !props.widget &&
-    !props.embedded ? (
-      <div data-testid="workspace-rail" />
-    ) : null,
+    !state.embedded;
+  function WorkspaceRail(props: RailState) {
+    const reference = useComposerReference();
+    if (!visible(props)) return null;
+    return React.createElement(
+      "div",
+      { "data-testid": "workspace-rail" },
+      reference
+        ? React.createElement(
+            "button",
+            {
+              type: "button",
+              "data-testid": "rail-reference-file",
+              onClick: () =>
+                reference.insertReference({ path: "src/x.py", type: "file" }),
+            },
+            "reference",
+          )
+        : null,
+    );
+  }
+  return { isWorkspaceRailVisible: visible, WorkspaceRail };
+});
+
+// Issue #754 — the composer's `@` picker reads the #733 session file API.
+const mockListSessionFiles = vi.hoisted(() => vi.fn());
+const mockSearchSessionFiles = vi.hoisted(() => vi.fn());
+
+vi.mock("../../../services/workspaces", () => ({
+  listSessionFiles: mockListSessionFiles,
+  searchSessionFiles: mockSearchSessionFiles,
 }));
 
 const AUTO_ROUTE_VALUE = "__auto__";
@@ -2176,5 +2199,180 @@ describe("ChatWindow — workspace rail mount (Issue #732)", () => {
       workspace_connection_id: "conn-1",
     });
     expect(screen.getByTestId("workspace-rail")).toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #754 — referencing a workspace file or folder in the message
+// ---------------------------------------------------------------------------
+
+describe("ChatWindow — workspace file references (Issue #754)", () => {
+  beforeEach(() => {
+    mockApi.mockReset();
+    mockApi.mockImplementation((url: string) => {
+      if (url === "/models") return Promise.resolve(FAKE_MODELS);
+      return Promise.resolve([]);
+    });
+    mockListMessages.mockResolvedValue({ items: [], has_more: false });
+    mockGetStreamStatus.mockResolvedValue({ active: false });
+    mockGetRunState.mockResolvedValue({ run_id: null, state: "idle" });
+    lastStreamHandlers.current = null;
+    mockListSessionFiles.mockReset();
+    mockSearchSessionFiles.mockReset();
+    mockListSessionFiles.mockResolvedValue({
+      path: "",
+      absolute_path: "/srv/repo",
+      entries: [
+        { name: "src", type: "directory", size: null },
+        { name: "x.py", type: "file", size: 3 },
+      ],
+      truncated: false,
+    });
+    mockSearchSessionFiles.mockResolvedValue({
+      matches: [],
+      truncated: false,
+      incomplete: false,
+      limit: 500,
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  function composer(): HTMLTextAreaElement {
+    return screen.getByPlaceholderText(/Type a message/) as HTMLTextAreaElement;
+  }
+
+  it("opens the picker on @ and inserts the path in backticks", async () => {
+    const user = userEvent.setup();
+    renderChatWindow({
+      isPending: false,
+      sessionId: "test-session-1",
+      workspaceConnectionId: "conn-1",
+    });
+    await settle();
+
+    await user.type(composer(), "@");
+    const option = await screen.findByTestId("composer-file-option-1");
+    expect(screen.getByTestId("composer-file-picker")).toBeInTheDocument();
+    expect(mockListSessionFiles).toHaveBeenCalledTimes(1);
+
+    await user.click(option);
+    await settle();
+
+    expect(composer().value).toBe("`x.py` ");
+    expect(screen.queryByTestId("composer-file-picker")).not.toBeInTheDocument();
+    expect(screen.getByTestId("composer-reference-chip")).toHaveTextContent(
+      "x.py",
+    );
+  });
+
+  it("picks with Enter instead of sending the message", async () => {
+    const user = userEvent.setup();
+    renderChatWindow({
+      isPending: false,
+      sessionId: "test-session-1",
+      workspaceConnectionId: "conn-1",
+    });
+    await settle();
+
+    await user.type(composer(), "@");
+    await screen.findByTestId("composer-file-option-0");
+    await user.keyboard("{Enter}");
+    await settle();
+
+    // The folder is cited (trailing slash) and nothing was sent.
+    expect(composer().value).toBe("`src/` ");
+    expect(lastStreamHandlers.current).toBeNull();
+  });
+
+  it("sends the reference as ordinary message text", async () => {
+    const user = userEvent.setup();
+    renderChatWindow({
+      isPending: false,
+      sessionId: "test-session-1",
+      workspaceConnectionId: "conn-1",
+    });
+    await settle();
+
+    await user.type(composer(), "@");
+    await screen.findByTestId("composer-file-option-1");
+    await user.click(screen.getByTestId("composer-file-option-1"));
+    await settle();
+
+    const sendButton = screen
+      .getAllByRole("button")
+      .find(
+        (btn) =>
+          btn.textContent?.includes("Send") &&
+          !(btn as HTMLButtonElement).disabled,
+      );
+    expect(sendButton).toBeTruthy();
+    await user.click(sendButton!);
+    await settle();
+
+    expect(lastStreamHandlers.current).not.toBeNull();
+    expect(screen.getByText("`x.py`")).toBeInTheDocument();
+  });
+
+  it("drops the token from the draft when its chip is closed", async () => {
+    const user = userEvent.setup();
+    renderChatWindow({
+      isPending: false,
+      sessionId: "test-session-1",
+      workspaceConnectionId: "conn-1",
+    });
+    await settle();
+
+    await user.type(composer(), "@");
+    await screen.findByTestId("composer-file-option-1");
+    await user.click(screen.getByTestId("composer-file-option-1"));
+    await settle();
+    expect(composer().value).toBe("`x.py` ");
+
+    const chip = screen.getByTestId("composer-reference-chip");
+    const close = chip.querySelector(
+      ".ant-tag-close-icon",
+    ) as HTMLElement | null;
+    expect(close).not.toBeNull();
+    await user.click(close!);
+    await settle();
+
+    expect(composer().value).toBe("");
+    expect(screen.queryByTestId("composer-reference-chip")).not.toBeInTheDocument();
+  });
+
+  it("leaves @ alone and makes no request without a workspace", async () => {
+    const user = userEvent.setup();
+    renderChatWindow({ isPending: false, sessionId: "test-session-1" });
+    await settle();
+
+    await user.type(composer(), "@");
+    await settle();
+
+    expect(composer().value).toBe("@");
+    expect(screen.queryByTestId("composer-file-picker")).not.toBeInTheDocument();
+    expect(mockListSessionFiles).not.toHaveBeenCalled();
+    expect(mockSearchSessionFiles).not.toHaveBeenCalled();
+  });
+
+  it("appends a reference chosen in the rail to the draft", async () => {
+    const user = userEvent.setup();
+    renderChatWindow({
+      isPending: false,
+      sessionId: "test-session-1",
+      workspaceConnectionId: "conn-1",
+    });
+    await settle();
+
+    await user.click(screen.getByTestId("rail-reference-file"));
+    await settle();
+
+    expect(composer().value).toBe("`src/x.py`");
+    expect(screen.getByTestId("composer-reference-chip")).toHaveTextContent(
+      "src/x.py",
+    );
   });
 });

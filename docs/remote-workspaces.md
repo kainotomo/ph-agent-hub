@@ -133,6 +133,16 @@ included, since Issue #752 — the child runs in the parent's helper and
 Landlock root, so the kernel still confines it to the session folder). An
 explicit persona `off` / `write` stays the operator's restriction.
 
+A child provider other than `hub` (Issue #760, e.g. `a2a`) runs **outside**
+the hub's confinement: the remote agent brings its own tools, model and
+policies, so `workspace_grant`, `tool_deny` and the Landlock/helper root do
+not apply to it (its `ProviderCapabilities` advertise `tool_filter=False`,
+`inherits_parent_context=False`, `run_location="remote-agent"`). There is no
+per-change approval card and no grant to resolve: the operator opts in by
+naming the provider on the persona, the permission policy is the remote
+peer's own (`remote-agent-policy`), and the run is recorded as one
+`subagent.external_run` audit row so the attribution is still visible.
+
 The helper state key now includes the session id
 (`connection_id:user_id:session_id`), so two sessions of one user no longer
 share cwd/env, the local audit file or the token-replay store. This is a

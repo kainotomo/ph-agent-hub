@@ -433,6 +433,29 @@ class Settings(BaseSettings):
     Bounds a runaway child independently of AGENT_MAX_STEPS, which only
     governs the parent loop."""
 
+    # --- Delegation tree (Issue #757) ---
+    SUBAGENT_MAX_DEPTH: int = 1
+    """Maximum delegation hops from the root turn.  ``1`` (the default) is the
+    pre-#757 behaviour — a delegated child cannot delegate further.  A
+    persona's ``max_depth`` can only tighten this ceiling, never widen it;
+    ``0`` disables delegation entirely."""
+
+    SUBAGENT_MAX_CHILD_RUNS: int = 8
+    """Maximum number of delegated child runs one delegation tree (one root
+    turn) may start, counted across every depth.  ``0`` removes the cap."""
+
+    SUBAGENT_TREE_MAX_INPUT_TOKENS: int = 0
+    """Optional tree-wide input-token budget.  Child token usage is reported
+    at the end of each child stream, so once the tree has spent this many
+    input tokens the *next* delegation is refused with ``tree_budget``.
+    ``0`` (the default) leaves the tree budget unlimited."""
+
+    SUBAGENT_MAX_CONCURRENT: int = 3
+    """Issue #759 — maximum number of delegated children of one tree that may
+    run at the same time.  A fan-out above the limit queues instead of being
+    refused: a fan-out of five with a limit of three runs three at a time.
+    ``0`` leaves concurrency unlimited."""
+
     # --- Workflows ---
     WORKFLOW_MAX_STEPS: int = 25
     """Maximum number of steps before a workflow terminates.

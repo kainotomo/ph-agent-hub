@@ -409,7 +409,7 @@ Tools extend agent capabilities — they can call external APIs, query ERPNext i
 | **sql_query** | Enterprise | Read-only SQL against tenant-configured DB (PostgreSQL, MySQL, MariaDB) | `connection_string`, `row_limit` |
 | **stock_data** | Financial | Stock quotes, historical prices, financials, analyst ratings (yfinance) | None |
 | **stock_screener** | Financial | Stock screening by custom criteria — region, sector, P/E, dividend yield, etc. (yfinance EquityQuery) | None |
-| **subagent** | Agents | Delegated sub-agent persona — the parent agent hands a focused task to a child that runs in its own context. One level of nesting only. | `instructions` (required), `model_role` (required: `@reasoning`, `@general` or `@fast`), `tool_deny`, `temperature`, `timeout_s` |
+| **subagent** | Agents | Delegated sub-agent persona — the parent agent hands a focused task to a child that runs in its own context. One level of nesting by default; `max_depth` + `SUBAGENT_MAX_DEPTH` allow a deeper delegation tree (Issue #757). | `instructions` (required), `model_role` (required: `@reasoning`, `@general` or `@fast`), `tool_deny`, `temperature`, `timeout_s`, `max_depth` |
 | **tasks** | Productivity | Create, update, and list tasks via Google Tasks or Microsoft To Do. Requires per-user OAuth. Users connect via Account Settings. | None |
 | **weather** | Utility | Weather via wttr.in | None |
 | **web_search** | Web | SearXNG-backed web search | `searxng_url` |
@@ -519,7 +519,9 @@ local TF-IDF-like hashing (256‑dim).
 
 ### 7.4 Subagents (delegated agents)
 
-A `subagent` tool is a persona, not a capability of its own: the parent session's agent calls `delegate_to_<slug>` and the child runs with a copy of the parent session's already-resolved tool set. Delegated tools are removed from that copy (nesting is exactly one level), `tool_deny` subtracts further, and approval-gated tools are withheld unless the persona's `workspace_grant` covers them. A persona can therefore never grant a capability the parent session did not already have; a grant only decides whether the child may execute the approval-gated workspace tools it already inherits (see below). Since Issue #730 the grant defaults to `inherit` — the session's own access level, capped by it — so a persona needs no grant to behave like the main chat window.
+A `subagent` tool is a persona, not a capability of its own: the parent session's agent calls `delegate_to_<slug>` and the child runs with a copy of the parent session's already-resolved tool set. Delegated tools are removed from that copy, `tool_deny` subtracts further, and approval-gated tools are withheld unless the persona's `workspace_grant` covers them. A persona can therefore never grant a capability the parent session did not already have; a grant only decides whether the child may execute the approval-gated workspace tools it already inherits (see below). Since Issue #730 the grant defaults to `inherit` — the session's own access level, capped by it — so a persona needs no grant to behave like the main chat window.
+
+Nesting is **one level by default**: a child never receives a delegate tool, so it cannot delegate further. Since Issue #757 the ceiling is `SUBAGENT_MAX_DEPTH` (default `1`) and a persona may lower it with `max_depth`; at a ceiling of 2 or more a child below the ceiling is offered delegate tools for the *sibling* personas only — never its own persona, never an ancestor in the chain (see "Delegation trees" below).
 
 **Configuration**
 
@@ -532,7 +534,11 @@ A `subagent` tool is a persona, not a capability of its own: the parent session'
 | `timeout_s` | no | Child run timeout in seconds; falls back to `SUBAGENT_TIMEOUT`. |
 | `workspace_grant` | no | `inherit` (default), `off`, `write` or `full`: which approval-gated workspace tools the child may execute without pausing. `inherit` runs the child at the session's own access level (capped by it), `off` leaves it read-only, `write` limits it to file edits, `full` lets it write and run shell commands; see "Delegated agents and workspace approvals" below. |
 | `max_steps` | no | Tool-round cap for the child (1–500); falls back to `SUBAGENT_MAX_STEPS`. |
+| `max_depth` | no | Depth ceiling for this persona's subtree (1–10; Issue #757). Capped by the global `SUBAGENT_MAX_DEPTH` — a persona can tighten it, never widen it. Absent means the global ceiling; `1` keeps today's one-level behaviour. |
+| `history_mode` | no | `none` (default) or `prefix` (Issue #756). `prefix` seeds the child with the parent conversation up to — but not including — the current turn, so the delegating model does not have to restate the context in `task`. History is context only: the child's tool pool, `workspace_grant` and non-pausable context are unchanged. The replayed prefix is re-sent to the child's model and billed to the parent turn. |
+| `output_schema` | no | JSON Schema object (Issue #759). When set, the child must deliver its answer through a single-call `structured_output` tool instead of free text; the parent receives that JSON object. The schema must declare `"type": "object"` with a non-empty `properties` object; validation covers `type`, `required`, `properties`, `additionalProperties`, `items` and `enum`. One retry is allowed, then the parent gets `structured_output_missing` / `structured_output_invalid`. |
 | **Approval required** (top-level) | no | When ON, the `delegate_to_*` call itself requires approval. |
+| `provider` | no | Which backend runs this persona's child (Issue #760): `hub` (default — the hub's own in-process child) or `a2a` (a remote A2A agent skill, which also needs `a2a_server_id` and `skill_id`). Unknown names and capabilities the provider cannot enforce are rejected at save time. |
 
 **Activation chain — from Create to a delegated read**
 
@@ -544,6 +550,52 @@ A `subagent` tool is a persona, not a capability of its own: the parent session'
 6. The model sees `delegate_to_<slug>` (the slug comes from the tool name) and can hand it a `task`.
 
 **Diagnostics.** If a delegate cannot be built for an enabled persona (for example a malformed config on an old row), the run continues and emits a `warning` SSE event with `code = "subagent_delegate_build_failed"` plus the tool id/name; the backend also logs `subagent_delegate_build_failed` at ERROR. Auto-select logs the personas it retained and any excluded by Public/group at INFO.
+
+**Delegation trees (Issue #757).** Depth is the number of delegation hops from the root turn: the chat agent is depth 0, a direct child depth 1, its child depth 2, and so on. Two settings bound it:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SUBAGENT_MAX_DEPTH` | `1` | Global ceiling on hops. `1` reproduces the pre-#757 behaviour (a child cannot delegate); `0` disables delegation entirely. |
+| persona `max_depth` | absent | Optional per-persona tightening of the global ceiling (`min(persona, global)` at run time). |
+| `SUBAGENT_MAX_CHILD_RUNS` | `8` | Cap on child runs one turn's tree may start, counted across every depth (`0` = no cap). |
+| `SUBAGENT_TREE_MAX_INPUT_TOKENS` | `0` | Optional tree-wide input-token budget (`0` = unlimited). Child usage is reported when a child stream ends, so the budget refuses the *next* delegation rather than cutting off a running one. |
+| `SUBAGENT_MAX_CONCURRENT` | `3` | Maximum number of children of one tree running at the same time (Issue #759). A fan-out above the limit **queues** instead of being refused; `0` leaves concurrency unlimited. |
+
+What the tree guarantees:
+
+- **No cycles.** A child is never offered the delegate tool of its own persona or of any ancestor in the chain; the persona tool-row ids travel with the run as the child's ancestry.
+- **One shared budget.** Nesting × fan-out is multiplicative, so the whole tree counts against one `TreeBudget` shared by reference from the root run — every child, at every depth, spends from it.
+- **One shared deadline.** A nested child's timeout is clamped to what is left of its parent's, so a grandchild can never outlive the root turn.
+- **Same access rules at every depth.** `workspace_grant` resolution is unchanged and idempotent, so a grandchild can never be wider than its parent: a `read_only` session, an `ask` session's `inherit`, or a plan-mode run all resolve to `off` at depth 2 just as at depth 1.
+- **Named refusals.** A refusal before the child starts returns a structured error with `reason` = `depth_limit` (ceiling reached), `delegation_cycle` (persona already in the chain) or `tree_budget` (child-run or token budget spent), plus `guidance` telling the parent what to do.
+- **Events.** Every `subagent_*` SSE event carries `child_id`, `parent_child_id` and `depth` (display depth: a direct child is `0`, a grandchild `1`). The transcript fold nests a grandchild's record into its parent child's delegate step, and **Process Steps** renders the nested fold.
+
+Raise both the global ceiling and the persona's `max_depth` to let a delegation tree go deeper: for example `SUBAGENT_MAX_DEPTH=2` with `max_depth: 2` on the delegating persona. Remember that every child bills the parent turn and that a `workspace`/`full` session hands the whole session-verified workspace access to the whole tree.
+
+**History-seeded children — fork (Issue #756).** By default a delegated child starts from an empty conversation: it receives only the `task` string, which is why the delegate tool description tells the model to give a complete, self-contained task. With `history_mode: prefix` on the persona, the child's system prompt also carries a `## Parent conversation (context only)` block: the parent session's messages rendered exactly as the main chat replays history (`[Previous conversation]`, built by the runner's `_build_history`), up to — but not including — the message that asked for the delegation. The in-flight turn is identified by the id of the just-persisted user message, so the block is balanced by construction: there is never a dangling tool call or result from the current round.
+
+- **Context, not authority.** The child's tool pool, its resolved `workspace_grant`, its depth/ancestry and its non-pausable context are identical to a `none` fork; only the prompt is seeded.
+- **Bounded.** The block honours the same token budget the main chat uses for history (based on the child model's `context_length`) and skips messages already summarised, so an oversize conversation is trimmed newest-first rather than overflowing the child's window.
+- **Cost.** The prefix is re-sent to the child's model on every child turn and billed to the parent turn (`SubagentBus.add_usage`), exactly like all other child tokens.
+- **Diagnostics.** `subagent_start` reports `history_messages` — how many parent messages were replayed (0 for `none`, or when the session has no history yet).
+- **Temporary sessions** work too: their history is read from the same helper (Redis rather than the database).
+
+**Parallel fan-out and structured child output (Issue #759).** Two additions to the delegate **call contract**:
+
+- **Bounded fan-out.** A parent may emit several `delegate_to_*` calls in one batch (`AGENT_PARALLEL_TOOLS_ENABLED`); each child runs in its own task context, takes its own `ChildRun` identity and writes to its own transcript. How many children of one tree run at the same time is bounded by `SUBAGENT_MAX_CONCURRENT` (default `3`) through a semaphore on the shared `TreeBudget`: a fan-out of five against a limit of three runs three at a time and the rest wait. One child failing or timing out only affects itself — each delegate call has its own error handling and returns its own structured payload.
+- **Structured output.** A persona may declare `output_schema`. The child then receives a `structured_output` tool whose arguments are that schema, a system-prompt section saying the answer must come through that tool, and one retry if it never calls it. The first call is the answer (single-call guard): the stream stops there, the object is validated against the schema and the **JSON object** is what the parent receives instead of prose. Failures are named: `structured_output_missing` (the tool was never called, even after the retry) and `structured_output_invalid` (the object did not satisfy the schema), each carrying the child's free text as `partial_output`. A provider that cannot constrain a child's answer is refused **before** the child starts with `provider_unsupported`.
+
+**Child providers (Issue #760).** A persona's `provider` names the backend that runs its child. Every provider advertises what it can enforce, and the request is checked against that **before** a child is created — an unsupported combination is a named `provider_unsupported` refusal, never a half-started run.
+
+| Provider | What runs | `output_schema` | Tool filter / `workspace_grant` | Depth budget | Parent-context fork | Where it runs |
+|---|---|---|---|---|---|---|
+| `hub` (default) | the hub's in-process MAF child | yes | yes | hub counts it | yes (`history_mode: prefix`) | `hub-process` — the parent's helper root |
+| `a2a` | a call to a remote A2A agent skill (`a2a_server_id`, `skill_id` on the persona) | **no** | **no** | provider-managed | **no** | `remote-agent` |
+
+- **The remote peer is outside the hub's confinement.** It brings its own tools, model and policies, so the persona's `workspace_grant` and `tool_deny` do not apply and the hub's `maxDepth` does not count its recursion. The operator opts in by naming the provider; the permission policy is the remote peer's own (`remote-agent-policy`).
+- **Same observability either way.** An external child emits the same `subagent_start` / `subagent_tool_*` / `subagent_complete` events (every `subagent_start` carries `provider`, and the folded transcript in `subagent_events.py` keeps it), is persisted as the same `subagent_runs` row (with `provider`) and its token usage is billed to the parent turn exactly like a hub child. It also writes one audit row `subagent.external_run` (actor, session, run, persona, child id, skill, duration, ok). In **Process Steps** the sub-agent header shows `via <provider>` for a child that ran elsewhere and nothing for the in-process `hub` child.
+- **Validation at save time.** `provider` must be a registered name; `a2a` requires non-empty `a2a_server_id` and `skill_id`; a persona that asks an `a2a` provider for `output_schema` is rejected (the peer cannot be constrained).
+- **Executes once.** An external child is not continuable: `send_to_subagent` refuses a child that ran on a provider other than `hub` with `provider_not_continuable`, because such a provider keeps no conversation the hub could resume. Delegate the work again instead. `list_subagents` reports the `provider` of every child in the session.
 
 **Delegated agents and workspace approvals (Issue #706, #730, #752).** A delegated child runs as a stream inside the parent's run: it has no run id, approval row, SSE channel or resume path of its own, so it can never pause for a human approval. What it may do is decided by the persona's `workspace_grant`, the session's access level (`read_only`, `workspace`, `full` or `ask`; chosen per session) and the workspace connection's `review_mode`.
 
@@ -569,6 +621,20 @@ The session's level is a ceiling: a child can never exceed it. `inherit` at an `
 - **Who approves:** the administrator who sets `workspace_grant`, or — under `inherit` — the session user who chose the session's access level. There is no per-change approval card under a grant. The session user is recorded as actor and approver, every action is audited (the approval row's policy carries `delegation_grant`), and each auto-approved action leaves an approved-then-consumed `chat_run_approvals` row.
 - A child that is blocked anyway (a tool outside its grant, timeout, step cap `max_steps`, cancellation) returns its accumulated work plus a named `reason`, the tools it used and the tools that were withheld; the parent model is told what to do instead.
 - Known limitation: the top-level **Approval required** flag gates the `delegate_to_*` call, not workspace changes. In plain chat the runner only pauses for workspace-gate approvals, so that flag does not currently prevent a granted child from writing — treat `workspace_grant` as the write/shell consent switch.
+
+**Continuable sub-agents (Issue #758).** Each delegated child is now persisted as one `subagent_runs` row (keyed by the child id the SSE events carry) with its depth/ancestry, status, a bounded transcript (the newest 60 entries, 4000 chars each) and its token/step usage. Three model-facing control tools are added to a session's pool whenever it has at least one subagent persona; they are never inherited by a child (`_build_child_pool` drops them).
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `send_to_subagent` | `child_id`, `message` | Continues the *same* child conversation: its persisted transcript is replayed into the child's prompt, then the follow-up message runs with the persona's own tool pool, resolved `workspace_grant`, depth and ancestry. |
+| `interrupt_subagent` | `child_id` | Sets a per-child cancel flag (Redis, `subagent:cancel:<child_id>`, 10-minute TTL); the running child stops at its next step with `reason = interrupted`, keeps its transcript, and can be continued later. The session's own cancel is untouched. |
+| `list_subagents` | — | Lists this session's children (id, persona, status, depth, model role, provider, tokens, steps, last message). |
+
+- **Authority.** The owning parent session is the authority: `get_run(tenant_id, session_id, child_id)` scopes the lookup, so a child id from another session or another tenant is refused with `unknown_child` and never loaded. A child that is still `running` is refused with `child_busy` (interrupt it first); a persona row that no longer exists is refused with `persona_missing`; a child that ran on an external provider (Issue #760) is refused with `provider_not_continuable` — such a provider executes once and keeps no conversation the hub could resume.
+- **The child id is announced.** A successful delegate answer ends with a one-line trailer `[subagent child_id: <id> — continue it with send_to_subagent]`; a structured failure payload already carries `child_id` in its JSON body, so it is returned unchanged.
+- **No new capability.** Continuing a child rebuilds its tool pool with the same `_build_child_pool` filter a fresh child gets, so `send_to_subagent` can only reproduce the persona's existing restrictions — never widen them. `send_to_subagent` gets the same extended tool timeout a delegate tool has, because it runs a whole child inside one call.
+- **Lifecycle.** The row is written best-effort (a persistence failure is logged and never fails the delegation) and deleted with its session on both single and batch delete (`subagent_run_service.delete_for_session`). The interrupt flag is single-use: it is cleared when the child's run ends.
+- **Billing.** Child tokens (first run and every continuation) are still billed to the parent turn via `SubagentBus.add_usage`.
 
 ---
 

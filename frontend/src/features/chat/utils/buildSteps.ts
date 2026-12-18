@@ -43,6 +43,8 @@ export interface SubagentStepPart {
   output?: unknown;
   is_error?: boolean;
   id?: string;
+  /** Issue #757 — a nested child record on a grandchild's delegate result. */
+  subagent?: SubagentPayload;
 }
 
 /** Nested record attached to a delegate tool result (Issue #574). */
@@ -52,6 +54,8 @@ export interface SubagentPayload {
   prompt?: string;
   model_role?: string;
   model_name?: string;
+  /** Issue #760 — the child provider that ran this child ("hub" default). */
+  provider?: string;
   tools?: string[];
   omitted?: string[];
   depth?: number;
@@ -311,6 +315,9 @@ export function buildSubagentSteps(
       output: kind === "tool_result" ? part.output : undefined,
       isError: kind === "tool_result" ? !!part.is_error : undefined,
       batchId: null,
+      // Issue #757 — keep a grandchild's record on the delegate result step
+      // so SubagentRow renders the subtree instead of a plain step.
+      subagent: kind === "tool_result" ? part.subagent : undefined,
     });
   });
 

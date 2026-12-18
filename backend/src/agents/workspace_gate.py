@@ -39,6 +39,7 @@ from agent_framework.exceptions import ToolExecutionException
 
 from ..core.config import settings
 from ..services import workspace_approvals, workspace_audit, workspace_tokens
+from .child_run import TreeBudget, global_max_depth, tree_budget_from_settings
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +276,28 @@ class WorkspaceRunContext:
     #: action is reported as terminal instead of asking for another retry.
     #: A delegated child shares its parent's list, like `warnings`.
     approval_failures: list[str] = field(default_factory=list)
+    #: Issue #757 — delegation hops from the root turn: 0 for the session's
+    #: own agent, 1 for a direct child, 2 for its child, …  A delegated child
+    #: may start another child only while ``delegation_depth < max_depth``.
+    delegation_depth: int = 0
+    #: Issue #757 — subagent persona tool-row ids from the root down to and
+    #: including this agent's own persona (empty at the root).  The cycle
+    #: guard: a persona in this tuple is never offered again.
+    ancestry: tuple[str, ...] = ()
+    #: Issue #757 — the deepest delegation hop this subtree may reach
+    #: (``SUBAGENT_MAX_DEPTH`` at the root, a persona's capped ``max_depth``
+    #: below it).  1 means "no further delegation".
+    max_depth: int = 1
+    #: Issue #757 — monotonic deadline shared down the tree: a nested child's
+    #: timeout is clamped to what is left of its parent's, it never restarts.
+    deadline: float | None = None
+    #: Issue #757 — tree-wide child-run / input-token budget, shared by
+    #: reference like ``warnings`` so every level counts against one budget.
+    tree_budget: TreeBudget | None = None
+    #: Issue #757 — identity of this delegated child run (``None`` at the
+    #: root).  A :class:`~.child_run.ChildRun` record; kept untyped here so
+    #: this module stays import-light.
+    child: Any = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -346,7 +369,15 @@ def set_run_context(
     user_message: str,
     access: str = SESSION_ACCESS_ASK,
     workspace_path: str | None = None,
+    max_depth: int | None = None,
 ) -> contextvars.Token:
+    """Install the run-scoped workspace context for one agent run.
+
+    Issue #757 — the context also carries the root of the delegation tree: its
+    depth ceiling (the global ``SUBAGENT_MAX_DEPTH`` unless *max_depth* is
+    given) and one fresh :class:`~.child_run.TreeBudget` that every delegated
+    child shares by reference.
+    """
     context = WorkspaceRunContext(
         run_id=run_id,
         session_id=str(session_id),
@@ -356,6 +387,10 @@ def set_run_context(
         user_message=str(user_message or ""),
         access=normalise_session_access(access),
         workspace_path=workspace_path or None,
+        max_depth=(
+            global_max_depth(settings) if max_depth is None else int(max_depth)
+        ),
+        tree_budget=tree_budget_from_settings(settings),
     )
     return _current_context.set(context)
 
@@ -370,6 +405,10 @@ def reset_run_context(token: contextvars.Token) -> None:
 
 def begin_child_run(
     grant: str = DEFAULT_SUBAGENT_GRANT,
+    child: Any = None,
+    *,
+    max_depth: int | None = None,
+    deadline: float | None = None,
 ) -> contextvars.Token | None:
     """Give a delegated child run its own non-pausable workspace context.
 
@@ -379,12 +418,33 @@ def begin_child_run(
     the parent session's access level (Issue #730 — ``inherit`` means "as the
     main chat", capped by it).  Returns ``None`` when no parent context exists
     (tool used outside a run, unit tests).
-    """
 
+    Issue #757 — the child also takes its place in the delegation tree: its
+    *child* identity record (a :class:`~.child_run.ChildRun`, ``None`` for the
+    plain grant-only call sites), one hop more than its parent, the parent's
+    ancestry, the subtree's *max_depth* ceiling and a *deadline* that is
+    clamped to the parent's remaining time.  The tree budget is shared by
+    reference, like the warning lists, so nesting and fan-out count against
+    one budget.
+    """
     parent = _current_context.get()
     if parent is None:
         return None
-    child = WorkspaceRunContext(
+    depth = (
+        int(child.depth)
+        if child is not None
+        else int(parent.delegation_depth) + 1
+    )
+    ancestry = (
+        tuple(child.ancestry) if child is not None else tuple(parent.ancestry)
+    )
+    ceiling = parent.max_depth if max_depth is None else max(0, int(max_depth))
+    child_deadline = deadline
+    if parent.deadline is not None and (
+        child_deadline is None or parent.deadline < child_deadline
+    ):
+        child_deadline = parent.deadline
+    subtree = WorkspaceRunContext(
         run_id=parent.run_id,
         session_id=parent.session_id,
         user_id=parent.user_id,
@@ -397,8 +457,14 @@ def begin_child_run(
         workspace_path=parent.workspace_path,
         warnings=parent.warnings,
         approval_failures=parent.approval_failures,
+        delegation_depth=depth,
+        ancestry=ancestry,
+        max_depth=ceiling,
+        deadline=child_deadline,
+        tree_budget=parent.tree_budget,
+        child=child,
     )
-    return _current_context.set(child)
+    return _current_context.set(subtree)
 
 
 def resolve_child_grant(persona_grant: Any, parent_access: Any) -> str:

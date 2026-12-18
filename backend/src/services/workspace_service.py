@@ -1014,10 +1014,11 @@ async def delete_credential(
     if credential is None:
         raise NotFoundError("No SSH key is stored for this workspace")
 
-    await db.delete(credential)
-    await db.flush()
     # Issue #694 — a pending command approval for this user must not survive
     # removal of the key that would execute it.
+    # Issue #755 — cancel_pending() may commit the caller's transaction (it
+    # ends an empty lock probe), so it runs before the credential delete is
+    # staged, never after.
     from . import workspace_approvals
 
     await workspace_approvals.cancel_pending(
@@ -1028,6 +1029,8 @@ async def delete_credential(
         user_id=user.id,
         reason="credential_deleted",
     )
+    await db.delete(credential)
+    await db.flush()
     await unbind_user_sessions_for_connection(db, connection.id, user.id)
     await db.commit()
 

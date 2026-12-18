@@ -514,6 +514,32 @@ Migrations: `b7d1c4e2a9f0` (connections) → `c8d2e3f4a5b6` (approvals and the
 per-connection Ed25519 approval key) → `d9e3f4a5b6c7` (helper state columns) →
 `e9f0a1b2c3d4` (review mode and plan metadata).
 
+**Table: subagent_runs** *(Issue #758)*
+- id (CHAR(36), PK) — the child id (`ChildRun.child_id`, Issue #757) the SSE
+  events carry and the model-facing control tools use
+- tenant_id, user_id, session_id, run_id (CHAR(36)) — the owning parent
+  session/run (lookup is scoped by tenant + session, so an id from another
+  session is never readable)
+- parent_call_id (string 64) — MAF call id of the delegating tool call
+- parent_child_id (CHAR(36), nullable) — `child_id` of the delegating child
+  for a grandchild
+- persona_tool_id (CHAR(36)), persona_name (string 255)
+- depth (int, default 1), ancestry (JSON) — the delegation-tree position and
+  the cycle guard
+- provider (string 32, default `hub`)
+- model_role (string 64), model_name (string 255, nullable)
+- status (`running|completed|failed|cancelled|interrupted`), error (text)
+- transcript (JSON) — bounded child conversation (60 newest entries, 4000
+  chars each)
+- tools (JSON) — the names of the tools the child was offered
+- tokens_in, tokens_out, steps (int)
+- created_at, updated_at, finished_at
+
+No foreign keys: a temporary session has no `sessions` row, and the row is
+removed with its session by `subagent_run_service.delete_for_session()`
+(mirroring the approvals sweep). Migration: `e2b3c4d5e6f7` (revises
+`c7d4e2f1a9b3`).
+
 ## 3.3 Messages
 
 Messages belong to a session and support branching. Editing a message or regenerating a response creates a new branch rather than overwriting the original. The active branch is tracked per session.

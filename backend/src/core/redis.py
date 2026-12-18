@@ -222,6 +222,35 @@ async def clear_stream_cancel(
 
 
 # ---------------------------------------------------------------------------
+# Per-child cancellation (Issue #758)
+# ---------------------------------------------------------------------------
+SUBAGENT_CANCEL_PREFIX = "subagent:cancel:"
+
+
+async def set_subagent_cancel(child_id: str, ttl: int = 3600) -> None:
+    """Ask one delegated child to stop (``interrupt_subagent``).
+
+    The flag is keyed by the child id rather than the session, so one child of
+    a fan-out can be interrupted without cancelling its parent or siblings.
+    It auto-expires so a stale flag can never stop a later follow-up turn.
+    """
+    r = await get_redis()
+    await r.setex(f"{SUBAGENT_CANCEL_PREFIX}{child_id}", ttl, "1")
+
+
+async def check_subagent_cancel(child_id: str) -> bool:
+    """Return True when an interrupt has been requested for *child_id*."""
+    r = await get_redis()
+    return await r.exists(f"{SUBAGENT_CANCEL_PREFIX}{child_id}") > 0
+
+
+async def clear_subagent_cancel(child_id: str) -> None:
+    """Remove the interrupt flag for *child_id* (the child stopped)."""
+    r = await get_redis()
+    await r.delete(f"{SUBAGENT_CANCEL_PREFIX}{child_id}")
+
+
+# ---------------------------------------------------------------------------
 # Stream active flag helpers — DEPRECATED (Issue #604).
 #
 # The old ``stream:active:{session_id}`` TTL flag (300 s) has been replaced

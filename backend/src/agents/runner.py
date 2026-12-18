@@ -3186,6 +3186,15 @@ async def _resolve_tool_callables(
         diagnostics=diagnostics,
     )
 
+    # ---- Sub-agent control tools (Issue #758) ---------------------------
+    _append_subagent_control_tools(
+        callables,
+        subagent_rows,
+        tenant_id=tenant_id,
+        session_id=session_id,
+        session_data=session_data,
+    )
+
     # ---- Cap tool output size to prevent context overflow (Issue #206) ----
     # Wrap every FunctionTool with a truncation wrapper that caps
     # oversized results before they enter the MAF agent context.
@@ -3771,6 +3780,15 @@ async def _auto_select_tools(
         diagnostics=diagnostics,
     )
 
+    # ---- Sub-agent control tools (Issue #758) ---------------------------
+    _append_subagent_control_tools(
+        callables,
+        subagent_rows,
+        tenant_id=tenant_id,
+        session_id=session_id,
+        session_data=session_data,
+    )
+
     # ---- Cap tool output size to prevent context overflow (Issue #206) ----
     callables = _wrap_tools_with_output_cap(callables, context_length=context_length)
 
@@ -4193,7 +4211,11 @@ def _wrap_tools_with_output_cap(
     """
     wrapped: list = []
     for t in callables:
-        if getattr(t, "_delegate_tool", False):
+        # Issue #758 — ``send_to_subagent`` runs a whole child inside one tool
+        # call, so it gets the same extended timeout a delegate tool has.
+        if getattr(t, "_delegate_tool", False) or (
+            getattr(t, "_subagent_control", "") == "send"
+        ):
             timeout = float(
                 getattr(t, "_subagent_timeout_s", settings.SUBAGENT_TIMEOUT)
             ) + 30.0
@@ -4244,9 +4266,6 @@ def _wrap_mcp_tool_output(
     return wrapped
 
 
-SUBAGENT_DELEGATE_BUILD_FAILED = "subagent_delegate_build_failed"
-
-
 def _append_subagent_delegates(
     callables: list,
     subagent_rows: list,
@@ -4260,8 +4279,11 @@ def _append_subagent_delegates(
 
     The child's tool set is derived from *callables* as it stands at this
     point — the session's resolved pool.  The snapshot is taken *before*
-    any delegate is appended, so no delegate ever sees itself or a sibling
-    (Issue #574: one level of nesting only).
+    any delegate is appended, so at the root level no delegate ever sees
+    itself or a sibling through inherited tools.  Since Issue #757 the loop
+    itself lives in :func:`~..tools.subagent.build_delegate_tools`, because a
+    delegated child below the depth ceiling builds its own delegate tools for
+    the sibling personas the same way (never itself, never an ancestor).
 
     A failure to build a delegate is recorded in *diagnostics* (and logged
     at ERROR) instead of disappearing into a log line (Issue #635).
@@ -4269,42 +4291,58 @@ def _append_subagent_delegates(
     if not subagent_rows:
         return
 
-    from ..tools.subagent import build_subagent_delegate
+    from ..tools.subagent import build_delegate_tools
 
     pool = list(callables)
-    used_names = {getattr(c, "name", "") for c in callables}
-    for row in subagent_rows:
-        try:
-            callables.append(
-                build_subagent_delegate(
-                    tool=row,
-                    tenant_id=tenant_id,
-                    session_id=session_id,
-                    pool=pool,
-                    session_data=session_data,
-                    parent_temperature=float(
-                        session_data.get("temperature") or 0.7
-                    ),
-                    used_names=used_names,
-                )
-            )
-        except Exception as exc:  # noqa: BLE001 - surfaced as a run warning
-            tool_id = getattr(row, "id", "")
-            tool_name = getattr(row, "name", "")
-            logger.error(
-                "subagent_delegate_build_failed tool_id=%s name=%s: %s",
-                tool_id,
-                tool_name,
-                exc,
-                exc_info=True,
-            )
-            if diagnostics is not None:
-                diagnostics.append({
-                    "code": SUBAGENT_DELEGATE_BUILD_FAILED,
-                    "tool_id": tool_id,
-                    "tool_name": tool_name,
-                    "message": str(exc),
-                })
+    callables.extend(
+        build_delegate_tools(
+            subagent_rows,
+            pool=pool,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            session_data=session_data,
+            parent_temperature=float(session_data.get("temperature") or 0.7),
+            used_names={getattr(c, "name", "") for c in callables},
+            diagnostics=diagnostics,
+        )
+    )
+
+
+def _append_subagent_control_tools(
+    callables: list,
+    subagent_rows: list,
+    *,
+    tenant_id: str,
+    session_id: str,
+    session_data: dict,
+) -> None:
+    """Append the sub-agent control tools (Issue #758).
+
+    ``send_to_subagent`` / ``interrupt_subagent`` / ``list_subagents`` are only
+    offered when the session has at least one subagent persona, and they are
+    built from the pre-delegate pool (``callables`` minus any delegate or
+    control tool) so continuing a child gives it exactly the tools a fresh
+    child would get.
+    """
+    if not subagent_rows:
+        return
+
+    from ..tools.subagent_control import build_subagent_control_tools
+
+    pool = [
+        t
+        for t in callables
+        if not getattr(t, "_delegate_tool", False)
+        and not getattr(t, "_subagent_control", None)
+    ]
+    callables.extend(
+        build_subagent_control_tools(
+            pool=pool,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            session_data=session_data,
+        )
+    )
 
 
 def _build_compaction_strategy(
@@ -5053,6 +5091,12 @@ async def run_agent_stream(
             is_temporary=is_temporary,
             user_message=user_message,
         )
+
+    # Issue #756 — a ``history_mode: prefix`` fork replays the conversation up
+    # to, but not including, this turn: the just-persisted user message is the
+    # one the chat is being asked to answer, so it must not appear inside the
+    # child's context block as well.
+    session_data["_in_flight_message_id"] = user_msg_id or ""
 
     # Link file uploads to the user message
     if file_ids and not is_temporary and current_user is not None:

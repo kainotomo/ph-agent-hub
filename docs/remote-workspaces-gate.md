@@ -27,6 +27,17 @@ plane. The gate tests themselves only set it in-process.
 A delegated child runs as a stream inside the parent's run and cannot pause
 (`pauses_allowed=false` on its workspace run context).
 
+**Issue #757 — depth does not widen the gate.** A delegation tree deeper than
+one level re-resolves `workspace_grant` against the same parent access at every
+hop, and `resolve_child_grant` is idempotent for `off`/`write`/`full`, so a
+grandchild is never wider than its parent: a `read_only` session, an `ask`
+session's `inherit` and a plan-mode run (installed as `read_only`) resolve to
+`off` at depth 2 exactly as at depth 1. Every child shares the root run's
+`TreeBudget` and its deadline, and the gate's audit rows still carry the root
+run id and the session user.  A tree can be bounded globally with
+`SUBAGENT_MAX_DEPTH`, per persona with `max_depth`, and in total child runs per
+turn with `SUBAGENT_MAX_CHILD_RUNS` (see `docs/admin-guide.md` §7.4).
+
 **Issue #730 — the grant inherits the session level by default (Issue #752 —
 shell included at `workspace` access).** The persona's
 `workspace_grant` defaults to `inherit` and is resolved to `off`/`write`/`full`

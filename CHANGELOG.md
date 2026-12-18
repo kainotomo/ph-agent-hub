@@ -9,6 +9,147 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.6.0] — 2026-12-18
+
+### Added
+
+- **Sub-agent child providers: a capability-checked provider seam plus a
+  remote A2A peer (Issue #760)** — a `subagent` persona may now name the
+  backend its child runs on: `provider` (default `hub`, the in-process MAF
+  child) in `config`.  New `agents/subagent_providers.py` is the seam: a
+  registry (`register_provider`/`get_provider`/`provider_names`), a
+  `ProviderCapabilities` record every provider advertises
+  (`output_schema`, `depth_limit`, `tool_filter`, `inherits_parent_context`,
+  `run_location`, `permission_policy`), a `ChildRequest`/`ChildResult`
+  contract and `capability_problem` / `unsupported_message` so the request is
+  validated **before** a child starts — an unsupported combination is a
+  named `provider_unsupported` refusal, never a half-started run.  Two
+  providers ship built in: **`hub`** (in-process; advertises every
+  capability; its `run` forwards to `_run_child`) and **`a2a`** (Phase 2 —
+  runs the delegated task as a call to a remote A2A agent skill, reusing the
+  existing A2A client stack, `a2a_server_id` / `skill_id` on the persona).
+  The A2A peer sits outside the hub's confinement — no tool filter, no
+  `workspace_grant`, no parent-context fork, provider-managed depth — so it
+  advertises `output_schema=False`, `depth_limit=False`, `tool_filter=False`,
+  `inherits_parent_context=False`, `run_location="remote-agent"`, and a
+  persona asking it for a structured answer is refused.  An external child
+  produces the same `subagent_*` events, the same persisted `subagent_runs`
+  row and the same usage billing as a hub child, and writes one
+  `subagent.external_run` audit row (actor, session, run, persona, skill,
+  duration, ok).  `structured_output.provider_supports_structured_output`
+  now reads the registry instead of a hardcoded set, and `tool_service`
+  validates `provider` (known name, `a2a` requires `a2a_server_id` and
+  `skill_id`, no capability the provider lacks).  `subagent_start` now
+  carries `provider`, the folded transcript (`subagent_events.py`) keeps it,
+  and `ProcessSteps.tsx` shows `via <provider>` on the sub-agent header for a
+  child that ran on an external provider (nothing for the in-process `hub`).
+  An external child executes once: `send_to_subagent` refuses a child that
+  ran on a provider other than `hub` with `provider_not_continuable`, and
+  `describe_run` (so `list_subagents`) carries the `provider` of every child.
+
+- **Sub-agent parallel fan-out bound and structured child output (Issue #759)** —
+  two additions to the delegate call contract.  **Fan-out:** new
+  `SUBAGENT_MAX_CONCURRENT` (default `3`, `0` = unlimited) bounds how many
+  children of one delegation tree run at the same time; the limit is a
+  semaphore on the shared `TreeBudget` (`TreeBudget.concurrency_slot()`), so a
+  fan-out above it **queues** rather than being refused, and nested children
+  compete for the same slots.  Each child keeps its own `ChildRun` identity,
+  transcript and error handling, so one failing or timing out never affects
+  its siblings; every `subagent_*` event already carried `child_id`, so
+  interleaved children fold into their own transcript.  **Structured
+  output:** a persona may declare `output_schema` (a JSON Schema object,
+  validated in `tool_service`); the child then gets a single-call
+  `structured_output` tool (arguments = the schema), a
+  `## Structured answer required` system-prompt section, and one retry if it
+  never calls it.  The first call is the answer (single-call guard), the
+  object is validated and the **JSON object** is what the parent receives;
+  named failures `structured_output_missing` / `structured_output_invalid`
+  carry the child's free text as `partial_output`, and a provider that cannot
+  constrain an answer is refused before the child starts with
+  `provider_unsupported`.  New pure module `agents/structured_output.py`
+  (schema check, validation subset: `type`, `required`, `properties`,
+  `additionalProperties`, `items`, `enum`).
+
+- **Continuable sub-agents: persisted child runs with follow-up, interrupt and
+  listing (Issue #758)** — every delegated child is now persisted as one
+  `subagent_runs` row (new ORM `db/orm/subagent_runs.py`, migration
+  `e2b3c4d5e6f7` revising `c7d4e2f1a9b3`, service
+  `services/subagent_run_service.py`) keyed by the `ChildRun.child_id` the SSE
+  events already carry: tenant/user/session/run ids, parent call id, parent
+  child id, persona tool id/name, depth, ancestry, provider, model role/name,
+  status (`running`/`completed`/`failed`/`cancelled`/`interrupted`), a bounded
+  transcript (newest 60 entries, 4000 chars each) and token/step usage.  Writes
+  are best-effort on a short-lived session; rows are deleted with their parent
+  session on single and batch delete.
+  Three model-facing control tools (`tools/subagent_control.py`) are appended
+  to a session's pool whenever it has at least one subagent persona and are
+  never inherited by a child: **`send_to_subagent(child_id, message)`**
+  continues the same child conversation (its transcript is replayed into the
+  child's prompt and the follow-up runs with the persona's own filtered tool
+  pool, resolved grant, depth and ancestry), **`interrupt_subagent(child_id)`**
+  sets a per-child Redis cancel flag (`subagent:cancel:<child_id>`, polled by
+  the running child next to the session cancel; the run ends with
+  `reason = interrupted`, keeps its transcript and can be continued),
+  and **`list_subagents()`** lists this session's children.  Authority is the
+  owning parent session: an id from another session or tenant is refused with
+  `unknown_child`, a still-running child with `child_busy`, a deleted persona
+  with `persona_missing`.  A successful delegate answer now ends with a
+  `[subagent child_id: … — continue it with send_to_subagent]` trailer; a
+  structured failure payload already carries `child_id`.  `send_to_subagent`
+  gets the same extended tool timeout a delegate tool has.
+
+- **Sub-agent fork: history-seeded children (Issue #756)** — a `subagent`
+  persona may set `history_mode: "prefix"` (default `"none"` = today's
+  empty-conversation child).  In `prefix` mode the child's system prompt
+  carries a `## Parent conversation (context only)` block: the parent
+  session's messages rendered exactly as the main chat replays history
+  (`_build_history`, honouring the child model's token budget and skipping
+  summarised messages), **excluding** the in-flight turn identified by the
+  just-persisted user message id (`session_data["_in_flight_message_id"]`).
+  History is context only — the child's tool pool, resolved `workspace_grant`,
+  depth/ancestry and non-pausable context are identical to a `none` fork.
+  `subagent_start` reports `history_messages`; temporary (Redis) sessions are
+  supported; the replayed prefix is billed to the parent turn like every other
+  child token.  Validated in `tool_service`.
+
+- **Sub-agent delegation trees: depth, ancestry and a tree-wide budget
+  (Issue #757)** — nesting is no longer hard-capped at one level.  A new pure
+  module `agents/child_run.py` defines the **`ChildRun`** identity record
+  (child id, parent call id, parent child id, depth, persona ancestry,
+  provider, subtree ceiling) and one **`TreeBudget`** shared *by reference*
+  down the tree, so nesting × fan-out counts against a single child-run /
+  input-token budget.  New settings: `SUBAGENT_MAX_DEPTH` (default `1` —
+  today's behaviour; `0` disables delegation), `SUBAGENT_MAX_CHILD_RUNS`
+  (default `8`) and `SUBAGENT_TREE_MAX_INPUT_TOKENS` (default `0`).
+  A persona may tighten the ceiling with `max_depth` (1–10, validated in
+  `tool_service`), never widen it.
+  `WorkspaceRunContext` carries `delegation_depth`, `ancestry`, `max_depth`,
+  `deadline`, `tree_budget` and `child`; `begin_child_run()` installs the
+  child's place in the tree and clamps its deadline to the parent's.
+  Below the ceiling the child is offered delegate tools for the **sibling**
+  personas only (never its own persona, never an ancestor — the cycle guard),
+  built by the same `build_delegate_tools()` loop the root pool now uses.
+  Refusals before a child starts return a structured payload with `reason`
+  `depth_limit`, `delegation_cycle` or `tree_budget` plus parent-facing
+  guidance.  Every `subagent_*` SSE event now carries `child_id`,
+  `parent_child_id` and the display `depth` (a direct child is `0`); the
+  transcript fold nests a grandchild's record into its parent child's delegate
+  step and **Process Steps** renders the nested fold.
+
+### Fixed
+
+- **Workspace approval gap lock (Issue #755)** — `workspace_approvals.cancel_pending()`
+  and `expire_stale()` no longer leave InnoDB gap locks behind when the
+  `SELECT … FOR UPDATE` matches nothing.  The candidate probe is lock-free, only
+  the matching rows are locked (re-selected with `populate_existing=True`), and
+  an empty lock result ends the transaction; `mark_consumed()` / `mark_failed()`
+  release the same way on a missing request.  `delete_credential()` now cancels
+  pending approvals *before* staging the credential delete, so the commit that
+  ends an empty probe can never persist a half-finished deletion.  An
+  approval-gated `workspace_exec` (parent or delegated child) persists its row
+  and completes in seconds instead of failing with `1205 Lock wait timeout`
+  after ~100 s.
+
 ## [4.5.0] — 2026-12-17
 
 ### Added

@@ -1425,3 +1425,23 @@ Check for manual migration conflicts in `backend/src/db/migrations/versions/`.
 - Verify the model is **enabled** in Admin Area → Models
 - Verify the model belongs to the correct tenant
 - Verify the user's tenant matches the model's tenant
+
+### A change in Admin → Settings has no effect
+
+**Admin → Settings → Environment Settings** lists every setting the backend
+reads, with its current value, default and source (Issue #765):
+
+- **Read-only with a "set by environment" tag** — the variable is defined in
+  your `env` file. The environment always wins, so the change must be made
+  there and the stack restarted. The API refuses to store a different value.
+- **"restart required" badge** — the value is captured when the backend process
+  (or a background loop) starts. The save is stored and audited; it applies on
+  the next restart (`docker compose restart backend`).
+- **No badge** — the value applies immediately in the process that served the
+  request, and in every other replica within 30 seconds.
+- If a stored value is rejected on load it is ignored with a warning in the
+  backend log and the default is used (`docker compose logs backend | grep
+  "Ignoring invalid stored setting"`).
+
+The full reference — default, type, range, editable-vs-env-only and why — is
+[docs/configuration.md](configuration.md).

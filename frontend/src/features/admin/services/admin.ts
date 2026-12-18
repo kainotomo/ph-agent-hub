@@ -595,6 +595,44 @@ export function getSettings(): Promise<SettingsData> {
   return api<SettingsData>("/admin/settings");
 }
 
+// =============================================================================
+// Environment settings schema (Issue #765)
+// =============================================================================
+
+export interface SettingField {
+  key: string;
+  label: string;
+  description: string;
+  type: 'int' | 'float' | 'bool' | 'str' | 'csv' | 'rate_limit';
+  default: string | number | boolean | null;
+  min: number | null;
+  max: number | null;
+  unit: string | null;
+  restart_required: boolean;
+  deprecated: boolean;
+  /** Current effective value. */
+  value: string | number | boolean | null;
+  /** Where the current value comes from: pinned env var, the DB, or the default. */
+  source: 'env' | 'db' | 'default';
+}
+
+export interface SettingCategory {
+  id: string;
+  title: string;
+  description: string;
+  fields: SettingField[];
+}
+
+export interface SettingsSchema {
+  precedence: string;
+  refresh_seconds: number;
+  categories: SettingCategory[];
+}
+
+export function getSettingsSchema(): Promise<SettingsSchema> {
+  return api<SettingsSchema>("/admin/settings/schema");
+}
+
 export function updateSettings(settings: Record<string, string>): Promise<SettingsData> {
   return api<SettingsData>("/admin/settings", { method: "PUT", body: settings });
 }

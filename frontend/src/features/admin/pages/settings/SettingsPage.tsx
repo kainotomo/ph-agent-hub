@@ -43,6 +43,7 @@ import {
 } from "../../services/admin";
 import type { LicenseStatusData, TenantStatusData } from "../../services/admin";
 import { setCurrency } from "../../../../shared/utils/formatCurrency";
+import { EnvironmentSettings } from "./EnvironmentSettings";
 
 const { Title, Text } = Typography;
 
@@ -402,6 +403,15 @@ export function SettingsPage() {
           </Form>
         </Card>
       </Space>
+
+      {/* Environment settings (Issue #765) — schema-driven, read from the
+          backend settings registry via GET /admin/settings/schema. */}
+      <div style={{ marginTop: 32, maxWidth: 900 }}>
+        <Title level={5}>
+          <SettingOutlined /> Environment Settings
+        </Title>
+        <EnvironmentSettings />
+      </div>
     </div>
   );
 }

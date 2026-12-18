@@ -1,6 +1,6 @@
-# Credentials in a Remote Workspace — Decision Record (Issues #705, #712)
+# Credentials in a Remote Workspace — Decision Record (Issues #705, #712, #770)
 
-**Status:** accepted · **Decided:** 2026-12-14 · **Issue:** [#705](https://github.com/kainotomo/ph-agent-hub/issues/705) · **Update:** [#712](https://github.com/kainotomo/ph-agent-hub/issues/712)
+**Status:** accepted · **Decided:** 2026-12-14 · **Issue:** [#705](https://github.com/kainotomo/ph-agent-hub/issues/705) · **Update:** [#712](https://github.com/kainotomo/ph-agent-hub/issues/712) · [#770](https://github.com/kainotomo/ph-agent-hub/issues/770)
 
 This document records the decision the remote-workspace epic (#688) left open:
 a command running inside a confined workspace has no credential to present, and
@@ -73,6 +73,12 @@ tools (§5.1, §5.3) or to commands the user runs outside the agent.
 
 ## 4. Option A — the general mechanism (accepted direction, not built)
 
+> Issue #770 built the narrower form of this idea that needed no
+> open question answered: a **per-credential opt-in** that lets the
+> confined helper itself reach the network and `~/.ssh`.  It is
+> recorded in §4A; the per-command injection described below is still
+> the accepted general mechanism and is not built.
+
 Reuse `workspace_connection_credentials` / `UserToolCredential` with
 `EncryptedText`: the gate injects, for one `exec`/`run_start` invocation, a
 credential such as `GITHUB_TOKEN` into that command's environment only — never
@@ -92,6 +98,53 @@ not part of this change:
   itself controls.
 
 Until those are answered, option D covers the operations users actually need.
+
+## 4A. Trusted agent shell — the per-credential opt-in (Issue #770)
+
+The escape hatch for the operations the REST path still cannot do
+(`git push`, `git push origin --delete`, `--force-with-lease`, local
+history and signatures) is a flag on the **credential**, set by the
+person whose SSH key it is:
+
+- `workspace_connection_credentials.trusted_agent_shell` (Boolean,
+  default **false**).  The key holder turns it on in Account Settings
+  (**Let the agent's shell use my SSH permissions**) through
+  `PATCH /api/workspace/connections/{id}/credential/trusted-shell`;
+  the change is audited as `workspace.credential_trusted_shell` and the
+  connection card shows a **Trusted shell** tag while it is on.  It
+  needs an existing credential (`422` otherwise), is refused for
+  another user's connection (`404`), and is never a tenant default or
+  an admin switch: the permission it grants is the key owner's own.
+- It takes effect only when the session is at **`full` access** — not
+  `ask`, `workspace` or `read_only`, and never in plan mode (which
+  launches the helper read-only).  The connection's
+  `max_session_access` ceiling still clamps the session first.
+- It takes effect only with a remote helper at **`0.5.0` or newer**.
+  An older helper is launched confined and the meta records
+  `trusted_shell: "unavailable"`; the turn never fails because of it.
+
+What the launch changes (and nothing else): the helper is started with
+`--allow-network --allow-credentials`.  `--allow-network` drops the
+Landlock TCP/UDP denial; `--allow-credentials` adds three rules to the
+filesystem ruleset — `~/.ssh` read-only, `~/.config/gh` read-only and
+`~/.ssh/known_hosts` writable (so a first connection can be recorded).
+Every other credential store (`~/.aws`, `~/.netrc`, …) stays out of
+reach, the workspace root keeps its read/write (or read-only) boundary
+and the SSH key material itself is still never written to the target.
+
+Visibility and audit: a trusted launch writes one
+`workspace.trusted_shell_launch` audit row (session, connection, access,
+`trusted_shell: true`, `network_denied: false`), the workspace meta and
+the approval/audit snapshots carry `trusted_shell`, and the
+`## Remote Workspace Delivery` prompt block switches to a trusted
+variant that names the working commands and still prefers the hub
+tools for auditable writes.  A known caveat is documented for the user:
+`git push` over SSH needs the host in `~/.ssh/known_hosts`
+(connect once, or set `StrictHostKeyChecking accept-new` in
+`~/.ssh/config`).
+
+The right-rail terminal (`docs/workspace-terminal.md` §1) is unchanged:
+it was never confined and remains a plain SSH PTY.
 
 ## 5. Option D — what is implemented
 
@@ -123,6 +176,40 @@ and `allowed_repos` allowlist:
 | `commit_files` | one GitHub commit that writes or deletes multiple files on an existing branch through the Git Data API |
 | `create_tag` | lightweight tag (empty `message`) or annotated tag (`message` supplied); an existing tag returns `created: false` and is never force-updated |
 | `create_release` | release for an existing tag, or create the tag at `target`; an existing release returns `created: false` with its data |
+
+Issue #770 adds:
+
+| Tool | Purpose |
+|---|---|
+| `delete_branch` | delete a branch through `DELETE /git/refs/heads/…`; idempotent (`deleted: false`, `already_gone: true`), refuses the default branch (`protected_ref`), honours `expected_sha` (`head_mismatch`), and is listed in `get_repo_access.capabilities` |
+| `wait_for_workflow_run` | poll a workflow run for at most 60 s and answer `completed` (with up to five `failed_jobs` on failure), `in_progress` (call again) or `not_found` |
+
+`commit_files` also gained three things in Issue #770.  **Verification:** every
+blob it creates is hashed locally as a git blob
+(`sha1("blob <len>\\0" + data)`) and compared with the id GitHub returned; a
+mismatch re-reads the blob and, if the content differs, aborts with
+`error_kind="content_mismatch"` (`expected_sha`, `actual_sha`,
+`expected_bytes`, `actual_bytes`, `stage="blob"`, `ref_updated: false`) before
+any tree, commit or ref write; invalid base64 is refused before the first
+request.  **In-place edits:** a `files` entry may be
+`{"path", "edits": [{"old_string", "new_string", "replace_all"}],
+"expected_blob_sha"}` instead of `content`/`delete` — the hub reads the file
+from the branch (contents API, blob API above 1 MiB), applies the literal
+edits in order and commits the result, so files too large to re-send (the
+170 KB `CHANGELOG.md`, the 64 KB `docs/user-guide.md`) are editable through
+the hub.  Failures are resolved before any blob is written: `path_not_found`,
+`blob_mismatch`, `edit_too_large` (5 MiB cap), `edit_not_text`,
+`edit_conflict` (anchor absent), `edit_ambiguous` (anchor occurs more than
+once and `replace_all` is false).  An edit that leaves the file byte-identical
+reports `action: "unchanged"` and all-unchanged means no commit
+(`committed: false`).  **Authorship:** `author_name`/`author_email` and
+`committer_name`/`committer_email` (both parts required) are sent to the Git
+Data API; without them the commit is attributed to the token identity.
+
+`add_issue_labels` now has real add/remove/replace semantics: `labels` alone is
+additive (`POST`), `replace=True` replaces the whole list (`PUT`), `remove`
+deletes named labels one by one and reports absent names in
+`removed_missing` instead of failing; the final label list is re-read.
 
 `create_pull_request` and `merge_pull_request` already existed and complete the
 flow: `get_repo_access` → `create_branch` → `commit_files` →
@@ -193,6 +280,11 @@ merging a pull request, creating a tag or a release). It returns `can_deliver`,
 stable `code` and a message), `warnings`, `token` (`source` and `scopes` —
 never the token value), `repository` (default branch and permissions), `refs`
 (branch/tag existence), `fallback_commands`, `fallback_note` and a `summary`.
+
+Issue #770 adds two codes for a GitHub App that is configured but fails:
+`github_app_credentials_invalid` (bad key or app id, HTTP 401/4xx) and
+`github_app_not_installed` (installation 404).  An App that is configured and
+fails is a hard error, never a silent fallback to the tenant PAT.
 
 Blocker codes include: `no_token`, `invalid_credentials`, `insufficient_permissions`,
 `network_unreachable`, `timeout`, `repo_not_found_or_no_access`,
@@ -286,18 +378,21 @@ The end-user version of this table lives in
 | List commits on a branch | `list_commits` |
 | Check CI status | `list_workflow_runs` |
 | Comment, create an issue or PR, push a file | `comment_on_issue`, `create_issue`, `create_pull_request`, `create_or_update_file` |
-| Merge a PR, add labels | `merge_pull_request`, `add_issue_labels` |
+| Merge a PR, add/remove/replace labels | `merge_pull_request`, `add_issue_labels` (`replace: true`, `remove`) |
+| Delete a merged branch | `delete_branch` |
+| Wait for a CI run to finish | `wait_for_workflow_run` (call again while `in_progress`) |
 | Search code, read a file, list issues/PRs | `search_code`, `get_file_content`, `list_issues`, `list_pull_requests` |
 | Edit the workspace itself (source, tests, docs) | the workspace tools: `exec`, `read_file`, `write_file`, `edit_file`, `delete_file`, `search`, `git_status`, `git_diff`, `run_start`/`run_output` |
 | Check delivery capability and get fallback commands | `get_repo_access` (once, before a delivery workflow) |
 | Create a branch on GitHub | `create_branch` |
-| Commit multiple files or delete files on a branch | `commit_files` (one API-authored commit) |
+| Commit multiple files, delete files or patch an existing file | `commit_files` (one API-authored commit; `edits` patches without re-sending, optional author/committer) |
 | Create a tag | `create_tag` |
 | Create a release | `create_release` after `create_tag`, or with `target` to create the tag |
 | Push a branch, open and merge its PR | `create_branch`, `commit_files`, `create_pull_request`, `merge_pull_request`; call `get_repo_access` first |
 | Commit / branch inside the workspace | `git` via `exec` — local commits and branches work; nothing can be pushed from the shell because it has neither network nor credentials |
 | Preserve exact local commit history, signatures or authors | the returned `fallback_commands` (`git push`, `gh pr create`, `gh pr merge`, `git tag`/`git push`, `gh release create`) run outside the agent; `commit_files` cannot reproduce them |
 | Publish to a registry, cloud CLI calls | **not supported** in a confined workspace (no network, no credentials); do it outside the agent until option A exists |
+| `git push`, `--force-with-lease`, `gh` from the agent shell | only in the **trusted agent shell** (§4A): the credential owner's opt-in plus a `full`-access session and helper ≥ 0.5.0 |
 
 ## 9. What stays true
 
@@ -310,8 +405,13 @@ The end-user version of this table lives in
 - The helper's confinement is still fail-closed: if Landlock is unavailable the
   tools refuse to run (`landlock_unavailable`), and the note does not replace
   that named error.
-- GitHub tools keep using the tenant PAT and the repository allowlist; a
+- GitHub tools keep using the per-user credential, a GitHub App installation
+  token or the tenant PAT (in that order) and the repository allowlist; a
   repository outside the allowlist is refused before any request is made.
+- Confinement is the default.  The only way a helper runs with network or
+  `~/.ssh` access is a credential whose owner turned on
+  `trusted_agent_shell` (§4A), in a `full`-access session, with an
+  auditable `workspace.trusted_shell_launch` row per launch.
 
 ## 10. Acceptance (issue #705)
 
@@ -330,7 +430,32 @@ The end-user version of this table lives in
   `error_kind` classification (including `ref_not_found` versus
   `repo_not_found_or_no_access`), `commit_files` validation and
   `head_mismatch`, idempotent branch/tag/release creation, and the GitLab
-  `unsupported_provider` errors.
+  `unsupported_provider` errors; for Issue #770, blob verification
+  (`content_mismatch`, refetch-equal, invalid base64), `delete_branch`
+  (happy, `already_gone`, `expected_sha`, default branch, allowlist, GitLab,
+  capability), `commit_files` `edits` (single, ordered, `replace_all`,
+  `edit_conflict`, `edit_ambiguous`, `blob_mismatch`, `edit_not_text`,
+  `edit_too_large`, no-op, mixed with `content`/`delete`, the blob-API
+  fallback above 1 MiB), author/committer payloads, `wait_for_workflow_run`
+  (`completed`, `failure` jobs, `in_progress`, `not_found`, allowlist, GitLab)
+  and the label add/replace/remove paths.
+- `backend/tests/test_github_app.py` — App credentials (all three keys,
+  encrypted key), the RS256 JWT claims, mint + cache hit, 401/404/transport
+  mapping, bad key, and token precedence user > App > PAT (a failing App is a
+  hard error).
+- `backend/tests/test_workspace_launch.py` — trusted-shell launch flags
+  (`--allow-network --allow-credentials` only for an opted-in credential, a
+  `full`-access session and a helper ≥ 0.5.0), the stale-helper degradation,
+  the meta state and the one audit row per trusted launch.
+- `backend/tests/test_workspace_api.py` — the trusted-shell route: default
+  off, persistence, the `workspace.credential_trusted_shell` audit rows, the
+  missing-key 422 and the other-user 404.
+- `remote/internal/sandbox/landlock_test.go` — `AllowCredentials` grants
+  `~/.ssh` and `~/.config/gh` read-only plus a writable `known_hosts` and
+  leaves `~/.aws` out of reach.
+- `frontend/src/features/chat/components/FallbackCommands.test.tsx` and
+  `frontend/src/features/workspace/terminal/runInTerminal.test.ts` — the
+  fallback-command buttons and the terminal typing wiring.
 - `backend/tests/test_session_context.py` — the `## Remote Workspace
   Delivery` block is present only when the session has a workspace connection,
   and mentions `get_repo_access`, `fallback_commands` and `ref_not_found`.

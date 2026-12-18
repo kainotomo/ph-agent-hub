@@ -94,7 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (audited as `workspace.credential_trusted_shell`; a connection card shows a
   **Trusted shell** tag while it is on).  When it is on **and** the session is
   at `full` access (never for `ask`/`workspace`/`read_only`, never in plan
-  mode) and the remote helper is at least `0.5.0`, the hub launches the helper
+  mode) and the remote helper comes from release `4.7.1` or newer, the hub
+  launches the helper
   with `--allow-network --allow-credentials`: the Landlock ruleset additionally
   makes `~/.ssh` and `~/.config/gh` readable and `~/.ssh/known_hosts` writable
   (`--allow-network` already existed but was never passed), so `git push`,
@@ -104,7 +105,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   meta and approval/audit snapshots carry `trusted_shell`, and the
   `## Remote Workspace Delivery` prompt block switches to a trusted variant.  A
   stale helper degrades silently to the confined launch
-  (`trusted_shell: "unavailable"`).  Helper version is now `0.5.0`.
+  (`trusted_shell: "unavailable"`).  The published helper reports its
+  release tag as its version, which is why the gate names `4.7.1`: a
+  helper shipped with 4.7.0 would reject the unknown flag.
 - **Run in terminal for fallback commands (Issue #770)** — a tool result that
   carries `fallback_commands` now renders a **Run in terminal** button per
   command in the process fold.  Clicking it focuses the session's open Terminal

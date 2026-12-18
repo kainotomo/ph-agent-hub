@@ -51,10 +51,13 @@ def test_build_remote_command_trusted_flags_only_when_set():
 
 
 def test_helper_supports_trusted_shell_gate():
-    assert ws.helper_supports_trusted_shell("0.5.0") is True
-    assert ws.helper_supports_trusted_shell("0.10.2") is True
-    assert ws.helper_supports_trusted_shell("0.4.9") is False
-    assert ws.helper_supports_trusted_shell("0.4.0") is False
+    assert ws.helper_supports_trusted_shell("4.7.1") is True
+    assert ws.helper_supports_trusted_shell("4.7.2") is True
+    assert ws.helper_supports_trusted_shell("4.10.0") is True
+    # a helper shipped with the previous release rejects the flags
+    assert ws.helper_supports_trusted_shell("4.7.0") is False
+    assert ws.helper_supports_trusted_shell("4.6.2") is False
+    assert ws.helper_supports_trusted_shell("0.5.0") is False
     assert ws.helper_supports_trusted_shell("") is False
     assert ws.helper_supports_trusted_shell(None) is False
     assert ws.helper_supports_trusted_shell("not-a-version") is False
@@ -138,7 +141,7 @@ def launch_env(monkeypatch):
 
 
 async def _build_with_context(
-    access, max_access="full", trusted=False, helper_version="0.5.0"
+    access, max_access="full", trusted=False, helper_version="4.7.1"
 ):
     connection = MagicMock()
     connection.id = "conn-1"
@@ -334,7 +337,7 @@ async def test_trusted_shell_on_for_full_access_opt_in(launch_env):
 
 async def test_trusted_shell_degrades_with_a_stale_helper(launch_env):
     remote, meta = await _build_with_context(
-        "full", trusted=True, helper_version="0.4.0"
+        "full", trusted=True, helper_version="4.7.0"
     )
     assert "--allow-network" not in remote
     assert "--allow-credentials" not in remote

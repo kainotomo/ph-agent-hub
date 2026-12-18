@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.6.1] — 2026-12-18
+
+### Fixed
+
+- **Terminal tab fits the rail panel instead of overflowing it (Issue #766)** —
+  a workspace tab definition now declares how its `tabpanel` box is laid out
+  (`bodyLayout?: "scroll" | "fill"`, default `"scroll"` = today's behaviour, so
+  Files, Preview and the start page are unchanged).  The Terminal registers
+  `bodyLayout: "fill"`: its panel is a non-scrolling flex column
+  (`overflow: hidden`) and an inactive kept-alive terminal panel is
+  `display: none` inline, so a background terminal cannot compete for the
+  panel's height (an inline `display: flex` would otherwise beat the
+  user-agent `[hidden]` rule).  The terminal body now takes its box with
+  `flex: 1` instead of `height: 100%`, which resolved against a content-sized
+  panel and let output grow the terminal past the viewport, and the
+  non-overlay rail panel carries a definite `height: 100%`.  `fitScreen()`
+  refuses to fit a pane with a 0x0 box (hidden tab, collapsed rail, an error
+  panel covering the screen) and `handleContainerResize()` records the owed
+  fit and sends nothing until the box is measurable again; client dimensions
+  are clamped to the server's 500 x 200 PTY bound in `knownDimensions()` so the
+  resize frame and the allocation query never disagree with the PTY.
+
 ## [4.6.0] — 2026-12-18
 
 ### Added

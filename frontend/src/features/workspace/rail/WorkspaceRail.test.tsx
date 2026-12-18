@@ -100,6 +100,20 @@ function registerPreviewTab() {
   unregisters.push(registerWorkspaceTab(definition));
 }
 
+function registerFillTab() {
+  const definition: WorkspaceTabDefinition = {
+    id: "@test/fill",
+    kind: "fill",
+    title: () => "Fill",
+    icon: <FileOutlined />,
+    guide: { order: 3, description: "A tab that owns its own box" },
+    keepMounted: true,
+    bodyLayout: "fill",
+    render: () => <div data-testid="fill-body">fill body</div>,
+  };
+  unregisters.push(registerWorkspaceTab(definition));
+}
+
 interface RailProps {
   sessionId?: string;
   workspaceConnectionId?: string | null;
@@ -548,5 +562,62 @@ describe("WorkspaceRail — tablist wiring", () => {
     expect(panel).toHaveAttribute("id", panelDomId(tabId));
     expect(panel).toHaveAttribute("aria-labelledby", tabDomId(tabId));
     expect(panel).toHaveAttribute("role", "tabpanel");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tab body layout (Issue #766)
+// ---------------------------------------------------------------------------
+
+describe("WorkspaceRail — tab body layout", () => {
+  it("gives a fill tab a non-scrolling flex box and hides the inactive one", () => {
+    registerFillTab();
+    const store = getSessionRailStore("session-layout");
+    store.openTab("fill", {});
+    store.openTab("files", {});
+    renderRail({ sessionId: "session-layout" });
+
+    const fillPanel = screen
+      .getByTestId("fill-body")
+      .closest('[role="tabpanel"]') as HTMLElement;
+    const filesPanel = screen
+      .getByTestId("files-body")
+      .closest('[role="tabpanel"]') as HTMLElement;
+
+    // The inactive kept-alive fill panel is not laid out at all.
+    expect(fillPanel).toHaveAttribute("hidden");
+    expect(fillPanel.style.display).toBe("none");
+    expect(fillPanel.style.overflow).toBe("hidden");
+
+    // The default tab keeps the panel as its scroll container.
+    expect(filesPanel.style.overflow).toBe("auto");
+    expect(filesPanel.style.display).toBe("");
+
+    act(() => {
+      store.focusTab(store.getSnapshot().tabs[0]!.id);
+    });
+
+    const activeFill = screen
+      .getByTestId("fill-body")
+      .closest('[role="tabpanel"]') as HTMLElement;
+    expect(activeFill.style.display).toBe("flex");
+    expect(activeFill.style.flexDirection).toBe("column");
+    expect(activeFill.style.overflow).toBe("hidden");
+  });
+
+  it("keeps the start page panel scrolling and pins the panel height", () => {
+    getSessionRailStore("session-layout-empty").setExpanded(true);
+    renderRail({ sessionId: "session-layout-empty" });
+    const panel = screen.getAllByTestId("workspace-tabpanel")[0]!;
+    expect(panel.style.overflow).toBe("auto");
+    expect(screen.getByTestId("workspace-rail-panel").style.height).toBe(
+      "100%",
+    );
+  });
+
+  it("lets the overlay panel keep its top/bottom height instead of 100%", () => {
+    getSessionRailStore("session-layout-overlay").setExpanded(true);
+    renderRail({ sessionId: "session-layout-overlay", overlay: true });
+    expect(screen.getByTestId("workspace-rail-panel").style.height).toBe("");
   });
 });

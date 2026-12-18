@@ -29,6 +29,10 @@ export const terminalTabDefinition: WorkspaceTabDefinition<TerminalTabParams> =
       description: "Open an interactive shell on the workspace host",
     },
     keepMounted: true,
+    // The terminal owns its own scrollback (xterm); it must get the whole
+    // panel box and never let the panel scroll its prompt below the fold
+    // (Issue #766).
+    bodyLayout: "fill",
     identityParams: (params) => ({ terminalId: params.terminalId }),
     initialParams: () => ({ terminalId: newTerminalId() }),
     onClose: (params) => {

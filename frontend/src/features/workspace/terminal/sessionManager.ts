@@ -22,6 +22,8 @@ import { getApiBaseUrl, getToken } from "../../../services/api";
 import { describeTerminalError } from "./errors";
 import { isFreshTerminalId } from "./identity";
 import {
+  MAX_TERMINAL_COLS,
+  MAX_TERMINAL_ROWS,
   binaryMessageBytes,
   buildTerminalSocketUrl,
   encodeTerminalInput,
@@ -91,6 +93,12 @@ function positiveInt(value: unknown): number | null {
   return n > 0 ? n : null;
 }
 
+/** Clamp a dimension to [1, max] — the server's PTY bound (Issue #766). */
+function clampDimension(value: number, max: number): number {
+  const n = Math.max(1, Math.trunc(value) || 1);
+  return Math.min(max, n);
+}
+
 function integerOrNull(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
   return Math.trunc(value);
@@ -124,6 +132,8 @@ export class TerminalSession {
   private currentRows = 40;
   private lastSentCols = 0;
   private lastSentRows = 0;
+  /** A resize could not be measured (hidden tab); the next one is forced. */
+  private needsRefit = false;
 
   private resizeObserver: ResizeObserver | null = null;
   private windowResizeListener: (() => void) | null = null;
@@ -320,9 +330,20 @@ export class TerminalSession {
     }
   }
 
+  /** True when the attached pane has a real laid-out box (Issue #766). */
+  private paneMeasurable(): boolean {
+    const container = this.container;
+    if (!container) return false;
+    return container.clientWidth > 0 && container.clientHeight > 0;
+  }
+
   private fitScreen(): { cols: number; rows: number } | null {
     if (!this.terminal || !this.fitAddon || !this.xtermOpened) return null;
     if (!this.container || !this.screenEl) return null;
+    // A hidden tab (display:none) or a zero box has nothing to fit against:
+    // never call fit() there, or the screen would be sized from the last
+    // known dims and never recover when the box becomes visible.
+    if (!this.paneMeasurable()) return null;
     try {
       if (typeof this.fitAddon.proposeDimensions === "function") {
         const proposed = this.fitAddon.proposeDimensions();
@@ -348,19 +369,27 @@ export class TerminalSession {
 
   private knownDimensions(): { cols: number; rows: number } {
     return {
-      cols: Math.max(1, Math.trunc(this.currentCols) || 1),
-      rows: Math.max(1, Math.trunc(this.currentRows) || 1),
+      cols: clampDimension(this.currentCols, MAX_TERMINAL_COLS),
+      rows: clampDimension(this.currentRows, MAX_TERMINAL_ROWS),
     };
   }
 
   private handleContainerResize(): void {
     if (this.disposed) return;
+    if (!this.paneMeasurable()) {
+      // A hidden tab or a collapsed pane cannot be fitted now: remember that
+      // a fit is owed and send nothing (Issue #766).
+      this.needsRefit = true;
+      return;
+    }
+    const force = this.needsRefit;
+    this.needsRefit = false;
     const dims = this.fitScreen();
     if (dims) {
       this.currentCols = dims.cols;
       this.currentRows = dims.rows;
     }
-    if (this.state.phase === "connected") this.sendResize(false);
+    if (this.state.phase === "connected") this.sendResize(force);
   }
 
   private resetScreen(): void {
@@ -556,6 +585,10 @@ export class TerminalSession {
         if (fitted) {
           this.currentCols = fitted.cols;
           this.currentRows = fitted.rows;
+        } else {
+          // No measurable box yet (hidden tab, xterm still loading): the next
+          // resize must re-send the fitted dimensions (Issue #766).
+          this.needsRefit = true;
         }
         this.lastSentCols = 0;
         this.lastSentRows = 0;

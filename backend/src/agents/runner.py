@@ -2211,10 +2211,26 @@ def _build_workspace_delivery_block(session_data: dict) -> str | None:
     Only injected when the session has a bound workspace connection: that
     shell is Landlock-confined (no outbound network, no credential stores),
     so GitHub delivery must go through the hub tools or be handed back to the
-    user once.
+    user once.  Issue #770 — when the credential owner opted in to the
+    trusted agent shell (and the session is at full access) the block says so
+    instead.
     """
     if not session_data.get("workspace_connection_id"):
         return None
+    if session_data.get("workspace_trusted_shell"):
+        return "\n".join([
+            "## Remote Workspace Delivery",
+            "",
+            "The credential owner enabled the trusted agent shell for this "
+            "session: the workspace shell has network access and can read the "
+            "SSH user's `~/.ssh` and `~/.config/gh`. `git push`, "
+            "`git push origin --delete <branch>`, `git push --force-with-lease` "
+            "(fetch the branch first), `git tag` and `gh` work in the shell.",
+            "",
+            "Prefer the hub GitHub tools for writes when `get_repo_access` "
+            "reports `can_deliver: true` — they are audited per call. Never "
+            "print or echo key material.",
+        ])
     return "\n".join([
         "## Remote Workspace Delivery",
         "",
@@ -2412,6 +2428,23 @@ async def _build_system_prompt(
     if _session_block:
         parts.append(_session_block)
 
+    # Issue #770 — resolve the trusted agent shell state for this turn so the
+    # delivery block can describe the shell the run actually gets.
+    if session_data.get("workspace_connection_id") and (
+        session_data.get("workspace_effective_access") == "full"
+    ):
+        try:
+            from ..services import workspace_service as _ws_service
+
+            session_data["workspace_trusted_shell"] = (
+                await _ws_service.trusted_shell_state(
+                    db,
+                    session_data.get("workspace_connection_id"),
+                    session_data.get("user_id"),
+                )
+            )
+        except Exception:  # noqa: BLE001 — never break a chat turn
+            session_data["workspace_trusted_shell"] = False
     _workspace_delivery_block = _build_workspace_delivery_block(session_data)
     if _workspace_delivery_block:
         parts.append(_workspace_delivery_block)

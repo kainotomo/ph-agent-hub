@@ -130,6 +130,13 @@ class WorkspaceConnectionCredential(Base):
     passphrase: Mapped[str | None] = mapped_column(EncryptedText(), nullable=True)
     key_type: Mapped[str] = mapped_column(String(32), nullable=False)
     public_key_fingerprint: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Issue #770 — the credential owner may let the agent's confined shell
+    # use their SSH permissions (network egress + read access to ~/.ssh and
+    # ~/.config/gh) for sessions at "full" access.  Off by default: the
+    # confined default is unchanged unless the owner opts in.
+    trusted_agent_shell: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

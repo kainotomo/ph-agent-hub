@@ -318,6 +318,92 @@ class TestConnectionApi:
             assert "passphrase" not in payload
             assert "PRIVATE KEY" not in json.dumps(payload)
 
+    async def test_trusted_shell_defaults_off(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        key = await _add_generated_key(async_client, headers, connection["id"])
+        assert key["trusted_agent_shell"] is False
+
+        listing = await async_client.get(
+            "/api/workspace/connections", headers=headers
+        )
+        item = listing.json()["items"][0]
+        assert item["credential_trusted_agent_shell"] is False
+
+    async def test_trusted_shell_toggle_is_persisted_and_audited(
+        self, async_client, auth_headers, test_user, db_session
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+
+        on = await async_client.patch(
+            f"/api/workspace/connections/{connection['id']}/credential/trusted-shell",
+            json={"trusted_agent_shell": True},
+            headers=headers,
+        )
+        assert on.status_code == 200, on.text
+        assert on.json()["trusted_agent_shell"] is True
+        assert "PRIVATE KEY" not in json.dumps(on.json())
+
+        listing = await async_client.get(
+            "/api/workspace/connections", headers=headers
+        )
+        item = listing.json()["items"][0]
+        assert item["credential_trusted_agent_shell"] is True
+
+        read = await async_client.get(
+            f"/api/workspace/connections/{connection['id']}/credential",
+            headers=headers,
+        )
+        assert read.json()["trusted_agent_shell"] is True
+
+        off = await async_client.patch(
+            f"/api/workspace/connections/{connection['id']}/credential/trusted-shell",
+            json={"trusted_agent_shell": False},
+            headers=headers,
+        )
+        assert off.status_code == 200, off.text
+        assert off.json()["trusted_agent_shell"] is False
+
+        result = await db_session.execute(
+            select(AuditLog).where(
+                AuditLog.target_id == connection["id"],
+                AuditLog.action == "workspace.credential_trusted_shell",
+            )
+        )
+        rows = result.scalars().all()
+        assert len(rows) == 2
+        assert [row.payload["trusted_agent_shell"] for row in rows] == [True, False]
+
+    async def test_trusted_shell_requires_a_stored_key(
+        self, async_client, auth_headers, test_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        response = await async_client.patch(
+            f"/api/workspace/connections/{connection['id']}/credential/trusted-shell",
+            json={"trusted_agent_shell": True},
+            headers=headers,
+        )
+        assert response.status_code == 422, response.text
+
+    async def test_trusted_shell_other_user_gets_404(
+        self, async_client, auth_headers, test_user, second_user
+    ):
+        headers = auth_headers(test_user)
+        connection = await _create_connection(async_client, headers)
+        await _add_generated_key(async_client, headers, connection["id"])
+
+        other = await async_client.patch(
+            f"/api/workspace/connections/{connection['id']}/credential/trusted-shell",
+            json={"trusted_agent_shell": True},
+            headers=auth_headers(second_user),
+        )
+        assert other.status_code == 404, other.text
+
     async def test_patch_and_pin_clear_on_host_change(
         self, async_client, auth_headers, test_user
     ):

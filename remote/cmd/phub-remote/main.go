@@ -57,7 +57,7 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  phub-remote mcp --root <abs> --connection-id <id> [--read-only] [--workspace <rel>] [--run-id <id>] [--approval-pubkey <b64>] [--review-mode off|destructive|always] [flags]
+  phub-remote mcp --root <abs> --connection-id <id> [--read-only] [--workspace <rel>] [--run-id <id>] [--approval-pubkey <b64>] [--review-mode off|destructive|always] [--allow-network] [--allow-credentials] [flags]
   phub-remote install [--prefix ~/.local/bin] [--add-to-path]
   phub-remote uninstall [--purge-state] [--force]
   phub-remote --version
@@ -92,6 +92,7 @@ func runMCP(args []string) int {
 	readOnly := fs.Bool("read-only", false, "make the workspace root read-only")
 	workspaceFlag := fs.String("workspace", "", "session workspace relative to --root (default: the root)")
 	allowNetwork := fs.Bool("allow-network", false, "do not deny network access")
+	allowCredentials := fs.Bool("allow-credentials", false, "Issue #770 trusted agent shell: also grant ~/.ssh and ~/.config/gh")
 	debug := fs.Bool("debug", false, "debug logging")
 	defaults := execx.DefaultLimits()
 	maxCPU := fs.Int("max-cpu-seconds", defaults.CPUSeconds, "RLIMIT_CPU seconds")
@@ -215,12 +216,13 @@ func runMCP(args []string) int {
 	}
 
 	info := sandbox.Apply(sandbox.Options{
-		Root:         root.Path(),
-		StateDir:     dir,
-		StateTmp:     stateTmp,
-		ReadOnlyRoot: *readOnly,
-		Home:         sandbox.HomeDir(),
-		DenyNetwork:  !*allowNetwork,
+		Root:             root.Path(),
+		StateDir:         dir,
+		StateTmp:         stateTmp,
+		ReadOnlyRoot:     *readOnly,
+		Home:             sandbox.HomeDir(),
+		DenyNetwork:      !*allowNetwork,
+		AllowCredentials: *allowCredentials,
 	})
 	sandboxErr := ""
 	if !info.Available {
@@ -229,7 +231,7 @@ func runMCP(args []string) int {
 	} else {
 		logger.Info("landlock applied", "abi", info.ABI, "read_only", info.ReadOnly,
 			"workspace", workspaceAbs, "network_denied", info.NetworkDenied,
-			"network_note", info.NetworkNote)
+			"network_note", info.NetworkNote, "credentials_allowed", *allowCredentials)
 	}
 
 	limits := execx.Limits{

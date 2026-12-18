@@ -130,6 +130,8 @@ def build_remote_command(
     review_mode: str = "destructive",
     read_only: bool = False,
     workspace: str | None = None,
+    allow_network: bool = False,
+    allow_credentials: bool = False,
 ) -> str:
     """Build the trusted remote command string (never model input)."""
 
@@ -154,7 +156,42 @@ def build_remote_command(
         command += f" --run-id {shlex.quote(str(run_id))}"
     if approval_pubkey:
         command += f" --approval-pubkey {shlex.quote(str(approval_pubkey))}"
+    # Issue #770 — trusted agent shell, only for a credential the owner
+    # opted in and only from a helper that supports the flags.
+    if allow_network:
+        command += " --allow-network"
+    if allow_credentials:
+        command += " --allow-credentials"
     return command
+
+
+#: Issue #770 — first helper build that understands --allow-credentials.
+TRUSTED_SHELL_MIN_HELPER_VERSION = "0.5.0"
+
+
+def helper_supports_trusted_shell(version: str | None) -> bool:
+    """True when *version* is a helper build that supports trusted mode."""
+
+    raw = str(version or "").strip()
+    if not raw:
+        return False
+    parts = []
+    for chunk in raw.split("."):
+        digits = ""
+        for ch in chunk:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int(digits))
+    if not parts:
+        return False
+    while len(parts) < 3:
+        parts.append(0)
+    wanted = [int(x) for x in TRUSTED_SHELL_MIN_HELPER_VERSION.split(".")]
+    return parts[:3] >= wanted
 
 
 def workspace_launch_spec(
@@ -184,6 +221,8 @@ def workspace_tool_description(
     host: str,
     helper_root: str,
     session_dir: str | None,
+    *,
+    trusted_shell: bool = False,
 ) -> str:
     """Describe the root the workspace file tools resolve paths against.
 
@@ -197,12 +236,19 @@ def workspace_tool_description(
     """
 
     base = f"Remote workspace {connection_name} ({ssh_user}@{host}:{helper_root})"
+    description = base
     if session_dir:
-        return (
+        description = (
             base + f"; the session directory is {session_dir} inside this root"
             " — file tool paths are relative to this root"
         )
-    return base
+    if trusted_shell:
+        # Issue #770 — the owner opted this credential into trusted mode.
+        description += (
+            ". Trusted mode is ON for this session: the shell has network "
+            "access and can read the SSH user's ~/.ssh and ~/.config/gh."
+        )
+    return description
 
 
 def build_ssh_args(
@@ -461,6 +507,27 @@ async def build_workspace_mcp_tool(
                 run_context.session_id if run_context is not None else None
             )
 
+            # Issue #770 — the trusted agent shell.  It is granted only when
+            # the credential owner opted in, the session is at 'full'
+            # access, the launch is not read-only (plan mode) and the
+            # remote helper is new enough to understand the flags.  A
+            # stale helper degrades to the confined launch instead of
+            # failing the turn.
+            opted_in = bool(getattr(credential, "trusted_agent_shell", False))
+            trusted_eligible = opted_in and access == "full" and not read_only
+            helper_version = getattr(connection, "helper_version", None)
+            if trusted_eligible and not helper_supports_trusted_shell(
+                helper_version
+            ):
+                trusted_shell_state = "unavailable"
+                trusted_active = False
+            elif trusted_eligible:
+                trusted_shell_state = "on"
+                trusted_active = True
+            else:
+                trusted_shell_state = "off"
+                trusted_active = False
+
             remote = build_remote_command(
                 helper_binary,
                 helper_root,
@@ -476,6 +543,8 @@ async def build_workspace_mcp_tool(
                 review_mode=review_mode,
                 read_only=read_only,
                 workspace=helper_workspace,
+                allow_network=trusted_active,
+                allow_credentials=trusted_active,
             )
             args = build_ssh_args(
                 key_path=key_path,
@@ -501,6 +570,7 @@ async def build_workspace_mcp_tool(
                     connection.host,
                     helper_root,
                     helper_workspace,
+                    trusted_shell=trusted_active,
                 ),
                 approval_mode="never_require",
                 # The helper's structured content is a short summary; the text
@@ -533,7 +603,36 @@ async def build_workspace_mcp_tool(
                 ),
                 "shared": workspace_service.is_shared(connection),
                 "helper_root": helper_root,
+                # Issue #770 — trusted mode state for the audit rows and
+                # the approval UI: "on", "off" or "unavailable".
+                "trusted_shell": trusted_shell_state,
             }
+            if trusted_active:
+                # Issue #770 — one best-effort audit row so the log can
+                # never be read as if this shell had been confined.
+                try:
+                    from ..services import workspace_audit
+
+                    await workspace_audit.record_trusted_shell(
+                        actor_user_id=user_id,
+                        tenant_id=tenant_id,
+                        session_id=state_session_id or "",
+                        connection={
+                            "id": connection.id,
+                            "name": connection.name,
+                            "host": connection.host,
+                            "root_path": connection.root_path,
+                            "access": access,
+                            "workspace_path": workspace_path,
+                        },
+                        access=access,
+                    )
+                except Exception:  # noqa: BLE001 — audit never breaks a turn
+                    logger.warning(
+                        "Trusted-shell audit row failed for connection %s",
+                        connection.id,
+                        exc_info=True,
+                    )
             mcp_tool._phub_cleanup = cleanup  # type: ignore[attr-defined]
             return [mcp_tool]
         except Exception:

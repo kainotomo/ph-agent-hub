@@ -9,7 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.1] — 2026-12-18
+
 ### Added
+
+- **Environment settings in `/admin/settings` (Issue #765)** — the settings that
+  used to be reachable only by editing `.env` are now documented and, where it
+  is safe, editable from the admin UI.  `backend/src/core/settings_registry.py`
+  is the single source of truth for all **155** `Settings` fields: **111** are
+  editable in a new **Environment Settings** section (grouped by category and
+  rendered from `GET /api/admin/settings/schema`, so the UI is data-driven and
+  a new setting needs no front-end change) and **44** stay environment-only with
+  a written reason.  A value is resolved **environment first, database second,
+  registry default last**: a key supplied by the environment is shown read-only
+  with a *set by environment* tag and the API refuses to overwrite it.  Saved
+  values are written to `app_settings`, validated (type, bounds, slowapi rate
+  limit syntax), applied to the running process immediately, re-read by every
+  replica within 30 s (`services/settings_runtime.py`) and audited as
+  `settings.updated`.  Sixteen keys captured at import or loop start carry a
+  **restart required** badge.  `docs/configuration.md` and the generated tail of
+  `infrastructure/env.example` are rendered from the same registry by
+  `backend/scripts/generate_config_docs.py`, and
+  `tests/test_settings_registry.py` fails the build when a `Settings` field is
+  unclassified, a documented default drifts, or either generated file is stale.
 
 - **GitHub delivery: verified commits, branch deletion, in-place edits, author
   fidelity and CI feedback (Issue #770)** — five gaps that made the hub's
@@ -91,25 +113,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   click.  It never allocates a terminal or a rail store: with no Terminal tab
   the buttons are disabled with an explanation, and nothing is offered for a
   session without a workspace rail.
-- **Environment settings in `/admin/settings` (Issue #765)** — the settings that
-  used to be reachable only by editing `.env` are now documented and, where it
-  is safe, editable from the admin UI.  `backend/src/core/settings_registry.py`
-  is the single source of truth for all **155** `Settings` fields: **111** are
-  editable in a new **Environment Settings** section (grouped by category and
-  rendered from `GET /api/admin/settings/schema`, so the UI is data-driven and
-  a new setting needs no front-end change) and **44** stay environment-only with
-  a written reason.  A value is resolved **environment first, database second,
-  registry default last**: a key supplied by the environment is shown read-only
-  with a *set by environment* tag and the API refuses to overwrite it.  Saved
-  values are written to `app_settings`, validated (type, bounds, slowapi rate
-  limit syntax), applied to the running process immediately, re-read by every
-  replica within 30 s (`services/settings_runtime.py`) and audited as
-  `settings.updated`.  Sixteen keys captured at import or loop start carry a
-  **restart required** badge.  `docs/configuration.md` and the generated tail of
-  `infrastructure/env.example` are rendered from the same registry by
-  `backend/scripts/generate_config_docs.py`, and
-  `tests/test_settings_registry.py` fails the build when a `Settings` field is
-  unclassified, a documented default drifts, or either generated file is stale.
 
 ## [4.7.0] — 2026-12-18
 

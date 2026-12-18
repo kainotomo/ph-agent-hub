@@ -135,6 +135,15 @@ describe("getWorkspaceTabByKind / listWorkspaceKinds", () => {
     expect(kinds.filter((k) => k === "files")).toHaveLength(1);
     expect(kinds).toContain("terminal");
   });
+
+  it("keeps an optional bodyLayout on the definition (Issue #766)", () => {
+    register({ id: "@t/terminal", kind: "terminal", bodyLayout: "fill" });
+    register({ id: "@t/files", kind: "files" });
+
+    expect(getWorkspaceTabByKind("terminal")?.bodyLayout).toBe("fill");
+    // No bodyLayout => the panel keeps scrolling (the default).
+    expect(getWorkspaceTabByKind("files")?.bodyLayout).toBeUndefined();
+  });
 });
 
 describe("safeTabTitle", () => {

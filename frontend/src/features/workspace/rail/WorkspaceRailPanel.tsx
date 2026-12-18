@@ -58,11 +58,34 @@ const EMPTY_STATE: Record<string, unknown> = {};
 
 const ADD_MENU_EMPTY_KEY = "__workspace_tab_none__";
 
-const BODY_STYLE: CSSProperties = {
+const SCROLL_BODY_STYLE: CSSProperties = {
   flex: 1,
   minHeight: 0,
   overflow: "auto",
 };
+
+const FILL_BODY_STYLE: CSSProperties = {
+  flex: 1,
+  minHeight: 0,
+  overflow: "hidden",
+  flexDirection: "column",
+};
+
+/**
+ * The `tabpanel` box policy for one tab (Issue #766).  `"scroll"` (the default)
+ * is the `tabpanel` as the scroll container; `"fill"` gives the box to the tab
+ * body, which owns its own scrolling, so the panel never scrolls.
+ *
+ * An inactive kept-alive fill panel must be `display: none` inline: an inline
+ * `display: flex` would beat the user-agent `[hidden] { display: none }` rule
+ * and a background terminal would stay laid out, competing for the panel's
+ * height (the `hidden` attribute stays for assistive technology).
+ */
+function bodyStyleFor(kind: string, active: boolean): CSSProperties {
+  const definition = getWorkspaceTabByKind(kind);
+  if (definition?.bodyLayout !== "fill") return SCROLL_BODY_STYLE;
+  return { ...FILL_BODY_STYLE, display: active ? "flex" : "none" };
+}
 
 /** Join the connection root with the session's relative folder. */
 function joinWorkspaceAbsolute(rootPath: string, relative: string): string {
@@ -285,9 +308,13 @@ export function WorkspaceRailPanel({
         flexDirection: "column",
         minHeight: 0,
         position: overlay ? "absolute" : "relative",
+        // A definite height for the non-overlay panel: the fill-layout tab
+        // body (the terminal) sizes its own box from this, never from a
+        // content-driven height (Issue #766).  The overlay gets its height
+        // from top/bottom instead.
         ...(overlay
           ? { top: 0, bottom: 0, right: 0, zIndex: 20 }
-          : null),
+          : { height: "100%" }),
         width: overlay ? `min(${snapshot.width}px, 100vw)` : snapshot.width,
         flexShrink: 0,
         background: "#fff",
@@ -402,7 +429,7 @@ export function WorkspaceRailPanel({
           role="tabpanel"
           data-testid="workspace-tabpanel"
           tabIndex={0}
-          style={BODY_STYLE}
+          style={SCROLL_BODY_STYLE}
         >
           <WorkspaceStartPage onOpen={actions.openTab} />
         </div>
@@ -416,7 +443,7 @@ export function WorkspaceRailPanel({
             hidden={tab.id !== activeTab.id}
             data-testid="workspace-tabpanel"
             tabIndex={0}
-            style={BODY_STYLE}
+            style={bodyStyleFor(tab.kind, tab.id === activeTab.id)}
           >
             <TabBody
               tab={tab}

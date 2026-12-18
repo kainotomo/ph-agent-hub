@@ -74,6 +74,15 @@ export interface WorkspaceTabDefinition<
    */
   onClose?: (params: P, tab: WorkspaceTabInstance) => void;
   render: (params: P, tab: WorkspaceTabHandle<P>) => ReactNode;
+  /**
+   * How the rail panel's `tabpanel` box lays this tab's body out (Issue #766).
+   * `"scroll"` (the default) keeps the day-one behaviour: the `tabpanel`
+   * itself is the scroll container.  `"fill"` hands the whole box to the body,
+   * which must own its own scrolling — the panel then never scrolls, so a
+   * terminal tab cannot push its prompt line below the fold.  An inactive
+   * kept-alive fill panel is not laid out at all.
+   */
+  bodyLayout?: "scroll" | "fill";
   keepMounted?: boolean;
   /**
    * Params that identify a tab instance.  Defaults to the full params object

@@ -10,7 +10,16 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { message } from "antd";
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 import { setToken } from "../../../services/api";
 import {
@@ -282,6 +291,27 @@ async function waitForScreen(): Promise<InstanceType<typeof xtermMocks.MockTermi
   return xtermMocks.MockTerminal.instances[0]!;
 }
 
+// jsdom has no layout: every element reports a 0x0 box, which the fit guard
+// (Issue #766) rightly refuses to fit against.  Give the suite a measurable
+// default box; a test shrinks one element to 0x0 with Object.defineProperty.
+const LAYOUT_WIDTH = 800;
+const LAYOUT_HEIGHT = 600;
+
+beforeAll(() => {
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+    configurable: true,
+    get() {
+      return LAYOUT_WIDTH;
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    configurable: true,
+    get() {
+      return LAYOUT_HEIGHT;
+    },
+  });
+});
+
 beforeEach(() => {
   localStorage.clear();
   setToken("test+jwt/=");
@@ -309,6 +339,12 @@ afterEach(() => {
 afterAll(() => {
   (globalThis as unknown as { WebSocket?: typeof WebSocket }).WebSocket =
     originals.WebSocket;
+  // Drop the suite's layout stub so the Element.prototype getters (0x0) are
+  // back for every other file.
+  delete (HTMLElement.prototype as unknown as Record<string, unknown>)
+    .clientWidth;
+  delete (HTMLElement.prototype as unknown as Record<string, unknown>)
+    .clientHeight;
 });
 
 describe("Workspace terminal — allocation identity", () => {
@@ -830,5 +866,127 @@ describe("Workspace terminal — rail collapse and rename", () => {
     ) as { tabs: Array<{ title: string; titlePinned: boolean }> };
     expect(stored.tabs[0]!.title).toBe("Build logs");
     expect(stored.tabs[0]!.titlePinned).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Layout and fit (Issue #766)
+// ---------------------------------------------------------------------------
+
+describe("Workspace terminal — layout and fit", () => {
+  it("sits in a non-scrolling fill panel and is not sized by a percentage height", async () => {
+    const sessionId = nextSession();
+    const { store } = openTerminal(sessionId);
+    const terminalId = String(store.getSnapshot().tabs[0]!.params.terminalId);
+    renderRail(sessionId);
+    const ws = await waitForSocket();
+    await waitForScreen();
+    await openAndReady(ws, terminalId);
+
+    const root = screen.getByTestId("terminal-tab");
+    const panel = root.closest('[role="tabpanel"]') as HTMLElement;
+    expect(panel).toBeTruthy();
+
+    // The panel gives the body the whole box and never scrolls it.
+    expect(panel.style.overflow).toBe("hidden");
+    expect(panel.style.display).toBe("flex");
+    expect(panel.style.flexDirection).toBe("column");
+
+    // The body takes its box with flex:1 — no percentage height.
+    expect(root.style.display).toBe("flex");
+    expect(root.style.flexDirection).toBe("column");
+    expect(root.style.height).toBe("");
+    expect(root.style.minHeight).toMatch(/^0(px)?$/);
+    expect(root.style.flex || root.style.flexGrow).toBeTruthy();
+  });
+
+  it("sends no fit and no resize frame while the pane has no measurable box", async () => {
+    const sessionId = nextSession();
+    const { store } = openTerminal(sessionId);
+    const terminalId = String(store.getSnapshot().tabs[0]!.params.terminalId);
+    renderRail(sessionId);
+    const ws = await waitForSocket();
+    await waitForScreen();
+    await openAndReady(ws, terminalId);
+
+    const container = screen.getByTestId("terminal-screen-container");
+    const fit = xtermMocks.MockFitAddon.instances[0]!;
+    // A hidden tab: the pane reports a 0x0 box.
+    Object.defineProperty(container, "clientWidth", {
+      configurable: true,
+      value: 0,
+    });
+    Object.defineProperty(container, "clientHeight", {
+      configurable: true,
+      value: 0,
+    });
+
+    const fitsBefore = fit.fitCount;
+    const resizeFrames = () =>
+      sentFrames(ws).filter((frame) => frame.type === "resize");
+    const resizesBefore = resizeFrames().length;
+    fit.proposed = { cols: 110, rows: 35 };
+
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+
+    expect(fit.fitCount).toBe(fitsBefore);
+    expect(resizeFrames()).toHaveLength(resizesBefore);
+
+    // The box becomes measurable again: one resize frame, with the fit.
+    Object.defineProperty(container, "clientWidth", {
+      configurable: true,
+      value: LAYOUT_WIDTH,
+    });
+    Object.defineProperty(container, "clientHeight", {
+      configurable: true,
+      value: LAYOUT_HEIGHT,
+    });
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+
+    await waitFor(() =>
+      expect(
+        resizeFrames().filter(
+          (frame) => frame.cols === 110 && frame.rows === 35,
+        ),
+      ).toHaveLength(1),
+    );
+  });
+
+  it("clamps fitted dimensions to the server's 500x200 PTY bound", async () => {
+    const sessionId = nextSession();
+    const { store } = openTerminal(sessionId);
+    const terminalId = String(store.getSnapshot().tabs[0]!.params.terminalId);
+    renderRail(sessionId);
+    const ws = await waitForSocket();
+    await waitForScreen();
+    await openAndReady(ws, terminalId);
+
+    const fit = xtermMocks.MockFitAddon.instances[0]!;
+    fit.proposed = { cols: 900, rows: 400 };
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+
+    await waitFor(() =>
+      expect(
+        sentFrames(ws).some(
+          (frame) =>
+            frame.type === "resize" &&
+            frame.cols === 500 &&
+            frame.rows === 200,
+        ),
+      ).toBe(true),
+    );
+    expect(
+      sentFrames(ws).filter(
+        (frame) =>
+          frame.type === "resize" &&
+          (Number(frame.cols) > 500 || Number(frame.rows) > 200),
+      ),
+    ).toEqual([]);
   });
 });

@@ -226,8 +226,9 @@ export function TerminalTab() {
         style={{
           display: "flex",
           flexDirection: "column",
-          height: "100%",
+          flex: 1,
           minHeight: 0,
+          minWidth: 0,
           background: colors.background,
           color: colors.text,
         }}
@@ -262,8 +263,13 @@ export function TerminalTab() {
       style={{
         display: "flex",
         flexDirection: "column",
-        height: "100%",
+        // The tab panel is a flex column with a definite height, so the body
+        // takes its box with flex:1 and never needs a percentage height
+        // (Issue #766: a percentage height resolved against a content-sized
+        // panel grew the terminal instead of fitting it).
+        flex: 1,
         minHeight: 0,
+        minWidth: 0,
         background: screenTheme.background,
         color: screenTheme.foreground,
       }}

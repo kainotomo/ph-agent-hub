@@ -169,7 +169,11 @@ process exit ends the terminal with reason `exited` and sends the `exit`
 frame with its code. The idle reaper (`idle`) and hub shutdown (`shutdown`)
 terminate it as described in §2. In the UI, closing a tab sends `close`;
 collapsing the rail or switching tabs only detaches the pane and leaves the
-process alive.
+process alive. The Terminal tab's `tabpanel` never scrolls: it hands the whole
+box to the terminal (`bodyLayout: "fill"`, Issue #766), so new output scrolls
+inside xterm's own scrollback and the prompt line stays visible. A pane with no
+measurable box (a hidden tab, a collapsed rail) is never fitted and sends no
+`resize`; the owed fit is applied as soon as the box is measurable again.
 
 ### 5.4 Nginx and production routing
 
@@ -207,4 +211,11 @@ Traefik change is required for the terminal.
   pre-allocation UUID and `create=1`, input encoding, ordered replay, resize,
   exit code, reload reattach without create, unavailable/New terminal,
   close frame, named errors and Retry, `terminal_limit`, `not_writer`/Take
-  control, and rail-collapse survival.
+  control, and rail-collapse survival; plus the fill `tabpanel`
+  (non-scrolling, `display: none` while inactive), the no-percentage body, the
+  zero-box fit guard (no fit, no `resize` until the box is measurable) and the
+  500 × 200 dimension clamp (Issue #766).
+- `frontend/src/features/workspace/rail/WorkspaceRail.test.tsx` — the per-tab
+  body layout policy: a `bodyLayout: "fill"` tab gets a hidden-overflow flex
+  panel, an inactive kept-alive fill panel is not laid out, and the default
+  tabs and the start page keep the scrolling panel.

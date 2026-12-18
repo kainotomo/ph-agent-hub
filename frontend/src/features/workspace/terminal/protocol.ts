@@ -27,6 +27,15 @@ export function websocketBaseFromApiBase(apiBase: string): string {
   return url.toString().replace(/\/+$/, "");
 }
 
+/**
+ * Mirrors the server's PTY bounds (`WORKSPACE_TERMINAL_MAX_COLS` /
+ * `WORKSPACE_TERMINAL_MAX_ROWS`, docs/workspace-terminal.md §2).  The server
+ * clamps silently, so the client clamps first and never disagrees with the
+ * PTY it is talking to (Issue #766).
+ */
+export const MAX_TERMINAL_COLS = 500;
+export const MAX_TERMINAL_ROWS = 200;
+
 export interface TerminalSocketUrlOptions {
   apiBase: string;
   sessionId: string;

@@ -361,12 +361,13 @@ def test_delivery_verbs_are_registered_after_existing_ones(tools):
     ):
         assert name in tools
     # Appended after the pre-existing 15 verbs.
-    assert names[-5:] == [
+    assert names[-6:] == [
         "get_repo_access",
         "create_branch",
         "commit_files",
         "create_tag",
         "create_release",
+        "delete_branch",
     ]
 
 
@@ -671,13 +672,16 @@ async def test_create_branch_without_token_returns_no_credentials():
 
 
 async def test_commit_files_success(tools):
+    from src.tools.github import _git_blob_sha
+
+    blob_sha = _git_blob_sha(b"print('hi')\n")
     client = _seq_client(
         get=[
             _resp(json_data={"object": {"sha": "head-sha"}}),
             _resp(json_data={"tree": {"sha": "base-tree"}}),
         ],
         post=[
-            _resp(status_code=201, json_data={"sha": "blob-sha"}),
+            _resp(status_code=201, json_data={"sha": blob_sha}),
             _resp(status_code=201, json_data={"sha": "new-tree"}),
             _resp(status_code=201, json_data={"sha": "new-commit"}),
         ],
@@ -966,3 +970,252 @@ async def test_new_write_verbs_reject_gitlab():
     for result in (branch, tag, release):
         assert result["error_kind"] == "unsupported_provider"
         assert "GitLab" in result["error"]
+
+
+# ===========================================================================
+# Issue #770 — delivery correctness: blob verification, delete_branch, labels
+# ===========================================================================
+
+
+async def test_commit_files_rejects_invalid_base64_before_any_request(tools):
+    client = _seq_client()
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="fix: thing",
+            files=[{"path": "a.bin", "content": "not base64!!", "encoding": "base64"}],
+        )
+    assert result["error_kind"] == "validation_error"
+    assert "base64" in result["error"]
+    assert client.get.await_count == 0
+    assert client.post.await_count == 0
+
+
+async def test_commit_files_content_mismatch_aborts_before_tree(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            # GET /git/blobs/{sha} — GitHub stored something else.
+            _resp(
+                json_data={
+                    "content": "c2hvdWxkIG5vdCBiZSB0aGlz",
+                    "encoding": "base64",
+                }
+            ),
+        ],
+        post=[_resp(status_code=201, json_data={"sha": "unexpected-blob-sha"})],
+        patch=_resp(json_data={"ref": "refs/heads/issue/770"}),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="fix: thing",
+            files=[{"path": "src/a.py", "content": "print('hi')\n"}],
+        )
+    assert result["error_kind"] == "content_mismatch"
+    assert result["stage"] == "blob"
+    assert result["path"] == "src/a.py"
+    assert result["ref_updated"] is False
+    assert result["fallback_commands"]
+    # one blob POST only: no tree, no commit, no ref PATCH
+    assert client.post.await_count == 1
+    assert client.patch.await_count == 0
+
+
+async def test_commit_files_accepts_blob_when_refetched_content_matches(tools):
+    import base64 as _b64
+
+    body = b"print('hi')\n"
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _resp(
+                json_data={
+                    "content": _b64.b64encode(body).decode(),
+                    "encoding": "base64",
+                }
+            ),
+        ],
+        post=[
+            _resp(status_code=201, json_data={"sha": "different-blob-id"}),
+            _resp(status_code=201, json_data={"sha": "new-tree"}),
+            _resp(status_code=201, json_data={"sha": "new-commit"}),
+        ],
+        patch=_resp(json_data={"ref": "refs/heads/issue/770"}),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="fix: thing",
+            files=[{"path": "src/a.py", "content": "print('hi')\n"}],
+        )
+    assert result["committed"] is True
+    assert result["commit_sha"] == "new-commit"
+
+
+async def test_delete_branch_success(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "branch-head-sha"}}),
+            _repo_response(default_branch="main"),
+        ],
+        delete=_resp(status_code=204),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["delete_branch"](repo="owner/repo", branch="issue/770")
+    assert result["deleted"] is True
+    assert result["already_gone"] is False
+    assert result["deleted_sha"] == "branch-head-sha"
+    assert result["manual_command"] == "git push origin --delete issue/770"
+    assert client.delete.await_count == 1
+
+
+async def test_delete_branch_already_gone_is_idempotent(tools):
+    client = _seq_client(
+        get=[
+            # the ref itself is gone …
+            _resp(status_code=404, json_data={"message": "Not Found"}),
+            # … the repository is there …
+            _repo_response(),
+            # … and the commit probe confirms the ref is what is missing.
+            _resp(status_code=404, json_data={"message": "No commit found for SHA"}),
+        ]
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["delete_branch"](repo="owner/repo", branch="issue/770")
+    assert result["deleted"] is False
+    assert result["already_gone"] is True
+    assert client.delete.await_count == 0
+
+
+async def test_delete_branch_expected_sha_mismatch_deletes_nothing(tools):
+    client = _seq_client(
+        get=_resp(json_data={"object": {"sha": "actual-sha"}}),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["delete_branch"](
+            repo="owner/repo", branch="issue/770", expected_sha="other-sha"
+        )
+    assert result["error_kind"] == "head_mismatch"
+    assert client.delete.await_count == 0
+
+
+async def test_delete_branch_refuses_default_branch(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "main-sha"}}),
+            _repo_response(default_branch="main"),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["delete_branch"](repo="owner/repo", branch="main")
+    assert result["error_kind"] == "protected_ref"
+    assert client.delete.await_count == 0
+
+
+async def test_delete_branch_refuses_repo_outside_allowlist(tools):
+    result = await tools["delete_branch"](repo="other/repo", branch="issue/770")
+    assert result["error_kind"] == "repo_not_allowed"
+
+
+async def test_delete_branch_gitlab_is_unsupported_provider():
+    from src.tools.github import build_github_tools
+
+    bundle = {
+        tool.name: tool
+        for tool in build_github_tools(
+            {
+                "provider": "gitlab",
+                "token": "gl-token",
+                "allowed_repos": ["owner/repo"],
+            }
+        )
+    }
+    result = await bundle["delete_branch"](repo="owner/repo", branch="issue/770")
+    assert result["error_kind"] == "unsupported_provider"
+
+
+async def test_delete_branch_without_token_returns_no_credentials():
+    from src.tools.github import build_github_tools
+
+    no_token = {
+        tool.name: tool
+        for tool in build_github_tools({"allowed_repos": ["owner/repo"]})
+    }
+    result = await no_token["delete_branch"](repo="owner/repo", branch="issue/770")
+    assert result["error_kind"] == "no_credentials"
+
+
+async def test_get_repo_access_reports_delete_branch_capability(tools):
+    client = _seq_client(get=_repo_response())
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        report = await tools["get_repo_access"](repo="owner/repo")
+    assert report["can_deliver"] is True
+    assert report["capabilities"]["delete_branch"] is True
+    assert report["hub_tools"]["delete_branch"] == "delete_branch"
+
+
+# ------------------------------------------------------------ add_issue_labels
+
+
+async def test_add_issue_labels_additive_default(tools):
+    client = _seq_client(
+        post=_resp(status_code=200, json_data=[{"name": "bug"}, {"name": "triage"}]),
+        get=_resp(json_data=[{"name": "bug"}, {"name": "triage"}]),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["add_issue_labels"](
+            repo="owner/repo", issue_number=7, labels=["triage"]
+        )
+    assert result["labels"] == ["bug", "triage"]
+    assert result["added"] == ["triage"]
+    assert result["removed"] == []
+    assert result["replaced"] is False
+    assert client.post.await_count == 1
+    assert client.put.await_count == 0
+
+
+async def test_add_issue_labels_replace_uses_put(tools):
+    client = _seq_client(
+        put=_resp(json_data=[{"name": "bug"}]),
+        get=_resp(json_data=[{"name": "bug"}]),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["add_issue_labels"](
+            repo="owner/repo", issue_number=7, labels=["bug"], replace=True
+        )
+    assert result["replaced"] is True
+    assert result["labels"] == ["bug"]
+    assert client.put.await_count == 1
+    assert client.post.await_count == 0
+
+
+async def test_add_issue_labels_remove_tolerates_missing(tools):
+    client = _seq_client(
+        delete=[
+            _resp(status_code=200, json_data=[]),
+            _resp(status_code=404, json_data={"message": "Label does not exist"}),
+        ],
+        get=_resp(json_data=[{"name": "bug"}]),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["add_issue_labels"](
+            repo="owner/repo",
+            issue_number=7,
+            remove=["stale", "never-existed"],
+        )
+    assert result["removed"] == ["stale"]
+    assert result["removed_missing"] == ["never-existed"]
+    assert result["labels"] == ["bug"]
+    assert client.delete.await_count == 2
+
+
+async def test_add_issue_labels_requires_something_to_do(tools):
+    result = await tools["add_issue_labels"](repo="owner/repo", issue_number=7)
+    assert "error" in result
+    assert "labels" in result["error"]

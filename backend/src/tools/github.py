@@ -11,6 +11,8 @@
 # Dependencies: httpx (already installed)
 # =============================================================================
 
+import base64
+import hashlib
 import logging
 import re
 from typing import Any
@@ -77,6 +79,31 @@ def _check_repo_allowed(repo: str, allowed_repos: list[str] | None) -> bool:
             return True
 
     return False
+
+
+def _b64decode_strict(text: str) -> bytes | None:
+    """Decode base64 strictly, or return ``None`` when it is not base64.
+
+    ``validate=True`` rejects any character outside the base64 alphabet, so a
+    payload that was mangled on the wire cannot pass for valid content
+    (Issue #770).
+    """
+    try:
+        return base64.b64decode(text.encode("ascii"), validate=True)
+    except Exception:
+        return None
+
+
+def _git_blob_sha(data: bytes) -> str:
+    """Return the git object id (sha1) of a blob holding *data*.
+
+    git hashes a blob as ``sha1("blob <len>\\0" + data)`` and GitHub's Git
+    Data API reports the same id, so comparing the id GitHub returns with the
+    id computed from the bytes we sent proves the storage round-trip did not
+    alter the content (Issue #770).
+    """
+    header = b"blob %d\x00" % len(data)
+    return hashlib.sha1(header + data).hexdigest()
 
 
 def _err(
@@ -1363,11 +1390,21 @@ def build_github_tools(
 
     # ------------------------------------------------------------------
     @tool
-    async def add_issue_labels(repo: str, issue_number: int, labels: list[str]) -> dict:
-        """Add (replace) labels on an issue or pull request in a GitHub repository.
+    async def add_issue_labels(
+        repo: str,
+        issue_number: int,
+        labels: list[str] | None = None,
+        remove: list[str] | None = None,
+        replace: bool = False,
+    ) -> dict:
+        """Add, remove or replace labels on an issue or pull request.
 
-        **Note**: This **replaces** all existing labels with the provided list.
-        To add labels incrementally, include the existing labels you want to keep.
+        ``labels`` is **additive** by default: the names are added to the
+        labels the issue already has.  Pass ``replace=True`` to make
+        ``labels`` the complete label list instead (any label not named is
+        removed).  ``remove`` deletes those label names and leaves the rest
+        alone.  A name in ``remove`` that is not on the issue is reported in
+        ``removed_missing`` and is not an error.
 
         Note: Label management is currently only supported for GitHub.
         GitLab support may be added in a future update.
@@ -1375,13 +1412,21 @@ def build_github_tools(
         Args:
             repo: Repository in "owner/name" format.
             issue_number: The issue or pull request number.
-            labels: List of label names to set (e.g., ["bug", "urgent"]).
-                    This replaces all existing labels.
+            labels: Label names to add — or, with ``replace=True``, the
+                    complete list of labels the issue should have.  Omit when
+                    only removing.
+            remove: Label names to remove from the issue.  Omit when only
+                    adding.
+            replace: When True, ``labels`` replaces every existing label.
 
         Returns:
             A dict with:
             - ``issue_number``: the issue/PR number
-            - ``labels``: the final list of labels on the issue
+            - ``labels``: the final list of label names on the issue
+            - ``added``: the names this call added
+            - ``removed``: the names this call removed
+            - ``removed_missing``: names asked to be removed that were absent
+            - ``replaced``: True when the call replaced the whole label list
             - ``html_url``: URL to the issue
             - ``rate_limit_remaining``: remaining API requests
             - ``error``: error message if failed
@@ -1390,44 +1435,104 @@ def build_github_tools(
             return {"error": "No repository provided"}
         if not isinstance(issue_number, int) or issue_number < 1:
             return {"error": "Invalid issue number"}
-        if not labels or not isinstance(labels, list) or len(labels) == 0:
-            return {"error": "No labels provided. Provide a list of at least one label."}
+        if is_gitlab:
+            return {"error": "Label management via GitLab is not yet supported"}
         if not _check_repo_allowed(repo, allowed_repos):
             return {"error": f"Repository '{repo}' is not in the allowed list"}
 
-        if is_gitlab:
-            return {"error": "Label management via GitLab is not yet supported"}
+        def _names(value: Any, field: str) -> tuple[list[str], str]:
+            if value is None:
+                return [], ""
+            if not isinstance(value, list):
+                return [], f"'{field}' must be a list of label names"
+            cleaned: list[str] = []
+            for name in value:
+                if not isinstance(name, str) or not name.strip():
+                    return [], f"'{field}' must contain non-empty label names"
+                cleaned.append(name.strip())
+            return cleaned, ""
 
-        result = await _github_request(
-            f"/repos/{repo}/issues/{issue_number}/labels",
-            _resolve_github_token(),
-            method="POST",
-            json_data={"labels": labels},
+        add_names, problem = _names(labels, "labels")
+        if problem:
+            return {"error": problem}
+        remove_names, problem = _names(remove, "remove")
+        if problem:
+            return {"error": problem}
+        if not add_names and not remove_names:
+            return {
+                "error": "No labels provided. Pass 'labels' to add, 'remove' "
+                         "to remove, or both."
+            }
+
+        token_value = _resolve_github_token()
+        rate = "unknown"
+
+        if add_names:
+            result = await _github_request(
+                f"/repos/{repo}/issues/{issue_number}/labels",
+                token_value,
+                method="PUT" if replace else "POST",
+                json_data={"labels": add_names},
+                timeout=timeout,
+                api_base=api_base,
+                repo=repo,
+                resource="issue",
+            )
+            if "error" in result:
+                return result
+            rate = result.get("rate_limit_remaining", rate)
+
+        removed: list[str] = []
+        removed_missing: list[str] = []
+        for name in remove_names:
+            result = await _github_request(
+                f"/repos/{repo}/issues/{issue_number}/labels/{quote(name, safe='')}",
+                token_value,
+                method="DELETE",
+                timeout=timeout,
+                api_base=api_base,
+                repo=repo,
+                resource="issue",
+            )
+            if "error" in result:
+                if result.get("http_status") == 404:
+                    removed_missing.append(name)
+                    continue
+                return result
+            removed.append(name)
+            rate = result.get("rate_limit_remaining", rate)
+
+        final_result = await _github_request(
+            f"/repos/{repo}/issues/{issue_number}/labels?per_page=100",
+            token_value,
             timeout=timeout,
             api_base=api_base,
             repo=repo,
             resource="issue",
         )
-
-        if "error" in result:
-            return result
-
-        data = result.get("data", [])
+        if "error" in final_result:
+            return final_result
+        data = final_result.get("data", [])
         if isinstance(data, dict):
             data = [data]
 
         final_labels = [
             lbl.get("name", lbl) if isinstance(lbl, dict) else lbl
-            for lbl in data
+            for lbl in (data or [])
         ]
 
         return {
             "issue_number": issue_number,
             "labels": final_labels,
+            "added": add_names,
+            "removed": removed,
+            "removed_missing": removed_missing,
+            "replaced": bool(add_names and replace),
             "html_url": f"{api_base.rstrip('/')}/repos/{repo}/issues/{issue_number}",
-            "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
+            "rate_limit_remaining": final_result.get("rate_limit_remaining", rate),
         }
 
+    # ------------------------------------------------------------------
     # ------------------------------------------------------------------
     @tool
     async def get_issue(repo: str, issue_number: int) -> dict:
@@ -1834,6 +1939,8 @@ def build_github_tools(
         "merge_pull_request",
         "create_tag",
         "create_release",
+        # Issue #770 — deleting a merged branch is part of the same flow.
+        "delete_branch",
     )
 
     def _normalize_ref_name(value: str, prefix: str) -> str:
@@ -2394,6 +2501,7 @@ def build_github_tools(
             encoding = str(item.get("encoding", "utf-8") or "utf-8").lower()
             mode = str(item.get("mode", "100644") or "100644")
             content = item.get("content")
+            payload: bytes | None = None
             if not delete:
                 if content is None or not isinstance(content, str):
                     return _validation_error(
@@ -2407,6 +2515,16 @@ def build_github_tools(
                         repo_clean,
                         branch=branch_clean,
                     )
+                if encoding == "base64":
+                    payload = _b64decode_strict(content)
+                    if payload is None:
+                        return _validation_error(
+                            f"files[{idx}].content is not valid base64",
+                            repo_clean,
+                            branch=branch_clean,
+                        )
+                else:
+                    payload = content.encode("utf-8")
             if mode not in ("100644", "100755"):
                 return _validation_error(
                     f"files[{idx}].mode must be '100644' or '100755'",
@@ -2419,6 +2537,9 @@ def build_github_tools(
                 "content": content if not delete else None,
                 "encoding": encoding,
                 "mode": mode,
+                # Issue #770 — the exact bytes this entry must store, kept so
+                # the created blob can be verified before anything is committed.
+                "payload": payload,
             })
 
         token_value = _resolve_token_and_source()[1]
@@ -2537,6 +2658,60 @@ def build_github_tools(
                 err["path"] = entry["path"]
                 err["ref_updated"] = False
                 return err
+            expected_blob_sha = _git_blob_sha(entry["payload"])
+            if blob_sha != expected_blob_sha:
+                # GitHub returned an object id that differs from the one the
+                # bytes we sent hash to.  Re-read the stored blob and compare
+                # the content itself before believing either id (Issue #770).
+                verify_result = await _github_request(
+                    f"/repos/{repo_clean}/git/blobs/{blob_sha}",
+                    token_value,
+                    timeout=timeout,
+                    api_base=api_base,
+                    repo=repo_clean,
+                    resource="blob",
+                )
+                stored: bytes | None = None
+                if "error" not in verify_result:
+                    verify_data = verify_result.get("data") or {}
+                    stored_b64 = (
+                        verify_data.get("content")
+                        if isinstance(verify_data, dict)
+                        else None
+                    )
+                    if isinstance(stored_b64, str):
+                        stored = _b64decode_strict("".join(stored_b64.split()))
+                if stored != entry["payload"]:
+                    err = _delivery_error(
+                        "content_mismatch",
+                        (
+                            f"GitHub stored different content for '{entry['path']}': "
+                            f"sent {len(entry['payload'])} bytes (git blob "
+                            f"{expected_blob_sha[:12]}), stored "
+                            f"{len(stored) if stored is not None else 'unreadable'} "
+                            f"bytes (git blob {blob_sha[:12]}). No tree, commit or "
+                            "ref was written."
+                        ),
+                        repo=repo_clean,
+                        branch=branch_clean,
+                        extra={
+                            "expected_sha": expected_blob_sha,
+                            "actual_sha": blob_sha,
+                            "expected_bytes": len(entry["payload"]),
+                            "actual_bytes": (
+                                len(stored) if stored is not None else None
+                            ),
+                        },
+                    )
+                    err["stage"] = "blob"
+                    err["path"] = entry["path"]
+                    err["ref_updated"] = False
+                    return err
+                logger.warning(
+                    "GitHub blob sha for %s (%s) differs from the local git blob "
+                    "sha (%s); the re-fetched content matches what was sent.",
+                    entry["path"], blob_sha, expected_blob_sha,
+                )
             tree_entries.append({
                 "path": entry["path"],
                 "mode": entry["mode"],
@@ -2996,6 +3171,169 @@ def build_github_tools(
             "rate_limit_remaining": result.get("rate_limit_remaining", "unknown"),
         }
 
+    # ------------------------------------------------------------------
+    @tool
+    async def delete_branch(
+        repo: str,
+        branch: str,
+        expected_sha: str = "",
+    ) -> dict:
+        """Delete a branch in a GitHub repository.
+
+        Requires push permission (check ``get_repo_access`` first).  Deleting a
+        branch that no longer exists is not an error: the call answers
+        ``deleted: false`` with ``already_gone: true``.  The repository's
+        default branch is never deleted.  Pass ``expected_sha`` to delete the
+        branch only when it still points at that commit (an ``head_mismatch``
+        error leaves it untouched).
+
+        Args:
+            repo: Repository in "owner/name" format.
+            branch: Branch name (with or without ``refs/heads/``).
+            expected_sha: Optional commit SHA the branch must still point at.
+
+        Returns:
+            A dict with ``deleted``, ``branch``, ``deleted_sha``,
+            ``already_gone``, ``manual_command``, ``rate_limit_remaining`` or
+            ``error``/``error_kind``.
+        """
+        repo_clean = (repo or "").strip()
+        branch_clean = _normalize_ref_name(branch, "refs/heads/")
+        expected = (expected_sha or "").strip()
+        if not repo_clean:
+            return _err("validation_error", "No repository provided")
+        if not branch_clean:
+            return _validation_error(
+                "No branch name provided", repo_clean, branch=branch
+            )
+        if not _check_repo_allowed(repo_clean, allowed_repos):
+            return _delivery_error(
+                "repo_not_allowed",
+                f"Repository '{repo_clean}' is not in the allowed list",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+        if is_gitlab:
+            return _delivery_error(
+                "unsupported_provider",
+                "Branch deletion via GitLab is not yet supported",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+        token_value = _resolve_token_and_source()[1]
+        if not token_value:
+            return _delivery_error(
+                "no_credentials",
+                "No GitHub token is configured for this tool. The hub cannot "
+                "delete a branch.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+
+        ref_result = await _github_request(
+            f"/repos/{repo_clean}/git/ref/heads/{quote(branch_clean, safe='/')}",
+            token_value,
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=branch_clean,
+            resource="branch",
+        )
+        if "error" in ref_result:
+            if ref_result.get("error_kind") == "ref_not_found":
+                return {
+                    "deleted": False,
+                    "already_gone": True,
+                    "branch": branch_clean,
+                    "deleted_sha": None,
+                    "manual_command": f"git push origin --delete {branch_clean}",
+                    "note": (
+                        f"Branch '{branch_clean}' does not exist in "
+                        f"'{repo_clean}'; nothing to delete."
+                    ),
+                    "rate_limit_remaining": ref_result.get(
+                        "rate_limit_remaining", "unknown"
+                    ),
+                }
+            return _with_fallback(ref_result, repo_clean, branch=branch_clean)
+
+        ref_data = ref_result.get("data") or {}
+        ref_obj = ref_data.get("object") if isinstance(ref_data, dict) else {}
+        head_sha = (ref_obj or {}).get("sha", "")
+        if not head_sha:
+            return _delivery_error(
+                "upstream_error",
+                f"GitHub returned no branch head SHA for '{branch_clean}' in "
+                f"'{repo_clean}'.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+        if expected and expected != head_sha:
+            return _delivery_error(
+                "head_mismatch",
+                f"Branch '{branch_clean}' is at {head_sha}, not expected "
+                f"{expected}. Nothing was deleted.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+
+        default_branch, default_result = await _repo_default_branch(
+            repo_clean, token_value
+        )
+        if "error" in default_result:
+            return _with_fallback(
+                default_result, repo_clean, branch=branch_clean
+            )
+        if default_branch and default_branch == branch_clean:
+            return _delivery_error(
+                "protected_ref",
+                f"'{branch_clean}' is the default branch of '{repo_clean}' and "
+                "will not be deleted.",
+                repo=repo_clean,
+                branch=branch_clean,
+            )
+
+        delete_result = await _github_request(
+            f"/repos/{repo_clean}/git/refs/heads/{quote(branch_clean, safe='/')}",
+            token_value,
+            method="DELETE",
+            timeout=timeout,
+            api_base=api_base,
+            repo=repo_clean,
+            ref=branch_clean,
+            resource="branch",
+        )
+        if "error" in delete_result:
+            if delete_result.get("http_status") == 404:
+                return {
+                    "deleted": False,
+                    "already_gone": True,
+                    "branch": branch_clean,
+                    "deleted_sha": None,
+                    "manual_command": f"git push origin --delete {branch_clean}",
+                    "note": (
+                        f"Branch '{branch_clean}' disappeared before the delete "
+                        "was applied."
+                    ),
+                    "rate_limit_remaining": delete_result.get(
+                        "rate_limit_remaining", "unknown"
+                    ),
+                }
+            return _with_fallback(
+                delete_result, repo_clean, branch=branch_clean
+            )
+
+        return {
+            "deleted": True,
+            "already_gone": False,
+            "branch": branch_clean,
+            "deleted_sha": head_sha,
+            "manual_command": f"git push origin --delete {branch_clean}",
+            "rate_limit_remaining": delete_result.get(
+                "rate_limit_remaining", "unknown"
+            ),
+        }
+
     return [
         search_code,
         list_issues,
@@ -3019,4 +3357,6 @@ def build_github_tools(
         commit_files,
         create_tag,
         create_release,
+        # Issue #770 additions — appended so existing positions stay stable.
+        delete_branch,
     ]

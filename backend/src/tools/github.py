@@ -30,6 +30,9 @@ DEFAULT_TIMEOUT: float = 30.0
 GITHUB_API_BASE: str = "https://api.github.com"
 GITLAB_API_BASE: str = "https://gitlab.com/api/v4"
 LEGACY_NOT_FOUND: str = "Resource not found. Check the repository name and path."
+# Issue #770 — largest file the commit_files ``edits`` mode will read,
+# patch and re-commit.  Above it the file must be replaced as a whole.
+_COMMIT_EDIT_MAX_BYTES: int = 5 * 1024 * 1024
 FALLBACK_NOTE: str = (
     "Run these commands where you have git/gh credentials; the agent workspace "
     "has neither network egress nor GitHub credentials."
@@ -104,6 +107,58 @@ def _git_blob_sha(data: bytes) -> str:
     """
     header = b"blob %d\x00" % len(data)
     return hashlib.sha1(header + data).hexdigest()
+
+
+class _EditError(ValueError):
+    """A literal edit could not be applied (Issue #770).
+
+    ``kind`` is the stable ``error_kind`` the tool result carries:
+    ``edit_conflict`` (the anchor was not found) or ``edit_ambiguous`` (the
+    anchor occurs more than once and ``replace_all`` was false).
+    """
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+def _apply_text_edits(text: str, edits: list[dict[str, Any]]) -> tuple[str, int]:
+    """Apply literal string edits to *text* in order.
+
+    Returns ``(new_text, replacements)``.  ``replace_all=False`` requires the
+    anchor to occur exactly once; ``replace_all=True`` replaces every
+    occurrence and requires at least one.  No newline normalisation is done:
+    the strings must match the file byte for byte (Issue #770).
+    """
+    current = text
+    total = 0
+    for index, edit in enumerate(edits):
+        old = edit["old_string"]
+        new = edit["new_string"]
+        found = current.count(old)
+        if edit.get("replace_all"):
+            if found == 0:
+                raise _EditError(
+                    "edit_conflict",
+                    f"edits[{index}].old_string was not found",
+                )
+            current = current.replace(old, new)
+            total += found
+        else:
+            if found == 0:
+                raise _EditError(
+                    "edit_conflict",
+                    f"edits[{index}].old_string was not found",
+                )
+            if found > 1:
+                raise _EditError(
+                    "edit_ambiguous",
+                    f"edits[{index}].old_string occurs {found} times — "
+                    "add surrounding context or pass replace_all=true",
+                )
+            current = current.replace(old, new, 1)
+            total += 1
+    return current, total
 
 
 def _err(
@@ -2425,19 +2480,34 @@ def build_github_tools(
             repo: Repository in "owner/name" format.
             branch: Existing branch to commit to.
             message: Commit message.
-            files: List of objects: ``{"path": "...", "content": "..."}``
-                writes a file (``encoding`` defaults to ``utf-8``; set
-                ``base64`` for binary content and ``mode`` to ``100755`` for
-                an executable). ``{"path": "...", "delete": true}`` deletes
-                a path.
+            files: List of objects, each one of three forms:
+                ``{"path": "...", "content": "..."}`` writes a file
+                (``encoding`` defaults to ``utf-8``; set ``base64`` for binary
+                content and ``mode`` to ``100755`` for an executable);
+                ``{"path": "...", "delete": true}`` deletes a path;
+                ``{"path": "...", "edits": [{"old_string": "...",
+                "new_string": "...", "replace_all": false}]}`` patches an
+                **existing** file without sending it: the hub reads the file
+                from the branch, applies the literal edits in order and commits
+                the result.  An edit anchor must occur exactly once unless
+                ``replace_all`` is true (``edit_conflict`` / ``edit_ambiguous``
+                otherwise); the file must be UTF-8 text of at most 5 MiB
+                (``edit_not_text`` / ``edit_too_large``).  Pass
+                ``expected_blob_sha`` to pin the blob being edited
+                (``blob_mismatch``).  An edit that leaves the file byte
+                identical is reported ``action: "unchanged"`` and writes
+                nothing; when every entry is unchanged no commit is created and
+                ``committed`` is false.
             expected_head_sha: Optional branch head SHA; refuse with
                 ``head_mismatch`` if the branch moved.
 
         Returns:
             A dict with ``branch``, ``commit_sha``, ``parent_sha``,
-            ``files`` (path/action), ``committed: true`` or an error with
-            ``stage`` and ``ref_updated: false`` when the branch was not
-            changed.
+            ``files`` (path/action, and ``replacements``/``before_sha``/
+            ``after_sha`` for ``edited``), ``committed: true`` or an error
+            with ``stage`` and ``ref_updated: false`` when the branch was not
+            changed.  ``committed: false`` with ``note`` means every entry was
+            a no-op.
         """
         repo_clean = (repo or "").strip()
         branch_clean = _normalize_ref_name(branch, "refs/heads/")
@@ -2465,7 +2535,7 @@ def build_github_tools(
             )
         if not isinstance(files, list) or not files:
             return _validation_error(
-                "files must be a non-empty list of {path, content|delete} objects",
+                "files must be a non-empty list of {path, content|delete|edits} objects",
                 repo_clean,
                 branch=branch_clean,
             )
@@ -2501,8 +2571,61 @@ def build_github_tools(
             encoding = str(item.get("encoding", "utf-8") or "utf-8").lower()
             mode = str(item.get("mode", "100644") or "100644")
             content = item.get("content")
+            edits_raw = item.get("edits")
+            expected_blob_sha = str(item.get("expected_blob_sha", "") or "").strip()
             payload: bytes | None = None
-            if not delete:
+            edits: list[dict[str, Any]] | None = None
+            if edits_raw is not None:
+                # Issue #770 — patch an existing file instead of re-sending it.
+                if delete:
+                    return _validation_error(
+                        f"files[{idx}] cannot combine 'edits' with 'delete'",
+                        repo_clean,
+                        branch=branch_clean,
+                    )
+                if content is not None:
+                    return _validation_error(
+                        f"files[{idx}] cannot combine 'edits' with 'content'",
+                        repo_clean,
+                        branch=branch_clean,
+                    )
+                if not isinstance(edits_raw, list) or not edits_raw:
+                    return _validation_error(
+                        f"files[{idx}].edits must be a non-empty list of "
+                        "{old_string, new_string} objects",
+                        repo_clean,
+                        branch=branch_clean,
+                    )
+                edits = []
+                for eidx, edit in enumerate(edits_raw):
+                    if not isinstance(edit, dict):
+                        return _validation_error(
+                            f"files[{idx}].edits[{eidx}] must be an object",
+                            repo_clean,
+                            branch=branch_clean,
+                        )
+                    old_string = edit.get("old_string")
+                    new_string = edit.get("new_string")
+                    if not isinstance(old_string, str) or not old_string:
+                        return _validation_error(
+                            f"files[{idx}].edits[{eidx}].old_string is required "
+                            "(non-empty string)",
+                            repo_clean,
+                            branch=branch_clean,
+                        )
+                    if not isinstance(new_string, str):
+                        return _validation_error(
+                            f"files[{idx}].edits[{eidx}].new_string is required "
+                            "(string)",
+                            repo_clean,
+                            branch=branch_clean,
+                        )
+                    edits.append({
+                        "old_string": old_string,
+                        "new_string": new_string,
+                        "replace_all": bool(edit.get("replace_all", False)),
+                    })
+            elif not delete:
                 if content is None or not isinstance(content, str):
                     return _validation_error(
                         f"files[{idx}].content is required (string) unless delete is true",
@@ -2540,6 +2663,9 @@ def build_github_tools(
                 # Issue #770 — the exact bytes this entry must store, kept so
                 # the created blob can be verified before anything is committed.
                 "payload": payload,
+                # Issue #770 — edit mode and its pinned pre-image.
+                "edits": edits,
+                "expected_blob_sha": expected_blob_sha,
             })
 
         token_value = _resolve_token_and_source()[1]
@@ -2612,10 +2738,202 @@ def build_github_tools(
                 branch=branch_clean,
             )
 
-        tree_entries: list[dict[str, Any]] = []
-        written: list[dict[str, str]] = []
-        last_rate = commit_get.get("rate_limit_remaining", "unknown")
+        def _read_failure(kind: str, message: str, **extra: Any) -> dict:
+            err = _delivery_error(
+                kind,
+                message,
+                repo=repo_clean,
+                branch=branch_clean,
+                extra=extra or None,
+            )
+            err["stage"] = "read"
+            err["ref_updated"] = False
+            return err
+
+        # Issue #770 — resolve every "edits" entry against the branch before a
+        # single blob is written, so a missing path, a stale pin or a conflict
+        # leaves the repository exactly as it was.
         for entry in entries:
+            if entry["edits"] is None:
+                continue
+            path = entry["path"]
+            read_result = await _github_request(
+                f"/repos/{repo_clean}/contents/{quote(path, safe='/')}"
+                f"?ref={quote(branch_clean, safe='')}",
+                token_value,
+                timeout=timeout,
+                api_base=api_base,
+                repo=repo_clean,
+                ref=branch_clean,
+                resource="contents",
+                _probe=True,
+            )
+            if "error" in read_result:
+                if (
+                    read_result.get("http_status") == 404
+                    or read_result.get("error_kind") == "not_found"
+                ):
+                    return _read_failure(
+                        "path_not_found",
+                        f"Path '{path}' does not exist on branch "
+                        f"'{branch_clean}' in '{repo_clean}'. 'edits' can only "
+                        "modify an existing file; use 'content' to create one.",
+                        path=path,
+                    )
+                out = _with_fallback(read_result, repo_clean, branch=branch_clean)
+                out["stage"] = "read"
+                out["path"] = path
+                out["ref_updated"] = False
+                return out
+            data = read_result.get("data")
+            if isinstance(data, list):
+                return _read_failure(
+                    "path_not_found",
+                    f"Path '{path}' on branch '{branch_clean}' is a directory; "
+                    "'edits' needs a file.",
+                    path=path,
+                )
+            if not isinstance(data, dict):
+                return _read_failure(
+                    "upstream_error",
+                    f"GitHub returned no file metadata for '{path}'.",
+                    path=path,
+                )
+            blob_sha = str(data.get("sha") or "")
+            if not blob_sha:
+                return _read_failure(
+                    "upstream_error",
+                    f"GitHub returned no blob SHA for '{path}'.",
+                    path=path,
+                )
+            size = data.get("size")
+            if isinstance(size, int) and size > _COMMIT_EDIT_MAX_BYTES:
+                return _read_failure(
+                    "edit_too_large",
+                    f"'{path}' is {size} bytes, above the "
+                    f"{_COMMIT_EDIT_MAX_BYTES} byte limit for 'edits'; replace "
+                    "the file with 'content' instead.",
+                    path=path,
+                )
+            if expected_blob_sha and expected_blob_sha != blob_sha:
+                return _read_failure(
+                    "blob_mismatch",
+                    f"'{path}' is at blob {blob_sha}, not the expected "
+                    f"{expected_blob_sha}. No edit was applied; re-read the "
+                    "file and retry.",
+                    path=path,
+                    expected_sha=expected_blob_sha,
+                    actual_sha=blob_sha,
+                )
+            raw_b64 = (
+                data.get("content") if data.get("encoding") == "base64" else None
+            )
+            if not isinstance(raw_b64, str) or not raw_b64.strip():
+                # Files above 1 MiB come back without inline content.
+                blob_result = await _github_request(
+                    f"/repos/{repo_clean}/git/blobs/{blob_sha}",
+                    token_value,
+                    timeout=timeout,
+                    api_base=api_base,
+                    repo=repo_clean,
+                    ref=branch_clean,
+                    resource="blob",
+                )
+                if "error" in blob_result:
+                    out = _with_fallback(
+                        blob_result, repo_clean, branch=branch_clean
+                    )
+                    out["stage"] = "read"
+                    out["path"] = path
+                    out["ref_updated"] = False
+                    return out
+                blob_data = blob_result.get("data") or {}
+                raw_b64 = (
+                    blob_data.get("content")
+                    if isinstance(blob_data, dict)
+                    else None
+                )
+            if not isinstance(raw_b64, str):
+                return _read_failure(
+                    "upstream_error",
+                    f"GitHub returned no content for '{path}' (blob {blob_sha}).",
+                    path=path,
+                )
+            before = _b64decode_strict("".join(raw_b64.split()))
+            if before is None:
+                return _read_failure(
+                    "upstream_error",
+                    f"GitHub returned undecodable base64 content for '{path}'.",
+                    path=path,
+                )
+            if len(before) > _COMMIT_EDIT_MAX_BYTES:
+                return _read_failure(
+                    "edit_too_large",
+                    f"'{path}' is {len(before)} bytes, above the "
+                    f"{_COMMIT_EDIT_MAX_BYTES} byte limit for 'edits'; replace "
+                    "the file with 'content' instead.",
+                    path=path,
+                )
+            try:
+                text = before.decode("utf-8")
+            except UnicodeDecodeError:
+                return _read_failure(
+                    "edit_not_text",
+                    f"'{path}' is not valid UTF-8 text; 'edits' cannot patch it. "
+                    "Send the file with 'content' and encoding 'base64'.",
+                    path=path,
+                )
+            try:
+                new_text, replacements = _apply_text_edits(text, entry["edits"])
+            except _EditError as exc:
+                return _read_failure(
+                    exc.kind, f"{exc} (path '{path}')", path=path
+                )
+            new_payload = new_text.encode("utf-8")
+            after_sha = _git_blob_sha(new_payload)
+            if after_sha == blob_sha:
+                entry["unchanged"] = True
+                entry["result"] = {
+                    "path": path,
+                    "action": "unchanged",
+                    "replacements": 0,
+                    "before_sha": blob_sha,
+                    "after_sha": after_sha,
+                }
+                continue
+            entry["content"] = new_text
+            entry["encoding"] = "utf-8"
+            entry["payload"] = new_payload
+            entry["result"] = {
+                "path": path,
+                "action": "edited",
+                "replacements": replacements,
+                "before_sha": blob_sha,
+                "after_sha": after_sha,
+            }
+
+        tree_entries: list[dict[str, Any]] = []
+        written: list[dict[str, Any]] = []
+        last_rate = commit_get.get("rate_limit_remaining", "unknown")
+        if entries and all(entry.get("unchanged") for entry in entries):
+            return {
+                "branch": branch_clean,
+                "commit_sha": None,
+                "parent_sha": head_sha,
+                "files": [entry["result"] for entry in entries],
+                "count": len(entries),
+                "committed": False,
+                "message": message_clean,
+                "note": (
+                    "No changes: every edit left its file byte-identical, so no "
+                    "commit was created and the branch was not updated."
+                ),
+                "rate_limit_remaining": last_rate,
+            }
+        for entry in entries:
+            if entry.get("unchanged"):
+                written.append(entry["result"])
+                continue
             if entry["delete"]:
                 tree_entries.append({
                     "path": entry["path"],
@@ -2718,7 +3036,9 @@ def build_github_tools(
                 "type": "blob",
                 "sha": blob_sha,
             })
-            written.append({"path": entry["path"], "action": "written"})
+            written.append(
+                entry.get("result") or {"path": entry["path"], "action": "written"}
+            )
             last_rate = blob_result.get("rate_limit_remaining", last_rate)
 
         tree_result = await _github_request(

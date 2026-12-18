@@ -1219,3 +1219,452 @@ async def test_add_issue_labels_requires_something_to_do(tools):
     result = await tools["add_issue_labels"](repo="owner/repo", issue_number=7)
     assert "error" in result
     assert "labels" in result["error"]
+
+
+# ===========================================================================
+# Issue #770 — commit_files "edits" mode (patch an existing file in place)
+# ===========================================================================
+
+
+def _contents_resp(path_sha: str, text: str, *, with_content: bool = True):
+    import base64 as _b64
+
+    data = {
+        "type": "file",
+        "path": "docs/a.md",
+        "sha": path_sha,
+        "size": len(text.encode("utf-8")),
+        "encoding": "base64" if with_content else "none",
+    }
+    if with_content:
+        data["content"] = _b64.b64encode(text.encode("utf-8")).decode()
+    return _resp(json_data=data)
+
+
+def _edit_chain(*, new_text: str, old_sha: str, with_content: bool = True,
+                old_text: str = "line one\nline two\n"):
+    """A commit_files HTTP script: head, tree, contents, blob, tree, commit, ref."""
+    from src.tools.github import _git_blob_sha
+
+    new_sha = _git_blob_sha(new_text.encode("utf-8"))
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _contents_resp(old_sha, old_text, with_content=with_content),
+        ],
+        post=[
+            _resp(status_code=201, json_data={"sha": new_sha}),
+            _resp(status_code=201, json_data={"sha": "new-tree"}),
+            _resp(status_code=201, json_data={"sha": "new-commit"}),
+        ],
+        patch=_resp(json_data={"ref": "refs/heads/issue/770"}),
+    )
+    return client, new_sha
+
+
+async def test_commit_files_edits_single_edit(tools):
+    from src.tools.github import _git_blob_sha
+
+    old_text = "line one\nline two\n"
+    new_text = "line one\nline 2\n"
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    client, new_sha = _edit_chain(new_text=new_text, old_sha=old_sha)
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: reword",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [{"old_string": "line two", "new_string": "line 2"}],
+            }],
+        )
+    assert result["committed"] is True
+    assert result["commit_sha"] == "new-commit"
+    assert result["files"] == [{
+        "path": "docs/a.md",
+        "action": "edited",
+        "replacements": 1,
+        "before_sha": old_sha,
+        "after_sha": new_sha,
+    }]
+    # the blob POST carried the patched text, not the whole original
+    blob_payload = client.post.await_args_list[0].kwargs["json"]
+    assert blob_payload == {"content": new_text, "encoding": "utf-8"}
+
+
+async def test_commit_files_edits_apply_in_order(tools):
+    old_text = "a\nb\nc\n"
+    new_text = "a\nB\nC\n"
+    from src.tools.github import _git_blob_sha
+
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    client, _ = _edit_chain(new_text=new_text, old_sha=old_sha, old_text=old_text)
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: caps",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [
+                    {"old_string": "b", "new_string": "B"},
+                    {"old_string": "c", "new_string": "C"},
+                ],
+            }],
+        )
+    assert result["committed"] is True
+    assert result["files"][0]["replacements"] == 2
+    assert client.post.await_args_list[0].kwargs["json"]["content"] == new_text
+
+
+async def test_commit_files_edits_replace_all(tools):
+    old_text = "x\nx\nx\n"
+    new_text = "y\ny\ny\n"
+    from src.tools.github import _git_blob_sha
+
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    client, _ = _edit_chain(new_text=new_text, old_sha=old_sha, old_text=old_text)
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: rename",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [{"old_string": "x", "new_string": "y", "replace_all": True}],
+            }],
+        )
+    assert result["files"][0]["replacements"] == 3
+
+
+async def test_commit_files_edits_conflict_writes_nothing(tools):
+    from src.tools.github import _git_blob_sha
+
+    old_text = "line one\nline two\n"
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _contents_resp(old_sha, old_text),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: reword",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [{"old_string": "nope", "new_string": "x"}],
+            }],
+        )
+    assert result["error_kind"] == "edit_conflict"
+    assert result["stage"] == "read"
+    assert result["ref_updated"] is False
+    assert client.post.await_count == 0
+    assert client.patch.await_count == 0
+
+
+async def test_commit_files_edits_ambiguous_anchor(tools):
+    from src.tools.github import _git_blob_sha
+
+    old_text = "dup\ndup\n"
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _contents_resp(old_sha, old_text),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: dedupe",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [{"old_string": "dup\n", "new_string": "one\n"}],
+            }],
+        )
+    assert result["error_kind"] == "edit_ambiguous"
+    assert client.post.await_count == 0
+
+
+async def test_commit_files_edits_expected_blob_sha_mismatch(tools):
+    from src.tools.github import _git_blob_sha
+
+    old_text = "line one\n"
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _contents_resp(old_sha, old_text),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: reword",
+            files=[{
+                "path": "docs/a.md",
+                "expected_blob_sha": "deadbeef" * 5,
+                "edits": [{"old_string": "one", "new_string": "1"}],
+            }],
+        )
+    assert result["error_kind"] == "blob_mismatch"
+    assert result["stage"] == "read"
+    assert result["expected_sha"] == "deadbeef" * 5
+    assert result["actual_sha"] == old_sha
+    assert client.post.await_count == 0
+
+
+async def test_commit_files_edits_binary_file_is_not_text(tools):
+    import base64 as _b64
+
+    from src.tools.github import _git_blob_sha
+
+    raw = b"\x00\x01\x02\xff\xfe"
+    old_sha = _git_blob_sha(raw)
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _resp(json_data={
+                "type": "file",
+                "sha": old_sha,
+                "size": len(raw),
+                "encoding": "base64",
+                "content": _b64.b64encode(raw).decode(),
+            }),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="bin: patch",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [{"old_string": "a", "new_string": "b"}],
+            }],
+        )
+    assert result["error_kind"] == "edit_not_text"
+    assert client.post.await_count == 0
+
+
+async def test_commit_files_edits_too_large_refused(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _resp(json_data={
+                "type": "file",
+                "sha": "big-sha",
+                "size": 5 * 1024 * 1024 + 1,
+                "encoding": "none",
+            }),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: patch",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [{"old_string": "a", "new_string": "b"}],
+            }],
+        )
+    assert result["error_kind"] == "edit_too_large"
+    assert result["stage"] == "read"
+    assert client.post.await_count == 0
+
+
+async def test_commit_files_edits_noop_creates_no_commit(tools):
+    from src.tools.github import _git_blob_sha
+
+    old_text = "same\n"
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _contents_resp(old_sha, old_text),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: noop",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [{"old_string": "same", "new_string": "same"}],
+            }],
+        )
+    assert result["committed"] is False
+    assert result["commit_sha"] is None
+    assert result["files"][0]["action"] == "unchanged"
+    assert "no commit" in result["note"].lower()
+    assert client.post.await_count == 0
+    assert client.patch.await_count == 0
+
+
+async def test_commit_files_edits_missing_path_is_path_not_found(tools):
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _resp(status_code=404, json_data={"message": "Not Found"}),
+        ],
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: patch",
+            files=[{
+                "path": "docs/missing.md",
+                "edits": [{"old_string": "a", "new_string": "b"}],
+            }],
+        )
+    assert result["error_kind"] == "path_not_found"
+    assert result["stage"] == "read"
+    assert "content" in result["error"]
+    assert client.post.await_count == 0
+
+
+async def test_commit_files_edits_rejects_content_and_delete_combination(tools):
+    client = _seq_client()
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        both = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: bad",
+            files=[{
+                "path": "docs/a.md",
+                "content": "x",
+                "edits": [{"old_string": "a", "new_string": "b"}],
+            }],
+        )
+        deleted = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: bad",
+            files=[{
+                "path": "docs/a.md",
+                "delete": True,
+                "edits": [{"old_string": "a", "new_string": "b"}],
+            }],
+        )
+        empty = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: bad",
+            files=[
+                {"path": "docs/a.md", "edits": [{"old_string": "", "new_string": "b"}]},
+                {"path": "docs/b.md", "edits": []},
+            ],
+        )
+    assert both["error_kind"] == "validation_error"
+    assert deleted["error_kind"] == "validation_error"
+    assert empty["error_kind"] == "validation_error"
+
+
+async def test_commit_files_edits_mixed_with_content_and_delete(tools):
+    from src.tools.github import _git_blob_sha
+
+    old_text = "old\n"
+    new_text = "new\n"
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    edited_sha = _git_blob_sha(new_text.encode("utf-8"))
+    fresh_sha = _git_blob_sha(b"fresh\n")
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _contents_resp(old_sha, old_text),
+        ],
+        post=[
+            # blob POST order follows the files list: edit, then content
+            _resp(status_code=201, json_data={"sha": edited_sha}),
+            _resp(status_code=201, json_data={"sha": fresh_sha}),
+            _resp(status_code=201, json_data={"sha": "new-tree"}),
+            _resp(status_code=201, json_data={"sha": "new-commit"}),
+        ],
+        patch=_resp(json_data={"ref": "refs/heads/issue/770"}),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="chore: mixed",
+            files=[
+                {
+                    "path": "docs/a.md",
+                    "edits": [{"old_string": "old", "new_string": "new"}],
+                },
+                {"path": "docs/new.md", "content": "fresh\n"},
+                {"path": "docs/gone.md", "delete": True},
+            ],
+        )
+    assert result["committed"] is True
+    actions = [entry["action"] for entry in result["files"]]
+    assert actions == ["edited", "written", "deleted"]
+    tree_payload = client.post.await_args_list[2].kwargs["json"]
+    assert [entry["path"] for entry in tree_payload["tree"]] == [
+        "docs/a.md",
+        "docs/new.md",
+        "docs/gone.md",
+    ]
+    assert tree_payload["tree"][2]["sha"] is None
+
+
+async def test_commit_files_edits_falls_back_to_blob_api_above_one_mib(tools):
+    """A file the contents API returns without inline content is read via blobs."""
+    import base64 as _b64
+
+    from src.tools.github import _git_blob_sha
+
+    old_text = "big body\n"
+    new_text = "big BODY\n"
+    old_sha = _git_blob_sha(old_text.encode("utf-8"))
+    new_sha = _git_blob_sha(new_text.encode("utf-8"))
+    client = _seq_client(
+        get=[
+            _resp(json_data={"object": {"sha": "head-sha"}}),
+            _resp(json_data={"tree": {"sha": "base-tree"}}),
+            _contents_resp(old_sha, old_text, with_content=False),
+            _resp(json_data={
+                "sha": old_sha,
+                "size": len(old_text),
+                "encoding": "base64",
+                "content": _b64.b64encode(old_text.encode("utf-8")).decode(),
+            }),
+        ],
+        post=[
+            _resp(status_code=201, json_data={"sha": new_sha}),
+            _resp(status_code=201, json_data={"sha": "new-tree"}),
+            _resp(status_code=201, json_data={"sha": "new-commit"}),
+        ],
+        patch=_resp(json_data={"ref": "refs/heads/issue/770"}),
+    )
+    with patch("src.tools.github.httpx.AsyncClient", return_value=client):
+        result = await tools["commit_files"](
+            repo="owner/repo",
+            branch="issue/770",
+            message="docs: shout",
+            files=[{
+                "path": "docs/a.md",
+                "edits": [{"old_string": "body", "new_string": "BODY"}],
+            }],
+        )
+    assert result["committed"] is True
+    blob_url = client.get.await_args_list[3].args[0]
+    assert f"/git/blobs/{old_sha}" in blob_url

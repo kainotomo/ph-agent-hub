@@ -4381,15 +4381,27 @@ async def get_settings(
 @router.put("/settings", response_model=SettingsResponse)
 async def update_settings(
     body: dict[str, str],
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _admin: UserORM = Depends(require_admin),
+    current_user: UserORM = Depends(require_admin),
 ):
     """Bulk update application settings (admin only).
 
     If a 'license_key' is provided, it is validated before saving.
     Invalid or expired license keys are rejected with a clear error.
+
+    Keys registered in ``core/settings_registry.py`` are type- and
+    range-checked (Issue #765), applied to the running process immediately and
+    written to the audit log.  Environment-pinned keys are rejected: the
+    environment wins, so accepting a value the process would ignore would be a
+    lie.
     """
+    from ..core.settings_registry import SettingValidationError, validate_updates
     from ..services.license_service import verify_license_key, _is_expired
+    from ..services.settings_runtime import (
+        is_env_pinned,
+        refresh_settings_overlay,
+    )
 
     license_key = body.get("license_key")
     if license_key is not None and license_key.strip():
@@ -4408,8 +4420,91 @@ async def update_settings(
                 ),
             )
 
-    settings = await set_settings(db, body)
-    return SettingsResponse(settings=settings)
+    try:
+        coerced = validate_updates(body)
+    except SettingValidationError as exc:
+        raise ValidationError(str(exc))
+
+    # The environment wins (Issue #765): refuse a key that is pinned there
+    # instead of silently storing a value that can never take effect.
+    pinned = sorted(k for k in body if is_env_pinned(k))
+    if pinned:
+        raise ValidationError(
+            "These settings are pinned by the environment and cannot be changed "
+            f"here: {', '.join(pinned)}"
+        )
+
+    stored_previous = await get_all_settings(db)
+    payload = {key: _settings_stringify(value) for key, value in coerced.items()}
+    stored = await set_settings(db, payload)
+
+    # Apply to this process right away; other replicas pick it up on their next
+    # overlay refresh.
+    await refresh_settings_overlay(db)
+
+    changes = {
+        key: {
+            "from": _settings_redacted(key, stored_previous.get(key)),
+            "to": _settings_redacted(key, value),
+        }
+        for key, value in payload.items()
+        if stored_previous.get(key) != value
+    }
+    if changes:
+        await write_audit_log(
+            db,
+            actor=current_user,
+            action="settings.updated",
+            target_type="app_setting",
+            payload={"changes": changes},
+            ip_address=_get_client_ip(request),
+            tenant_id=None,  # installation-wide, not tenant-scoped
+        )
+
+    return SettingsResponse(settings=stored)
+
+
+#: Keys whose value must never be written to the audit trail in clear text.
+_REDACTED_SETTING_KEYS = frozenset({"license_key"})
+
+
+def _settings_stringify(value: object) -> str:
+    """Serialise a coerced value for the ``app_settings`` key/value store."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _settings_redacted(key: str, value: str | None) -> str | None:
+    if value is None:
+        return None
+    if key in _REDACTED_SETTING_KEYS:
+        return "***"
+    return value
+
+
+class SettingsSchemaResponse(BaseModel):
+    precedence: str
+    refresh_seconds: int
+    categories: list[dict]
+
+
+@router.get("/settings/schema", response_model=SettingsSchemaResponse)
+async def get_settings_schema(
+    db: AsyncSession = Depends(get_db),
+    _admin: UserORM = Depends(require_admin),
+):
+    """Schema and current value of every editable setting (admin only).
+
+    Grouped by category.  Each field carries its label, description, type,
+    bounds, current value and source (``env`` / ``db`` / ``default``), so the
+    admin UI can render itself from this response instead of hard-coding
+    fields (Issue #765).  Environment-only settings are intentionally absent —
+    no secret is ever returned here.
+    """
+    from ..services.settings_runtime import build_settings_schema
+
+    return await build_settings_schema(db)
 
 
 # =============================================================================

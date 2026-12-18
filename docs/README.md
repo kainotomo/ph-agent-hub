@@ -40,6 +40,7 @@ This folder contains role-based and architecture-focused documentation for PH Ag
 - [architecture-overview.md](architecture-overview.md)
 - [backend-architecture.md](backend-architecture.md)
 - [CHANGELOG.md](../CHANGELOG.md) — release history
+- [configuration.md](configuration.md) — every environment variable and `/admin/settings` knob, generated from the settings registry (#765)
 - [data-model.md](data-model.md)
 - [deepseek-stabilizer.md](deepseek-stabilizer.md)
 - [deployment.md](deployment.md)

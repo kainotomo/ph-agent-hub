@@ -306,6 +306,16 @@ async def lifespan(app: FastAPI):
 
     async with AsyncSessionLocal() as db:
         await startup_scan(db)
+        # Issue #765 — apply the DB overlay to the settings singleton before
+        # anything reads a tunable.  A failure here must never block startup:
+        # the environment values are still in effect.
+        try:
+            from .services.settings_runtime import refresh_settings_overlay
+            applied = await refresh_settings_overlay(db)
+            if applied:
+                logger.info("Applied %d runtime setting(s) from app_settings", applied)
+        except Exception:
+            logger.warning("Failed to apply runtime settings overlay", exc_info=True)
 
     # Mark stale autopilot runs as FAILED (server restarted mid-execution)
     try:
@@ -353,6 +363,13 @@ async def lifespan(app: FastAPI):
     # without waiting for a process restart.
     _orphan_sweep_task = asyncio.create_task(_sweep_orphaned_chat_runs())
 
+    # Issue #765 — keep the runtime settings overlay in sync with the database
+    # (another replica may have saved a value).  Skipped in tests.
+    _settings_overlay_task = None
+    if not settings.TESTING:
+        from .services.settings_runtime import overlay_refresh_loop
+        _settings_overlay_task = asyncio.create_task(overlay_refresh_loop())
+
     # Issue #694 — expire stale remote-command approvals (skip in tests).
     _approval_sweep_task = (
         asyncio.create_task(_sweep_expired_workspace_approvals())
@@ -380,6 +397,8 @@ async def lifespan(app: FastAPI):
     demo_cleanup_task.cancel()
     _bg_timeout_task.cancel()
     _orphan_sweep_task.cancel()
+    if _settings_overlay_task is not None:
+        _settings_overlay_task.cancel()
     if _approval_sweep_task is not None:
         _approval_sweep_task.cancel()
     if _scheduler_task is not None:

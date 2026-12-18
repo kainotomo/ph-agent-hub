@@ -56,6 +56,10 @@ import { useQuery } from "@tanstack/react-query";
 import { extractDiffBlock } from "../utils/diff";
 import { WorkspaceDiff } from "./WorkspaceDiff";
 import { openWorkspacePreview } from "../../workspace/preview/navigation";
+import {
+  FallbackCommands,
+  extractFallbackCommands,
+} from "./FallbackCommands";
 
 // ---------------------------------------------------------------------------
 // Internal: tool-call file references (Issue #736)
@@ -184,6 +188,10 @@ function StepRow({
   const displayOutput = fullStep?.full_output ?? step.output;
   const diffOutput =
     typeof displayOutput === "string" ? extractDiffBlock(displayOutput) : null;
+  // Issue #770 — a tool result that answers with `fallback_commands` gets one
+  // "Run in terminal" button per command (the user's own keystroke).
+  const fallbackCommands =
+    step.kind === "tool_result" ? extractFallbackCommands(displayOutput) : [];
   // Shown when the body is not (yet) available — keeps the row informative
   // even if the lazy fetch fails.
   const fallbackText =
@@ -401,6 +409,12 @@ function StepRow({
                     )
                   ) : (
                     "(no output)"
+                  )}
+                  {fallbackCommands.length > 0 && (
+                    <FallbackCommands
+                      sessionId={sessionId}
+                      commands={fallbackCommands}
+                    />
                   )}
                 </div>
               )}

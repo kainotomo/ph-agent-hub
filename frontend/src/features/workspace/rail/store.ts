@@ -334,11 +334,47 @@ function createStore(sessionId: string): SessionRailStore {
   return store;
 }
 
+const storeListeners = new Set<() => void>();
+
+/**
+ * Subscribe to "a rail store for some session now exists" (Issue #770).
+ *
+ * A reader outside the rail (a chat tool result offering "Run in terminal")
+ * renders before or after the rail in the same commit; this lets it notice the
+ * rail appearing without creating a store of its own.
+ */
+export function subscribeSessionRailStores(listener: () => void): () => void {
+  storeListeners.add(listener);
+  return () => {
+    storeListeners.delete(listener);
+  };
+}
+
 /** The (shared) rail store of one session. */
 export function getSessionRailStore(sessionId: string): SessionRailStore {
   const existing = stores.get(sessionId);
   if (existing) return existing;
   const store = createStore(sessionId);
   stores.set(sessionId, store);
+  for (const listener of Array.from(storeListeners)) {
+    try {
+      listener();
+    } catch {
+      // A listener that throws must not break the rail.
+    }
+  }
   return store;
+}
+
+/**
+ * The rail store of one session when it already exists, else null.
+ *
+ * Issue #770 — a reader outside the rail (a chat tool result that offers
+ * "Run in terminal") must not create a store: creating one would leave an
+ * unwatched store behind and make a session with no rail look like one.
+ */
+export function peekSessionRailStore(
+  sessionId: string,
+): SessionRailStore | null {
+  return stores.get(sessionId) ?? null;
 }

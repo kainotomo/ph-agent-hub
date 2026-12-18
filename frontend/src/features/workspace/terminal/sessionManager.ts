@@ -685,6 +685,29 @@ export class TerminalSession {
   // Control frames
   // -------------------------------------------------------------------------
 
+  /**
+   * Type one command into this terminal as if the user had, followed by
+   * Enter (Issue #770 — "Run in terminal" on a fallback command).
+   *
+   * Returns false and sends nothing when the terminal is not connected,
+   * another attachment owns input (`notWriter`), the socket is closed or
+   * the text is blank.  This is the user's own keystroke in their own
+   * shell: nothing is run on their behalf and nothing is retried.
+   */
+  runCommand(text: string): boolean {
+    if (this.disposed) return false;
+    if (this.state.phase !== "connected" || this.state.notWriter) {
+      return false;
+    }
+    const trimmed = String(text ?? '').replace(/[\r\n]+$/g, '');
+    if (!trimmed.trim()) return false;
+    if (!this.ws || this.ws.readyState !== WS_OPEN) return false;
+    return this.sendJson({
+      type: "input",
+      data: encodeTerminalInput(`${trimmed}\r`),
+    });
+  }
+
   private sendJson(payload: Record<string, unknown>): boolean {
     const socket = this.ws;
     if (!socket || socket.readyState !== WS_OPEN) return false;
@@ -845,6 +868,18 @@ export function getTerminalSession(
     sessions.set(terminalId, session);
   }
   return session;
+}
+
+/**
+ * The live session of one terminal, or null when there is none
+ * (Issue #770).  Unlike `getTerminalSession` this never creates one:
+ * typing a command into a terminal that is not open must fail instead
+ * of allocating a hidden shell.
+ */
+export function peekTerminalSession(
+  terminalId: string,
+): TerminalSession | null {
+  return sessions.get(terminalId) ?? null;
 }
 
 /**

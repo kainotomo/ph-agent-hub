@@ -48,6 +48,7 @@ import {
   enableWorkspace,
   listWorkspaces,
   setWorkspaceCredential,
+  setWorkspaceTrustedShell,
   testWorkspace,
   updateWorkspace,
   type WorkspaceConnectionData,
@@ -740,6 +741,26 @@ export function WorkspaceConnectionsSection() {
     }
   };
 
+  const handleTrustedShell = async (
+    connection: WorkspaceConnectionData,
+    enabled: boolean,
+  ) => {
+    setBusyId(connection.id);
+    try {
+      await setWorkspaceTrustedShell(connection.id, enabled);
+      message.success(
+        enabled
+          ? "Trusted agent shell enabled for your key"
+          : "Agent shell is confined again",
+      );
+      await invalidate();
+    } catch (err) {
+      message.error(errorMessage(err, "Could not update the trusted shell"));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleDelete = async (connection: WorkspaceConnectionData) => {
     setBusyId(connection.id);
     try {
@@ -894,6 +915,9 @@ export function WorkspaceConnectionsSection() {
                     ) : (
                       <Tag>Helper not installed</Tag>
                     )}
+                    {item.credential_trusted_agent_shell && (
+                      <Tag color="volcano">Trusted shell</Tag>
+                    )}
                   </Space>
                 }
                 description={
@@ -911,6 +935,35 @@ export function WorkspaceConnectionsSection() {
                         <Text type="secondary">
                           Your key: {item.credential_fingerprint}
                         </Text>
+                      </div>
+                    )}
+                    {item.has_credential && (
+                      <div style={{ marginTop: 6 }}>
+                        <Space align="start">
+                          <Switch
+                            checked={Boolean(
+                              item.credential_trusted_agent_shell,
+                            )}
+                            loading={busyId === item.id}
+                            onChange={(checked) =>
+                              void handleTrustedShell(item, checked)
+                            }
+                            aria-label="Let the agent's shell use my SSH permissions"
+                          />
+                          <div>
+                            <Text>
+                              Let the agent's shell use my SSH permissions
+                            </Text>
+                            <div>
+                              <Text type="secondary" style={{ fontSize: 12 }}>
+                                Off by default. When on, a session at Full
+                                access may use your SSH user's network and
+                                read ~/.ssh and ~/.config/gh from the agent
+                                shell. Only your own key is affected.
+                              </Text>
+                            </div>
+                          </div>
+                        </Space>
                       </div>
                     )}
                     {item.host_key_fingerprint && (

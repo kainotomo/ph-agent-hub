@@ -26,6 +26,9 @@ export interface WorkspaceConnectionData {
   can_manage: boolean;
   has_credential: boolean;
   credential_fingerprint: string | null;
+  /** Issue #770 — whether this caller's key opted in to the trusted
+   * agent shell (network egress + ~/.ssh readable at full access). */
+  credential_trusted_agent_shell?: boolean;
   last_used_at: string | null;
   last_error: string | null;
   // Issue #697 — state of the auto-installed remote helper.
@@ -87,6 +90,8 @@ export interface WorkspaceCredentialData {
   fingerprint: string;
   public_key: string;
   has_passphrase: boolean;
+  /** Issue #770 — trusted agent shell opt-in for this key. */
+  trusted_agent_shell?: boolean;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -400,6 +405,20 @@ export function setWorkspaceCredential(
   return api<WorkspaceCredentialData>(
     `/workspace/connections/${encodeURIComponent(id)}/credential`,
     { method: "PUT", body: data },
+  );
+}
+
+/**
+ * Issue #770 — turn the trusted agent shell on or off for the caller's
+ * own key.  Only the key owner can change it; default is off.
+ */
+export function setWorkspaceTrustedShell(
+  id: string,
+  trustedAgentShell: boolean,
+): Promise<WorkspaceCredentialData> {
+  return api<WorkspaceCredentialData>(
+    `/workspace/connections/${encodeURIComponent(id)}/credential/trusted-shell`,
+    { method: "PATCH", body: { trusted_agent_shell: trustedAgentShell } },
   );
 }
 

@@ -2383,6 +2383,36 @@ anything — do not try.
    the change is complete.  Delivering the plan is the deliverable."""
 
 
+def _goal_skill_tail(*, plan_mode: bool, autopilot: bool) -> str:
+    """Return the closing instruction of the goal-based skill prompt block.
+
+    Issue #772 — ``task_complete`` only exists while an autopilot run is in
+    flight (``agents/autopilot.py`` injects it as an extra tool).  A goal skill
+    in plan mode, or in a run that is not autopilot, must therefore not be
+    told to call it: the old block always did, which is how a goal skill sent
+    in Chat mode ended up demanding a tool it did not have.
+    """
+    if plan_mode:
+        return (
+            "This run is plan mode: do not do the work and do not call "
+            "`task_complete`. Answer with a step-by-step plan that achieves "
+            "this goal."
+        )
+    if autopilot:
+        return (
+            "Work autonomously toward this goal. "
+            "Plan your approach step by step. "
+            "Report progress as you go. "
+            "When you have achieved the goal, call "
+            "`task_complete(summary=...)` to signal completion."
+        )
+    return (
+        "Work toward this goal in this answer. This run is a single turn, so "
+        "no completion tool is available: finish the answer yourself and say "
+        "what remains."
+    )
+
+
 async def _build_system_prompt(
     db: AsyncSession,
     session_data: dict,
@@ -2805,11 +2835,10 @@ async def _build_system_prompt(
                     goal_lines.append("")
 
                 goal_lines.append(
-                    "Work autonomously toward this goal. "
-                    "Plan your approach step by step. "
-                    "Report progress as you go. "
-                    "When you have achieved the goal, call "
-                    "`task_complete(summary=...)` to signal completion."
+                    _goal_skill_tail(
+                        plan_mode=bool(session_data.get("_plan_mode")),
+                        autopilot=bool(session_data.get("_goal_autopilot")),
+                    )
                 )
                 parts.append("\n".join(goal_lines))
         except Exception:

@@ -14,7 +14,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, NamedTuple
 
 logger = logging.getLogger(__name__)
 
@@ -2235,6 +2235,69 @@ async def get_message_step(
     return StepDetailResponse(**response)
 
 
+class GoalBasedSkill(NamedTuple):
+    """What the send loop needs from a goal-based skill row (Issue #448)."""
+
+    title: str
+    goal: str
+    max_turns: int | None
+
+
+async def _resolve_goal_based_skill(
+    db: AsyncSession, skill_id: str | None
+) -> GoalBasedSkill | None:
+    """Return the goal-based skill *skill_id* names, or ``None``.
+
+    Issue #772 — the single reader of a goal-based skill row for the send
+    loop.  A goal-based skill is an autonomous objective (Issue #448), so a
+    session that selects one must run as autopilot whichever composer mode the
+    client sent.  The old inline guard asked
+    ``not (body.autopilot is False and body.background is False)``, but both
+    request fields are plain ``bool = False`` and a client never sends an
+    explicit ``false``, so the guard was always false in Chat mode and the
+    automatic autopilot never started.
+
+    ``None`` covers every "nothing to run" case — no skill selected, the skill
+    is missing or not goal-based, it carries no goal text, or the lookup
+    failed.  A failed lookup is logged and never fails the send: the run then
+    continues as an ordinary turn.
+    """
+
+    if not skill_id:
+        return None
+    try:
+        from ..db.orm.skills import Skill as SkillORM
+
+        result = await db.execute(select(SkillORM).where(SkillORM.id == skill_id))
+        skill = result.scalar_one_or_none()
+    except Exception:
+        logger.warning("Failed to check goal-based skill", exc_info=True)
+        return None
+    if skill is None or getattr(skill, "execution_type", None) != "goal_based":
+        return None
+    goal = str(getattr(skill, "goal", None) or "").strip()
+    if not goal:
+        return None
+
+    max_turns: int | None = None
+    agent_config = getattr(skill, "agent_config", None)
+    if isinstance(agent_config, dict):
+        raw_turns = agent_config.get("max_turns")
+        if raw_turns is not None and not isinstance(raw_turns, bool):
+            try:
+                parsed = int(raw_turns)
+            except (TypeError, ValueError):
+                parsed = 0
+            if parsed > 0:
+                max_turns = parsed
+
+    return GoalBasedSkill(
+        title=str(getattr(skill, "title", None) or ""),
+        goal=goal,
+        max_turns=max_turns,
+    )
+
+
 @router.post(
     "/session/{session_id}/message",
     response_model=SendMessageResponse,
@@ -2307,6 +2370,42 @@ async def send_message(
             )
             # Clean up the stale Redis temp entry
             await delete_temp_session(session_id)
+
+    # ---- Goal-Based Skill implies autopilot (Issue #448, #772) -----------
+    # Resolved before the run lease is taken, so the lease is acquired as
+    # ``autopilot``, the streaming path starts the autopilot loop and the
+    # non-streaming path calls ``run_autopilot`` — all from one decision.
+    # Issue #772: the old guard required the request to *not* carry an
+    # explicit ``false``; both fields default to ``False`` and a client never
+    # sends ``false``, so a goal-based skill sent in Chat mode ran a single
+    # ordinary turn whose prompt still demanded ``task_complete``.
+    _goal_based = (
+        None
+        if body.plan
+        else await _resolve_goal_based_skill(db, data.get("selected_skill_id"))
+    )
+    if _goal_based is not None and data.get("is_temporary", False):
+        # Autopilot needs a permanent session, so a temporary one keeps its
+        # ordinary single turn instead of failing the send.
+        logger.warning(
+            "Goal-based skill '%s' ignored: temporary sessions cannot run "
+            "autopilot",
+            _goal_based.title,
+        )
+        _goal_based = None
+    if _goal_based is not None:
+        body.autopilot = True
+        logger.info(
+            "Goal-based skill '%s' auto-enabled autopilot",
+            _goal_based.title,
+        )
+    _goal_based_goal: str | None = _goal_based.goal if _goal_based else None
+    _goal_based_max_turns: int | None = (
+        _goal_based.max_turns if _goal_based else None
+    )
+    # Issue #772 — the goal prompt tail is chosen from this flag: only a run
+    # that really is an autopilot run is told to call ``task_complete``.
+    data["_goal_autopilot"] = _goal_based is not None
 
     run_kind = "autopilot" if (body.autopilot or body.background) else "chat"
     async with _session_run(session_id, current_user, kind=run_kind) as lease:
@@ -2447,31 +2546,6 @@ async def send_message(
                     f"Maximum concurrent tasks is {max_concurrent}. "
                     "Please wait for one to complete or cancel it before starting another."
                 )
-
-        # ---- Goal-Based Skill implies autopilot (Issue #448) -----------------
-        _goal_based_goal: str | None = None
-        _goal_based_max_turns: int | None = None
-        skill_id = data.get("selected_skill_id")
-        if skill_id and not body.plan and not (body.autopilot is False and body.background is False):
-            try:
-                from ..db.orm.skills import Skill as SkillORM
-                from sqlalchemy import select as _sa_select
-                _skill_result = await db.execute(
-                    _sa_select(SkillORM).where(SkillORM.id == skill_id)
-                )
-                _skill = _skill_result.scalar_one_or_none()
-                if _skill and _skill.execution_type == "goal_based" and _skill.goal:
-                    # Auto-enable autopilot for goal-based skills
-                    body.autopilot = True
-                    _goal_based_goal = _skill.goal
-                    if _skill.agent_config:
-                        _goal_based_max_turns = _skill.agent_config.get("max_turns")
-                    logger.info(
-                        "Goal-based skill '%s' auto-enabled autopilot",
-                        _skill.title,
-                    )
-            except Exception:
-                logger.warning("Failed to check goal-based skill", exc_info=True)
 
         # ---- Inject file content into user message --------------------------
         file_ids = body.file_ids or []

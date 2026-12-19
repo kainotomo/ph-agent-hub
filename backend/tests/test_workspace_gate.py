@@ -2058,3 +2058,38 @@ async def test_approve_stage_failure_uses_classified_wording():
     assert warning["error_type"] == "InvalidToken"
     assert "deterministic hub error" in warning["message"]
     assert "transient hub error" not in warning["message"]
+
+
+# ---------------------------------------------------------------------------
+# Issue #770 — trusted agent shell state on the audit snapshot
+# ---------------------------------------------------------------------------
+
+
+def test_context_for_audit_carries_trusted_shell_state():
+    snapshot = workspace_gate._context_for_audit(
+        None,
+        {
+            "id": "conn-1",
+            "name": "Dev box",
+            "host": "dev.example.com",
+            "root_path": "/srv/app",
+            "access": "full",
+            "trusted_shell": "on",
+        },
+    )
+    assert snapshot["trusted_shell"] == "on"
+    assert snapshot["access"] == "full"
+
+
+def test_context_for_audit_omits_trusted_shell_when_absent():
+    snapshot = workspace_gate._context_for_audit(
+        None,
+        {
+            "id": "conn-1",
+            "name": "Dev box",
+            "host": "dev.example.com",
+            "root_path": "/srv/app",
+            "access": "workspace",
+        },
+    )
+    assert "trusted_shell" not in snapshot

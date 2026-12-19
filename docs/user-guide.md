@@ -575,12 +575,14 @@ authenticated shell, and the failure disappears.
 | Comment on an issue or pull request | `comment_on_issue` |
 | Open an issue or a pull request | `create_issue`, `create_pull_request` |
 | Merge a pull request | `merge_pull_request` |
-| Add labels to an issue | `add_issue_labels` |
+| Add, remove or replace labels on an issue | `add_issue_labels` — additive by default; `replace: true` for the whole list, `remove: [...]` to delete named labels |
 | Search code, read a file in the repository | `search_code`, `get_file_content` |
 | List open issues or pull requests | `list_issues`, `list_pull_requests` — an empty page includes a note that it is only the API answer for that filter at that moment |
 | Check what the hub can deliver, and get fallback commands | `get_repo_access` (call once before a delivery workflow) |
 | Create a branch on GitHub | `create_branch` — an existing branch returns `created: false` |
-| Commit several files or delete files on a branch | `commit_files` — one API-authored commit with writes and deletes |
+| Commit several files or delete files on a branch | `commit_files` — one API-authored commit with writes, deletes, in-place `edits` (patch an existing file without re-sending it), `expected_head_sha`, and optional author/committer |
+| Delete a branch after its pull request is merged | `delete_branch` — idempotent, refuses the default branch, honours an `expected_sha` pin |
+| Wait for CI to finish after a merge or release | `wait_for_workflow_run` (at most 60 s per call; `in_progress` means call again) |
 | Create a tag | `create_tag` — lightweight or annotated; an existing tag returns `created: false` |
 | Create a release | `create_release` — needs an existing tag unless `target` is supplied |
 | Edit the workspace itself (source, tests, docs) | the workspace tools: `exec`, `read_file`, `write_file`, `edit_file`, `delete_file`, `search`, `git_status`, `git_diff`, `run_start`/`run_output` |
@@ -598,6 +600,21 @@ fails because the network is denied, the result instead ends with `note:
 network access is denied in this workspace (Landlock confinement), so commands
 cannot reach a remote; repository delivery must use the hub tools or run
 outside the agent`. At most one note is added, and only to a failed command.
+
+If you would rather the agent's own shell had your SSH user's
+permissions, turn on **Let the agent's shell use my SSH permissions** in
+Account Settings next to your key (see
+[workspace-credentials.md](workspace-credentials.md) §4A). It is off by
+default; when it is on and the chat is at **Full access**, the agent
+shell can reach the network and read `~/.ssh` and `~/.config/gh`, so
+`git push`, `git push origin --delete`, tags and `gh` work there too. A
+**Trusted shell** tag on the connection card shows when it is on, and
+each launch in trusted mode is written to the audit log.
+
+A confined result that returns `fallback_commands` also shows a **Run in
+terminal** button per command: clicking it focuses this chat's Terminal
+tab and types the command into that shell for you. It never opens a
+terminal on its own.
 
 The decision behind this split, and what is planned next (per-command
 credentials injected by the hub), is recorded in

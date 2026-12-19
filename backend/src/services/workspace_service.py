@@ -909,6 +909,7 @@ async def set_credential(
     private_key: str | None = None,
     passphrase: str | None = None,
     generate: bool = False,
+    trusted_agent_shell: bool | None = None,
 ) -> dict[str, Any]:
     """Create or replace the caller's key for *connection*.
 
@@ -973,6 +974,9 @@ async def set_credential(
             passphrase=passphrase_value,
             key_type=key_type,
             public_key_fingerprint=fingerprint,
+            # Issue #770 — the trusted-shell opt-in belongs to the key's
+            # owner; it is never switched on implicitly.
+            trusted_agent_shell=bool(trusted_agent_shell),
         )
         db.add(credential)
     else:
@@ -980,6 +984,10 @@ async def set_credential(
         credential.passphrase = passphrase_value
         credential.key_type = key_type
         credential.public_key_fingerprint = fingerprint
+        # Replacing a key keeps the existing choice unless the caller
+        # supplied one explicitly.
+        if trusted_agent_shell is not None:
+            credential.trusted_agent_shell = bool(trusted_agent_shell)
 
     await db.commit()
     await db.refresh(credential)
@@ -988,7 +996,62 @@ async def set_credential(
         "fingerprint": fingerprint,
         "public_key": public_key,
         "has_passphrase": passphrase_value is not None,
+        "trusted_agent_shell": bool(
+            getattr(credential, "trusted_agent_shell", False)
+        ),
     }
+
+
+async def set_trusted_agent_shell(
+    db: AsyncSession,
+    user: User,
+    connection: WorkspaceConnection,
+    enabled: bool,
+) -> WorkspaceConnectionCredential:
+    """Turn the trusted agent shell on or off for the caller's key.
+
+    Issue #770 — the permission this grants is the key owner's own, so
+    only the owner of the credential can change it, and it is never a
+    tenant default.  The credential must already exist.
+    """
+
+    credential = await get_credential(db, user, connection)
+    if credential is None:
+        raise ValidationError(
+            "Add your SSH key for this workspace before changing this setting"
+        )
+    credential.trusted_agent_shell = bool(enabled)
+    await db.commit()
+    await db.refresh(credential)
+    return credential
+
+
+async def trusted_shell_state(
+    db: AsyncSession,
+    connection_id: str | None,
+    user_id: str | None,
+) -> bool:
+    """Return whether the user's credential opts in to the trusted shell.
+
+    Best effort: any failure (no connection, no credential, a DB error)
+    answers False, so the prompt keeps the confined default.
+    """
+
+    if not connection_id or not user_id:
+        return False
+    try:
+        result = await db.execute(
+            select(
+                WorkspaceConnectionCredential.trusted_agent_shell
+            ).where(
+                WorkspaceConnectionCredential.connection_id == connection_id,
+                WorkspaceConnectionCredential.user_id == user_id,
+            )
+        )
+        value = result.scalar_one_or_none()
+        return bool(value)
+    except Exception:  # noqa: BLE001 — never break a chat turn
+        return False
 
 
 def credential_public_key(credential: WorkspaceConnectionCredential) -> str:

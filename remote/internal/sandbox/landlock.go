@@ -38,6 +38,13 @@ type Options struct {
 	// writable.  The helper's own state directories stay writable.
 	ReadOnlyRoot bool
 	DenyNetwork  bool
+	// AllowCredentials (Issue #770) is the credential owner's trusted
+	// agent shell opt-in: when true the ruleset also makes ~/.ssh and
+	// ~/.config/gh readable (and ~/.ssh/known_hosts writable) so a git
+	// push over SSH can authenticate.  Nothing else under $HOME is
+	// granted.  The hub only passes this for a credential whose owner
+	// turned the flag on and only for a session at full access.
+	AllowCredentials bool
 }
 
 // DetectABI queries the kernel without creating a ruleset.
@@ -133,6 +140,18 @@ func Apply(opts Options) Info {
 			landlock.RODirs(filepath.Join(opts.Home, ".local", "bin")).IgnoreIfMissing(),
 			landlock.RODirs(filepath.Join(opts.Home, ".config", "git")).IgnoreIfMissing(),
 			landlock.ROFiles(filepath.Join(opts.Home, ".gitconfig")).IgnoreIfMissing(),
+		}
+		if opts.AllowCredentials {
+			// Issue #770 — trusted agent shell.  Read-only access to the
+			// SSH and gh configuration, plus a writable known_hosts so a
+			// first connection can be recorded.  No other credential
+			// store (~/.aws, ~/.netrc, ~/.config/gh/hosts.yml is inside
+			// the read-only ~/.config/gh grant) is opened up here.
+			homeRules = append(homeRules,
+				landlock.RODirs(filepath.Join(opts.Home, ".ssh")).IgnoreIfMissing(),
+				landlock.RODirs(filepath.Join(opts.Home, ".config", "gh")).IgnoreIfMissing(),
+				landlock.RWFiles(filepath.Join(opts.Home, ".ssh", "known_hosts")).IgnoreIfMissing(),
+			)
 		}
 		rules = append(rules, homeRules...)
 	}

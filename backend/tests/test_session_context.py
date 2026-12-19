@@ -203,6 +203,42 @@ class TestWorkspaceDeliveryBlock:
         assert "fallback_commands" in block
         assert "ref_not_found" in block
 
+    def test_bound_workspace_mentions_ci_and_lease(self):
+        block = _build_workspace_delivery_block(
+            _session(workspace_connection_id="conn-1")
+        )
+        assert block is not None
+        assert "wait_for_workflow_run" in block
+        assert "stale info" in block
+        assert "git fetch origin" in block
+
+    def test_trusted_shell_block_describes_a_working_shell(self):
+        block = _build_workspace_delivery_block(
+            _session(
+                workspace_connection_id="conn-1",
+                workspace_trusted_shell=True,
+            )
+        )
+        assert block is not None
+        assert "## Remote Workspace Delivery" in block
+        assert "trusted agent shell" in block
+        assert "network access" in block
+        assert "~/.ssh" in block
+        assert "git push origin --delete" in block
+        assert "Landlock" not in block
+        assert "get_repo_access" in block
+
+    def test_trusted_shell_false_keeps_the_confined_block(self):
+        block = _build_workspace_delivery_block(
+            _session(
+                workspace_connection_id="conn-1",
+                workspace_trusted_shell=False,
+            )
+        )
+        assert block is not None
+        assert "Landlock" in block
+        assert "trusted agent shell" not in block
+
     def test_no_workspace_connection_returns_none(self):
         assert _build_workspace_delivery_block(_session()) is None
 

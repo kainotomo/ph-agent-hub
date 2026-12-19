@@ -9,6 +9,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.2] — 2026-12-18
+
+### Added
+
+- **GitHub delivery: verified commits, branch deletion, in-place edits, author
+  fidelity and CI feedback (Issue #770)** — five gaps that made the hub's
+  REST-based delivery path untrustworthy.  `commit_files` now **verifies what
+  GitHub stored**: the bytes it sent are hashed as a git blob
+  (`sha1("blob <len>\0" + data)`) and compared with the object id GitHub
+  returned; a mismatch re-reads the blob and, when the content really differs,
+  aborts with `error_kind="content_mismatch"` (with `expected_sha`,
+  `actual_sha`, `expected_bytes`, `actual_bytes`, `stage="blob"`,
+  `ref_updated=false`) before any tree, commit or ref write — a silently
+  corrupted deliverable is no longer possible.  Invalid base64 is refused
+  before the first request.  `files` entries accept a third form beside
+  `content`/`delete`: `{"path": ..., "edits": [{"old_string", "new_string",
+  "replace_all"}]}` patches an **existing** file without re-sending it — the
+  hub reads the blob from the branch (contents API, falling back to the blob
+  API above 1 MiB), applies the edits in order and commits the result, so
+  `CHANGELOG.md` and `docs/user-guide.md` can be edited through the hub at all.
+  An anchor that is missing is `edit_conflict`, one that occurs more than once
+  without `replace_all` is `edit_ambiguous`, a non-UTF-8 file is `edit_not_text`,
+  a file above 5 MiB is `edit_too_large`, a stale `expected_blob_sha` is
+  `blob_mismatch`, a missing path is `path_not_found`; every one of those is
+  resolved before a single blob is written, and an edit that leaves the file
+  byte-identical is reported `action: "unchanged"` (all-unchanged ⇒ no commit,
+  `committed: false`).  `commit_files` also takes `author_name`/`author_email`
+  and `committer_name`/`committer_email` (name and email must be passed
+  together; an explicit author is sent to the Git Data API instead of the
+  token identity).  New **`delete_branch(repo, branch, expected_sha="")`**
+  closes the post-merge step: it is idempotent (a missing branch answers
+  `deleted: false`, `already_gone: true`), refuses the repository's default
+  branch (`protected_ref`), honours an `expected_sha` pin (`head_mismatch`), and
+  travels in `get_repo_access.capabilities`.  New **`wait_for_workflow_run(repo,
+  run_id=0, branch="", timeout_seconds=60, poll_seconds=5)`** polls a workflow
+  run (capped at 60 s so it stays inside the tool timeout) and answers
+  `completed` (with up to five `failed_jobs` on failure), `in_progress` (call
+  again) or `not_found`; the delivery prompt block now tells the agent to check
+  CI after a merge or release and that `git push --force-with-lease` fails with
+  `stale info` when the remote branch was never fetched.  `add_issue_labels`
+  gains real add/remove/replace semantics (`labels` additive by default,
+  `replace=True` for a true `PUT`, `remove=[...]` with a tolerant
+  `removed_missing`), and its docstring no longer claims the additive `POST`
+  replaces the list.
+- **GitHub App installation tokens (Issue #770)** — new
+  `backend/src/services/github_app.py` mints an installation access token from a
+  GitHub App private key (RS256 JWT via `python-jose`, cached in Redis with an
+  in-memory fallback until shortly before expiry) and is configured on the
+  `github` Tool row (`github_app_id`, `github_app_installation_id`,
+  `github_app_private_key`, the key encrypted at rest).  Token resolution is
+  now asynchronous and ordered **user credential → GitHub App → tenant PAT**;
+  an App that is configured but fails is a hard structured error
+  (`github_app_credentials_invalid`, `github_app_not_installed`, `timeout`,
+  `network_unreachable`) instead of a silent fallback to the PAT the
+  organisation blocks.  `get_repo_access` reports `token.source: "app"`, a null
+  `scopes` and skips the classic-token scope warning for an App token.
+- **Trusted agent shell: a per-credential opt-in (Issue #770)** — the
+  per-connection escape hatch agreed after #770.  New
+  `workspace_connection_credentials.trusted_agent_shell` column (Boolean, default
+  0, migration `h3i4j5k6l7m8`) is owned by the key holder and flipped from
+  Account Settings (**Let the agent's shell use my SSH permissions**, default
+  off) through `PATCH /api/workspace/connections/{id}/credential/trusted-shell`
+  (audited as `workspace.credential_trusted_shell`; a connection card shows a
+  **Trusted shell** tag while it is on).  When it is on **and** the session is
+  at `full` access (never for `ask`/`workspace`/`read_only`, never in plan
+  mode) and the remote helper comes from release `4.7.2` or newer, the hub
+  launches the helper
+  with `--allow-network --allow-credentials`: the Landlock ruleset additionally
+  makes `~/.ssh` and `~/.config/gh` readable and `~/.ssh/known_hosts` writable
+  (`--allow-network` already existed but was never passed), so `git push`,
+  `git push origin --delete`, `--force-with-lease`, tags and `gh` work from the
+  agent's shell.  Nothing else under `$HOME` is opened.  A launch in trusted
+  mode writes one `workspace.trusted_shell_launch` audit row, the workspace
+  meta and approval/audit snapshots carry `trusted_shell`, and the
+  `## Remote Workspace Delivery` prompt block switches to a trusted variant.  A
+  stale helper degrades silently to the confined launch
+  (`trusted_shell: "unavailable"`).  The published helper reports its
+  release tag as its version, which is why the gate names `4.7.2`: the
+  helper parses flags with `flag.ContinueOnError` and exits non-zero on an
+  unknown one, and release `4.7.1` shipped helper artifacts built before
+  the flag existed.
+- **Run in terminal for fallback commands (Issue #770)** — a tool result that
+  carries `fallback_commands` now renders a **Run in terminal** button per
+  command in the process fold.  Clicking it focuses the session's open Terminal
+  tab and types the command into that shell (`TerminalSession.runCommand`,
+  `runInWorkspaceTerminal`), so the confined default's copy-paste step is one
+  click.  It never allocates a terminal or a rail store: with no Terminal tab
+  the buttons are disabled with an explanation, and nothing is offered for a
+  session without a workspace rail.
+
+## [4.7.1] — 2026-12-18
+
 ### Added
 
 - **Environment settings in `/admin/settings` (Issue #765)** — the settings that

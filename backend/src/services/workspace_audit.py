@@ -50,6 +50,9 @@ ACTION_HELPER_INSTALL_FAILED = "workspace.helper_install_failed"
 #: Issue #737 — interactive terminal lifecycle outcomes.
 ACTION_TERMINAL_OPEN = "workspace.terminal_open"
 ACTION_TERMINAL_CLOSE = "workspace.terminal_close"
+#: Issue #770 — one row when the agent shell was launched with the
+#: credential owner's trusted-shell opt-in in force.
+ACTION_TRUSTED_SHELL = "workspace.trusted_shell_launch"
 TARGET_TYPE = "workspace_connection"
 #: Issue #721 — the free-text failure detail an audit payload may carry.
 _ERROR_DETAIL_MAX_CHARS = 300
@@ -266,6 +269,39 @@ async def record_write(
         actor_user_id=approved_by_user_id or actor_user_id,
         tenant_id=tenant_id,
         action=ACTION_WRITE,
+        target_id=(connection or {}).get("id"),
+        payload=payload,
+    )
+
+
+async def record_trusted_shell(
+    *,
+    actor_user_id: str | None,
+    tenant_id: str | None,
+    session_id: str,
+    connection: dict[str, Any] | None,
+    access: str | None = None,
+) -> bool:
+    """Write the one ``workspace.trusted_shell_launch`` row (Issue #770).
+
+    The credential owner's opt-in put the agent's helper in trusted mode:
+    network egress allowed and ``~/.ssh`` / ``~/.config/gh`` readable.  The
+    row records that fact so the audit log can never be read as if the shell
+    had been confined.
+    """
+
+    payload: dict[str, Any] = {
+        "session_id": session_id,
+        "connection": _connection_snapshot(connection),
+        "access": access,
+        "trusted_shell": True,
+        "network_denied": False,
+        "recorded_at": _utcnow_iso(),
+    }
+    return await _write(
+        actor_user_id=actor_user_id,
+        tenant_id=tenant_id,
+        action=ACTION_TRUSTED_SHELL,
         target_id=(connection or {}).get("id"),
         payload=payload,
     )

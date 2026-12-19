@@ -835,6 +835,11 @@ def _context_for_audit(context: WorkspaceRunContext | None, connection: dict[str
     )
     if workspace_path:
         snapshot["workspace_path"] = workspace_path
+    # Issue #770 — trusted agent shell state, when the tool builder
+    # reported one, so an approval row can never look confined.
+    trusted = connection.get("trusted_shell")
+    if trusted:
+        snapshot["trusted_shell"] = trusted
     return snapshot
 
 

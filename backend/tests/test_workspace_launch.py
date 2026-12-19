@@ -31,6 +31,41 @@ def test_build_remote_command_adds_flags_only_when_set():
     assert "--workspace 'projects/my repo'" in command
 
 
+def test_build_remote_command_trusted_flags_only_when_set():
+    default = ws.build_remote_command(
+        "phub-remote", "/srv/root", "conn-1", "phub-remote/3", "key-1"
+    )
+    assert "--allow-network" not in default
+    assert "--allow-credentials" not in default
+
+    trusted = ws.build_remote_command(
+        "phub-remote",
+        "/srv/root",
+        "conn-1",
+        "phub-remote/3",
+        "key-1",
+        allow_network=True,
+        allow_credentials=True,
+    )
+    assert trusted.endswith(" --allow-network --allow-credentials")
+
+
+def test_helper_supports_trusted_shell_gate():
+    assert ws.helper_supports_trusted_shell("4.7.2") is True
+    assert ws.helper_supports_trusted_shell("4.7.3") is True
+    assert ws.helper_supports_trusted_shell("4.10.0") is True
+    # 4.7.1 published helper artifacts built before the flag existed, and
+    # the helper exits non-zero on an unknown flag: it must stay below
+    # the gate.
+    assert ws.helper_supports_trusted_shell("4.7.1") is False
+    assert ws.helper_supports_trusted_shell("4.7.0") is False
+    assert ws.helper_supports_trusted_shell("4.6.2") is False
+    assert ws.helper_supports_trusted_shell("0.5.0") is False
+    assert ws.helper_supports_trusted_shell("") is False
+    assert ws.helper_supports_trusted_shell(None) is False
+    assert ws.helper_supports_trusted_shell("not-a-version") is False
+
+
 def test_state_key_is_scoped_to_the_session():
     first = ws.state_key("conn-1", "user-1", "session-1")
     second = ws.state_key("conn-1", "user-1", "session-2")
@@ -108,7 +143,9 @@ def launch_env(monkeypatch):
     ws.clear_host_key_cache()
 
 
-async def _build_with_context(access, max_access="full"):
+async def _build_with_context(
+    access, max_access="full", trusted=False, helper_version="4.7.2"
+):
     connection = MagicMock()
     connection.id = "conn-1"
     connection.tenant_id = "tenant-1"
@@ -123,6 +160,7 @@ async def _build_with_context(access, max_access="full"):
     connection.review_mode = "destructive"
     connection.max_session_access = max_access
     connection.owner_user_id = "user-1"
+    connection.helper_version = helper_version
 
     tool = MagicMock()
     tool.id = "tool-1"
@@ -132,6 +170,7 @@ async def _build_with_context(access, max_access="full"):
     credential = MagicMock()
     credential.private_key = "PRIVATE KEY TEXT"
     credential.passphrase = None
+    credential.trusted_agent_shell = trusted
 
     db = MagicMock()
     db.get = AsyncMock(return_value=connection)
@@ -271,3 +310,69 @@ def test_workspace_tool_description_follows_the_launch_spec():
     # No pinned directory: nothing extra is said.
     empty = ws.workspace_tool_description("Box", "u", "h", root, None)
     assert empty == "Remote workspace Box (u@h:/srv/app)"
+
+
+# ---------------------------------------------------------------------------
+# Issue #770 — trusted agent shell launch
+# ---------------------------------------------------------------------------
+
+
+async def test_trusted_shell_is_off_by_default(launch_env):
+    remote, meta = await _build_with_context("full", trusted=False)
+    assert "--allow-network" not in remote
+    assert "--allow-credentials" not in remote
+    assert meta["trusted_shell"] == "off"
+
+
+async def test_trusted_shell_off_for_non_full_access(launch_env):
+    for access in ("ask", "workspace", "read_only"):
+        remote, meta = await _build_with_context(access, trusted=True)
+        assert "--allow-network" not in remote
+        assert "--allow-credentials" not in remote
+        assert meta["trusted_shell"] == "off"
+
+
+async def test_trusted_shell_on_for_full_access_opt_in(launch_env):
+    remote, meta = await _build_with_context("full", trusted=True)
+    assert remote.endswith(" --allow-network --allow-credentials")
+    assert meta["trusted_shell"] == "on"
+
+
+async def test_trusted_shell_degrades_with_a_stale_helper(launch_env):
+    # 4.7.1 is the helper the previous release published: pre-flags build
+    remote, meta = await _build_with_context(
+        "full", trusted=True, helper_version="4.7.1"
+    )
+    assert "--allow-network" not in remote
+    assert "--allow-credentials" not in remote
+    assert meta["trusted_shell"] == "unavailable"
+
+
+async def test_trusted_shell_audited_once_on_launch(launch_env, monkeypatch):
+    from src.services import workspace_audit
+
+    calls: list[dict] = []
+
+    async def _record(**kwargs):
+        calls.append(kwargs)
+        return True
+
+    monkeypatch.setattr(workspace_audit, "record_trusted_shell", _record)
+    await _build_with_context("full", trusted=True)
+    assert len(calls) == 1
+    assert calls[0]["access"] == "full"
+    assert calls[0]["session_id"] == "sess-1"
+
+
+async def test_trusted_shell_not_audited_when_off(launch_env, monkeypatch):
+    from src.services import workspace_audit
+
+    calls: list[dict] = []
+
+    async def _record(**kwargs):
+        calls.append(kwargs)
+        return True
+
+    monkeypatch.setattr(workspace_audit, "record_trusted_shell", _record)
+    await _build_with_context("full", trusted=False)
+    assert calls == []

@@ -129,6 +129,12 @@ class WorkspaceCredentialRequest(BaseModel):
     private_key: str | None = Field(default=None, max_length=32768)
     passphrase: str | None = Field(default=None, max_length=1024)
     generate: bool = False
+    # Issue #770 — the trusted agent shell opt-in (default off).
+    trusted_agent_shell: bool | None = None
+
+
+class WorkspaceTrustedShellRequest(BaseModel):
+    trusted_agent_shell: bool
 
 
 class WorkspaceTestRequest(BaseModel):
@@ -181,6 +187,8 @@ class WorkspaceConnectionResponse(BaseModel):
     can_manage: bool
     has_credential: bool
     credential_fingerprint: str | None = None
+    # Issue #770 — whether this caller's key opted in to the trusted shell.
+    credential_trusted_agent_shell: bool = False
     last_used_at: datetime | None = None
     last_error: str | None = None
     # Issue #697 — state of the auto-installed remote helper.
@@ -207,6 +215,8 @@ class WorkspaceCredentialResponse(BaseModel):
     fingerprint: str
     public_key: str
     has_passphrase: bool
+    # Issue #770 — trusted agent shell opt-in for this key.
+    trusted_agent_shell: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -249,6 +259,9 @@ def _connection_response(
         credential_fingerprint=(
             credential.public_key_fingerprint if credential is not None else None
         ),
+        credential_trusted_agent_shell=bool(
+            getattr(credential, "trusted_agent_shell", False)
+        ) if credential is not None else False,
         last_used_at=connection.last_used_at,
         last_error=connection.last_error,
         helper_version=connection.helper_version,
@@ -509,6 +522,9 @@ async def get_credential(
         fingerprint=credential.public_key_fingerprint,
         public_key=workspace_service.credential_public_key(credential),
         has_passphrase=credential.passphrase is not None,
+        trusted_agent_shell=bool(
+            getattr(credential, "trusted_agent_shell", False)
+        ),
         created_at=credential.created_at,
         updated_at=credential.updated_at,
     )
@@ -535,6 +551,7 @@ async def set_credential(
         private_key=body.private_key,
         passphrase=body.passphrase,
         generate=body.generate,
+        trusted_agent_shell=body.trusted_agent_shell,
     )
     await _audit(
         db,
@@ -556,8 +573,47 @@ async def set_credential(
         fingerprint=result["fingerprint"],
         public_key=result["public_key"],
         has_passphrase=result["has_passphrase"],
+        trusted_agent_shell=bool(result.get("trusted_agent_shell", False)),
         created_at=credential.created_at if credential else None,
         updated_at=credential.updated_at if credential else None,
+    )
+
+
+@router.patch(
+    "/connections/{connection_id}/credential/trusted-shell",
+    response_model=WorkspaceCredentialResponse,
+)
+async def set_trusted_shell(
+    connection_id: str,
+    body: WorkspaceTrustedShellRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserORM = Depends(get_current_user),
+):
+    """Turn the trusted agent shell on or off for the caller's own key."""
+
+    connection = await workspace_service.get_accessible_connection(
+        db, current_user, connection_id
+    )
+    credential = await workspace_service.set_trusted_agent_shell(
+        db, current_user, connection, body.trusted_agent_shell
+    )
+    await _audit(
+        db,
+        request,
+        current_user,
+        "workspace.credential_trusted_shell",
+        connection,
+        payload={"trusted_agent_shell": bool(body.trusted_agent_shell)},
+    )
+    return WorkspaceCredentialResponse(
+        key_type=credential.key_type,
+        fingerprint=credential.public_key_fingerprint,
+        public_key=workspace_service.credential_public_key(credential),
+        has_passphrase=credential.passphrase is not None,
+        trusted_agent_shell=bool(credential.trusted_agent_shell),
+        created_at=credential.created_at,
+        updated_at=credential.updated_at,
     )
 
 

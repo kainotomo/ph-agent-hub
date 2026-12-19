@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Goal-Based skill now runs as autopilot in every composer mode (Issue
+  #772)** — Issue #448 made a goal-based skill imply an autopilot run, but the
+  guard that implemented it required the request to *not* carry an explicit
+  `false`: `if skill_id and not body.plan and not (body.autopilot is False and
+  body.background is False)`.  `MessageCreate.autopilot` and `.background` are
+  plain `bool = False` and the client never sends `false`, so the condition was
+  always false in Chat mode.  The consequence: picking a goal-based skill and
+  sending a normal message ran **one ordinary turn** (no loop, no
+  `task_complete`), while the system prompt still injected "Work autonomously
+  toward this goal … call `task_complete(summary=...)`" — a tool that only
+  exists inside autopilot.  Now `chat.py` resolves the selected skill once,
+  **before** the run lease is taken, through `_resolve_goal_based_skill` (the
+  single reader of the row; a missing skill, a non-goal skill, a blank goal or
+  a failed lookup all return `None` and leave the send an ordinary turn), and
+  that one decision drives the lease kind (`autopilot`, so `run_kind`, the
+  durable run record and the admission line agree), the streaming handler
+  (`_handle_streaming_autopilot` with `goal_override`/`max_turns_override`) and
+  the non-streaming `run_autopilot` call.  `max_turns` is read from the skill's
+  `agent_config` only when it is a positive integer.  Plan mode still wins over
+  the skill (it stays a single read-only answer), and a temporary session keeps
+  its ordinary single turn instead of failing the send with a 422.  The goal
+  prompt's closing instruction now comes from `_goal_skill_tail(plan_mode=…,
+  autopilot=…)` using the new request-scoped `session_data["_goal_autopilot"]`
+  flag: `task_complete` is advertised **only** when an autopilot run is really
+  in flight.  Tests: new `backend/tests/test_goal_based_skill_autopilot.py`
+  (resolver unit tests plus API tests for a goal skill in Chat mode streaming
+  and non-streaming, a prompt-based skill left as a plain turn, plan mode and a
+  temporary session).
+
 ## [4.7.2] — 2026-12-18
 
 ### Added

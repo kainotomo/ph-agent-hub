@@ -2371,6 +2371,42 @@ async def send_message(
             # Clean up the stale Redis temp entry
             await delete_temp_session(session_id)
 
+    # ---- Goal-Based Skill implies autopilot (Issue #448, #772) -----------
+    # Resolved before the run lease is taken, so the lease is acquired as
+    # ``autopilot``, the streaming path starts the autopilot loop and the
+    # non-streaming path calls ``run_autopilot`` — all from one decision.
+    # Issue #772: the old guard required the request to *not* carry an
+    # explicit ``false``; both fields default to ``False`` and a client never
+    # sends ``false``, so a goal-based skill sent in Chat mode ran a single
+    # ordinary turn whose prompt still demanded ``task_complete``.
+    _goal_based = (
+        None
+        if body.plan
+        else await _resolve_goal_based_skill(db, data.get("selected_skill_id"))
+    )
+    if _goal_based is not None and data.get("is_temporary", False):
+        # Autopilot needs a permanent session, so a temporary one keeps its
+        # ordinary single turn instead of failing the send.
+        logger.warning(
+            "Goal-based skill '%s' ignored: temporary sessions cannot run "
+            "autopilot",
+            _goal_based.title,
+        )
+        _goal_based = None
+    if _goal_based is not None:
+        body.autopilot = True
+        logger.info(
+            "Goal-based skill '%s' auto-enabled autopilot",
+            _goal_based.title,
+        )
+    _goal_based_goal: str | None = _goal_based.goal if _goal_based else None
+    _goal_based_max_turns: int | None = (
+        _goal_based.max_turns if _goal_based else None
+    )
+    # Issue #772 — the goal prompt tail is chosen from this flag: only a run
+    # that really is an autopilot run is told to call ``task_complete``.
+    data["_goal_autopilot"] = _goal_based is not None
+
     run_kind = "autopilot" if (body.autopilot or body.background) else "chat"
     async with _session_run(session_id, current_user, kind=run_kind) as lease:
         # Issue #694 — a new message supersedes any command approval that was
@@ -2510,42 +2546,6 @@ async def send_message(
                     f"Maximum concurrent tasks is {max_concurrent}. "
                     "Please wait for one to complete or cancel it before starting another."
                 )
-
-        # ---- Goal-Based Skill implies autopilot (Issue #448, #772) -----------
-        # Resolved before the run lease is taken, so the lease is acquired as
-        # ``autopilot``, the streaming path starts the autopilot loop and the
-        # non-streaming path calls ``run_autopilot`` — all from one decision.
-        # Issue #772: the old guard required the request to *not* carry an
-        # explicit ``false``; both fields default to ``False`` and a client
-        # never sends ``false``, so a goal-based skill sent in Chat mode ran a
-        # single ordinary turn whose prompt still demanded ``task_complete``.
-        _goal_based = (
-            None
-            if body.plan
-            else await _resolve_goal_based_skill(db, data.get("selected_skill_id"))
-        )
-        if _goal_based is not None and data.get("is_temporary", False):
-            # Autopilot needs a permanent session, so a temporary one keeps its
-            # ordinary single turn instead of failing the send.
-            logger.warning(
-                "Goal-based skill '%s' ignored: temporary sessions cannot run "
-                "autopilot",
-                _goal_based.title,
-            )
-            _goal_based = None
-        if _goal_based is not None:
-            body.autopilot = True
-            logger.info(
-                "Goal-based skill '%s' auto-enabled autopilot",
-                _goal_based.title,
-            )
-        _goal_based_goal: str | None = _goal_based.goal if _goal_based else None
-        _goal_based_max_turns: int | None = (
-            _goal_based.max_turns if _goal_based else None
-        )
-        # Issue #772 — the goal prompt tail is chosen from this flag: only a
-        # run that really is an autopilot run is told to call ``task_complete``.
-        data["_goal_autopilot"] = _goal_based is not None
 
         # ---- Inject file content into user message --------------------------
         file_ids = body.file_ids or []

@@ -168,10 +168,13 @@ def build_remote_command(
 #: Issue #770 — first helper build that understands --allow-credentials.
 #: The published helper reports the *release tag* as its version (the
 #: Remote Helper Release workflow passes the tag through ldflags), so this
-#: names the first hub release whose helper knows the flags: 4.7.1.  An
-#: older helper (4.7.0 and before) would reject the unknown flag, which is
-#: why the launch degrades instead of passing it.
-TRUSTED_SHELL_MIN_HELPER_VERSION = "4.7.1"
+#: names the first hub release whose helper knows the flags: 4.7.2.
+#: Release 4.7.1 published helper artifacts built from that tag, i.e. the
+#: pre-#770 binary, and the helper parses flags with flag.ContinueOnError
+#: (a parse error exits non-zero): handing that build --allow-credentials
+#: would fail the launch outright.  4.7.0 and 4.7.1 are therefore both
+#: below the gate and get the confined launch instead.
+TRUSTED_SHELL_MIN_HELPER_VERSION = "4.7.2"
 
 
 def helper_supports_trusted_shell(version: str | None) -> bool:

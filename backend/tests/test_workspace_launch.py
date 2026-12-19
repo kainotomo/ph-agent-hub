@@ -51,10 +51,13 @@ def test_build_remote_command_trusted_flags_only_when_set():
 
 
 def test_helper_supports_trusted_shell_gate():
-    assert ws.helper_supports_trusted_shell("4.7.1") is True
     assert ws.helper_supports_trusted_shell("4.7.2") is True
+    assert ws.helper_supports_trusted_shell("4.7.3") is True
     assert ws.helper_supports_trusted_shell("4.10.0") is True
-    # a helper shipped with the previous release rejects the flags
+    # 4.7.1 published helper artifacts built before the flag existed, and
+    # the helper exits non-zero on an unknown flag: it must stay below
+    # the gate.
+    assert ws.helper_supports_trusted_shell("4.7.1") is False
     assert ws.helper_supports_trusted_shell("4.7.0") is False
     assert ws.helper_supports_trusted_shell("4.6.2") is False
     assert ws.helper_supports_trusted_shell("0.5.0") is False
@@ -141,7 +144,7 @@ def launch_env(monkeypatch):
 
 
 async def _build_with_context(
-    access, max_access="full", trusted=False, helper_version="4.7.1"
+    access, max_access="full", trusted=False, helper_version="4.7.2"
 ):
     connection = MagicMock()
     connection.id = "conn-1"
@@ -336,8 +339,9 @@ async def test_trusted_shell_on_for_full_access_opt_in(launch_env):
 
 
 async def test_trusted_shell_degrades_with_a_stale_helper(launch_env):
+    # 4.7.1 is the helper the previous release published: pre-flags build
     remote, meta = await _build_with_context(
-        "full", trusted=True, helper_version="4.7.0"
+        "full", trusted=True, helper_version="4.7.1"
     )
     assert "--allow-network" not in remote
     assert "--allow-credentials" not in remote

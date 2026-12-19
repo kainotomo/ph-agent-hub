@@ -119,9 +119,11 @@ person whose SSH key it is:
   `ask`, `workspace` or `read_only`, and never in plan mode (which
   launches the helper read-only).  The connection's
   `max_session_access` ceiling still clamps the session first.
-- It takes effect only with a remote helper **shipped by release 4.7.1
+- It takes effect only with a remote helper **shipped by release 4.7.2
   or newer**.  The published helper reports its release tag as its
-  version, so `4.7.0` and earlier reject the new flags.
+  version; release `4.7.1` published artifacts built before the flags
+  existed, and the helper exits non-zero on an unknown flag, so `4.7.1`
+  and earlier must not receive them.
   An older helper is launched confined and the meta records
   `trusted_shell: "unavailable"`; the turn never fails because of it.
 
@@ -394,7 +396,7 @@ The end-user version of this table lives in
 | Commit / branch inside the workspace | `git` via `exec` — local commits and branches work; nothing can be pushed from the shell because it has neither network nor credentials |
 | Preserve exact local commit history, signatures or authors | the returned `fallback_commands` (`git push`, `gh pr create`, `gh pr merge`, `git tag`/`git push`, `gh release create`) run outside the agent; `commit_files` cannot reproduce them |
 | Publish to a registry, cloud CLI calls | **not supported** in a confined workspace (no network, no credentials); do it outside the agent until option A exists |
-| `git push`, `--force-with-lease`, `gh` from the agent shell | only in the **trusted agent shell** (§4A): the credential owner's opt-in plus a `full`-access session and a helper from release 4.7.1 or newer |
+| `git push`, `--force-with-lease`, `gh` from the agent shell | only in the **trusted agent shell** (§4A): the credential owner's opt-in plus a `full`-access session and a helper from release 4.7.2 or newer |
 
 ## 9. What stays true
 
@@ -447,8 +449,8 @@ The end-user version of this table lives in
   hard error).
 - `backend/tests/test_workspace_launch.py` — trusted-shell launch flags
   (`--allow-network --allow-credentials` only for an opted-in credential, a
-  `full`-access session and a helper from 4.7.1), the stale-helper
-  degradation (`4.7.0` refuses the flags and launches confined),
+  `full`-access session and a helper from 4.7.2), the stale-helper
+  degradation (`4.7.0`/`4.7.1` reject the flags and launch confined),
   the meta state and the one audit row per trusted launch.
 - `backend/tests/test_workspace_api.py` — the trusted-shell route: default
   off, persistence, the `workspace.credential_trusted_shell` audit rows, the

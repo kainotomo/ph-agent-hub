@@ -9,29 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.7.1] — 2026-12-18
+## [4.7.2] — 2026-12-18
 
 ### Added
-
-- **Environment settings in `/admin/settings` (Issue #765)** — the settings that
-  used to be reachable only by editing `.env` are now documented and, where it
-  is safe, editable from the admin UI.  `backend/src/core/settings_registry.py`
-  is the single source of truth for all **155** `Settings` fields: **111** are
-  editable in a new **Environment Settings** section (grouped by category and
-  rendered from `GET /api/admin/settings/schema`, so the UI is data-driven and
-  a new setting needs no front-end change) and **44** stay environment-only with
-  a written reason.  A value is resolved **environment first, database second,
-  registry default last**: a key supplied by the environment is shown read-only
-  with a *set by environment* tag and the API refuses to overwrite it.  Saved
-  values are written to `app_settings`, validated (type, bounds, slowapi rate
-  limit syntax), applied to the running process immediately, re-read by every
-  replica within 30 s (`services/settings_runtime.py`) and audited as
-  `settings.updated`.  Sixteen keys captured at import or loop start carry a
-  **restart required** badge.  `docs/configuration.md` and the generated tail of
-  `infrastructure/env.example` are rendered from the same registry by
-  `backend/scripts/generate_config_docs.py`, and
-  `tests/test_settings_registry.py` fails the build when a `Settings` field is
-  unclassified, a documented default drifts, or either generated file is stale.
 
 - **GitHub delivery: verified commits, branch deletion, in-place edits, author
   fidelity and CI feedback (Issue #770)** — five gaps that made the hub's
@@ -94,7 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (audited as `workspace.credential_trusted_shell`; a connection card shows a
   **Trusted shell** tag while it is on).  When it is on **and** the session is
   at `full` access (never for `ask`/`workspace`/`read_only`, never in plan
-  mode) and the remote helper comes from release `4.7.1` or newer, the hub
+  mode) and the remote helper comes from release `4.7.2` or newer, the hub
   launches the helper
   with `--allow-network --allow-credentials`: the Landlock ruleset additionally
   makes `~/.ssh` and `~/.config/gh` readable and `~/.ssh/known_hosts` writable
@@ -106,8 +86,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `## Remote Workspace Delivery` prompt block switches to a trusted variant.  A
   stale helper degrades silently to the confined launch
   (`trusted_shell: "unavailable"`).  The published helper reports its
-  release tag as its version, which is why the gate names `4.7.1`: a
-  helper shipped with 4.7.0 would reject the unknown flag.
+  release tag as its version, which is why the gate names `4.7.2`: the
+  helper parses flags with `flag.ContinueOnError` and exits non-zero on an
+  unknown one, and release `4.7.1` shipped helper artifacts built before
+  the flag existed.
 - **Run in terminal for fallback commands (Issue #770)** — a tool result that
   carries `fallback_commands` now renders a **Run in terminal** button per
   command in the process fold.  Clicking it focuses the session's open Terminal
@@ -116,6 +98,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   click.  It never allocates a terminal or a rail store: with no Terminal tab
   the buttons are disabled with an explanation, and nothing is offered for a
   session without a workspace rail.
+
+## [4.7.1] — 2026-12-18
+
+### Added
+
+- **Environment settings in `/admin/settings` (Issue #765)** — the settings that
+  used to be reachable only by editing `.env` are now documented and, where it
+  is safe, editable from the admin UI.  `backend/src/core/settings_registry.py`
+  is the single source of truth for all **155** `Settings` fields: **111** are
+  editable in a new **Environment Settings** section (grouped by category and
+  rendered from `GET /api/admin/settings/schema`, so the UI is data-driven and
+  a new setting needs no front-end change) and **44** stay environment-only with
+  a written reason.  A value is resolved **environment first, database second,
+  registry default last**: a key supplied by the environment is shown read-only
+  with a *set by environment* tag and the API refuses to overwrite it.  Saved
+  values are written to `app_settings`, validated (type, bounds, slowapi rate
+  limit syntax), applied to the running process immediately, re-read by every
+  replica within 30 s (`services/settings_runtime.py`) and audited as
+  `settings.updated`.  Sixteen keys captured at import or loop start carry a
+  **restart required** badge.  `docs/configuration.md` and the generated tail of
+  `infrastructure/env.example` are rendered from the same registry by
+  `backend/scripts/generate_config_docs.py`, and
+  `tests/test_settings_registry.py` fails the build when a `Settings` field is
+  unclassified, a documented default drifts, or either generated file is stale.
 
 ## [4.7.0] — 2026-12-18
 

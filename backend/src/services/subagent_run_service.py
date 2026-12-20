@@ -28,6 +28,18 @@ STATUS_FAILED = "failed"
 STATUS_CANCELLED = "cancelled"
 STATUS_INTERRUPTED = "interrupted"
 
+#: Issue #777 — statuses a child never reports from again.  A control tool must
+#: not rewrite one of these (the recorded outcome of a finished run is final).
+TERMINAL_STATUSES = frozenset(
+    {STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED, STATUS_INTERRUPTED}
+)
+
+
+def is_terminal(status: Any) -> bool:
+    """Return whether *status* is a terminal child-run status (Issue #777)."""
+
+    return str(status or "").strip().lower() in TERMINAL_STATUSES
+
 #: Cap on the transcript entries kept per child (the newest survive).
 TRANSCRIPT_MAX_ENTRIES = 60
 #: Cap on the text of one transcript entry.

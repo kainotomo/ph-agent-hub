@@ -76,6 +76,18 @@ The gate resolves a child's gated call in one of three ways:
 - **No grant** (`off`) — the child gets read-only workspace tools; a gated
   call is refused with `approval_unavailable` and audited.
 
+**Named refusals reach the model (Issue #779).** The helper answers a refusal as an
+MCP `isError` result carrying `{"error": {"code", "message"}}`; MAF converts that
+into a `ToolExecutionException` and would render it as the opaque
+`Error: Function failed.`.  `workspace_gate.install_workspace_gate` therefore also
+installs an error surface (`install_error_surface`) around **every** model-visible
+workspace tool, gated or not, which converts that exception back into the gate's own
+grammar: `Error: <code> - <sentence>` plus a `. <hint>` sentence for codes in
+`WORKSPACE_ERROR_HINTS` (`not_a_directory`, `path_not_found`, `stale_patch`, …).  An
+unparsable payload is named `tool_error`, and a `UserInputRequiredException` or
+`CancelledError` still propagates.  `prepare_resume` uses the same text for a
+non-`approval_required` helper failure.
+
 No `chat_approval_required` SSE event is emitted for child actions; they
 appear in the child's nested timeline and the workspace audit log. The
 helper's confinement, root checks, `expected_sha256` CAS and single-use token

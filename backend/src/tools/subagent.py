@@ -24,6 +24,11 @@
 # the opening line of its instructions — plus one usage sentence, because
 # that description is the only thing the parent model ever sees about the
 # persona it is offered.
+# Issue #778.  A delegated child gets the parent session's *unattended*
+# workspace authority (``workspace_gate.unattended_grant``) and nothing more:
+# the session level is the ceiling and an explicit persona grant can only
+# narrow it.  At ``ask`` that means no standing grant at all, whatever the
+# persona says — the session pauses for a human and the child cannot.
 # Issue #757.  Nesting is no longer hard-capped at one level: a child below
 # the depth ceiling keeps the sibling delegate tools (never its own persona
 # or an ancestor, and never past the tree's ``max_depth``), and every child

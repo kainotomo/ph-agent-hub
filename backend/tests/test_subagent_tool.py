@@ -352,6 +352,22 @@ async def test_delegate_persona_write_grant_still_withholds_shell(monkeypatch):
     assert captured["approval_withheld"] == ["workspace_exec"]
 
 
+async def test_delegate_explicit_full_grant_is_clamped_in_ask_session(monkeypatch):
+    """Issue #778 — an ``ask`` session pauses for a human, so it may execute
+    nothing unattended; a persona's explicit ``full`` grant can only narrow
+    that, never exceed it.  The child is read-only and told which tools were
+    withheld."""
+    captured = await _delegate_capture(
+        monkeypatch, access="ask", persona_grant="full"
+    )
+    assert captured["grant"] == "off"
+    assert [t.name for t in captured["child_pool"]] == ["workspace_read_file"]
+    assert captured["approval_withheld"] == [
+        "workspace_write_file",
+        "workspace_exec",
+    ]
+
+
 async def test_delegate_persona_off_is_not_widened_by_a_full_session(monkeypatch):
     """An explicit ``off`` is the operator's restriction and stays read-only."""
     captured = await _delegate_capture(

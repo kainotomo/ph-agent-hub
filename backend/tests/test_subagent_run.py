@@ -529,9 +529,12 @@ async def test_child_runs_in_non_pausable_context_with_grant(child_env):
         tenant_id="tenant-1",
         is_temporary=False,
         user_message="do the task",
+        # Issue #778 — a child inherits the session's *unattended* authority,
+        # which is `full` at workspace/full access and `off` at ask.
+        access="full",
     )
     try:
-        text, _ = await _run(bus, stream, grant="full")
+        text, _ = await _run(bus, stream, grant="inherit")
         parent = workspace_gate.current_context()
     finally:
         workspace_gate.reset_run_context(parent_token)

@@ -40,7 +40,9 @@ async def execute_scheduled_task(task: ScheduledTask) -> None:
     tenant_id = task.tenant_id
 
     session_id: str | None = None
-    status = ScheduledTask.STATE_FAILED
+    # Run result, not a lifecycle state: the model only defines
+    # STATE_ACTIVE/STATE_PAUSED/STATE_DELETED (Closes #782).
+    status = "FAILED"
     error_msg: str | None = None
 
     try:

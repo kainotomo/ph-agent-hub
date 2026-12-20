@@ -36,6 +36,31 @@ function messageFromJson(body: unknown): string | null {
 }
 
 /**
+ * Return the server's own error sentence for a failed response, or `null`.
+ *
+ * Issue #788 — the chat stream start used to print only the HTTP status, so a
+ * 422 from the attachment guard reached the user as "HTTP 422".  This reads the
+ * JSON body (`detail`/`message`/`error`) and returns it so callers can prefer
+ * it while keeping their own generic fallback.  The response body is consumed;
+ * pass a clone when the body is still needed.
+ */
+export async function serverErrorMessage(response: Response): Promise<string | null> {
+  let raw = "";
+  try {
+    raw = await response.text();
+  } catch {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return messageFromJson(JSON.parse(trimmed));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Build a readable message for a failed HTTP response.
  *
  * JSON bodies yield their `detail`/`message`/`error` field; otherwise the

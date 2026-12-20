@@ -1610,6 +1610,11 @@ class TestSendMessage:
         )
         # DeepSeek + image should be rejected with 422
         assert resp.status_code == 422, resp.text
+        # Issue #788 — the user is shown this sentence, so it must say what
+        # they can do, and the code lets a client react without parsing prose.
+        body = resp.json()
+        assert "cannot accept an image attachment" in body["detail"]
+        assert body["code"] == "image_attachment_unsupported"
 
     @patch("src.api.chat.run_agent")
     async def test_send_message_cross_tenant_forbidden(

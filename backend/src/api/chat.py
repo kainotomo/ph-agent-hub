@@ -1121,9 +1121,13 @@ async def _inject_file_content(
         is_image = upload.content_type in IMAGE_TYPES
 
         if is_image and provider == "deepseek":
+            # Issue #788 — the chat UI now shows this `detail` verbatim, so it
+            # says what the user can do; `code` lets a client react without
+            # parsing prose.
             raise ValidationError(
-                "This model does not support image attachments. "
-                "Please use an OpenAI or Anthropic model for images."
+                "This model cannot accept an image attachment. Remove the "
+                "image, or attach a PDF or text file instead.",
+                extra={"code": "image_attachment_unsupported"},
             )
 
         valid_ids.append(upload.id)

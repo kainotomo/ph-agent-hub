@@ -569,6 +569,55 @@ describe("useStream", () => {
     expect(onError).not.toHaveBeenCalled();
   });
 
+  // ── Rejected start (Issue #788) ───────────────────────────────────────
+
+  it("surfaces the server detail when the turn cannot start", async () => {
+    const detail =
+      "This model cannot accept an image attachment. Remove the image, or attach a PDF or text file instead.";
+    mockFetch.mockResolvedValue(
+      new Response(
+        JSON.stringify({ detail, code: "image_attachment_unsupported" }),
+        {
+          status: 422,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+    );
+
+    mockFetchEventSource.mockImplementation(
+      async (_url: string, config: any) => {
+        const response = await config.fetch(
+          "/api/chat/session/session-1/message",
+          {},
+        );
+        expect(response.status).toBe(422);
+        await config.onopen(response);
+        // The real library rejects the outer promise after onopen returns;
+        // useStream's catch only runs cleanup.
+        throw Object.assign(new Error("Request failed with status 422"), {
+          status: 422,
+        });
+      },
+    );
+
+    const onError = vi.fn();
+    const { result } = renderHook(() => useStream());
+
+    await act(async () => {
+      await result.current.startStream(
+        "session-1",
+        "What is this?",
+        [],
+        undefined,
+        {},
+        { onError },
+      );
+    });
+
+    expect(onError).toHaveBeenCalledWith(detail, "");
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
   // ── Cleanup on unmount ────────────────────────────────────────────────
 
   it("aborts the stream controller on unmount when stream is active", async () => {

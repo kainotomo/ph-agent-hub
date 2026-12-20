@@ -9,6 +9,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.4] — 2026-12-20
+
+### Fixed
+
+- **A delegated child now runs with the parent session's unattended workspace
+  authority (Issue #778)** — the delegated child was *more privileged* than its
+  parent: a non-pausable (Goal/autopilot or workflow) root turn at
+  `workspace`/`full` access was refused `approval_unavailable` while its child
+  auto-approved the same destructive command, because the child carried a grant
+  and the root's `session_access` auto-approve was additionally gated on
+  `pauses_allowed`.  One authority table now decides both sides:
+  `workspace_gate.unattended_grant(access)` (`read_only`/`ask` → `off`,
+  `workspace`/`full` → `full`), with `grant_rank`/`narrower_grant`.
+  `resolve_child_grant` returns `narrower(unattended_grant(access), persona)`,
+  so the session level is the ceiling and an explicit persona `workspace_grant`
+  can only narrow it — at `ask` it delegates no standing grant at all.  The
+  `session_access` auto-approve in `_invoke` no longer requires
+  `pauses_allowed`, so a `workspace`/`full` session resolves approvals the same
+  way in chat, autopilot and workflow runs; an `ask` session still pauses for a
+  human when it can and is refused when it cannot (and its child is refused
+  too).  Tests: new `backend/tests/test_workspace_parity.py`.  Docs:
+  `admin-guide.md`, `remote-workspaces.md`, `remote-workspaces-gate.md`.
+- **Workspace refusals reach the model as named errors, never `Function
+  failed.` (Issue #779)** — the helper answers a refusal as an MCP `isError`
+  result, MAF raised it as a `ToolExecutionException` and rendered it as the
+  opaque `Error: Function failed.`, so a small local child retried the same
+  step until its step cap.  `workspace_gate.install_workspace_gate` now also
+  installs `install_error_surface` over every model-visible workspace tool
+  (gated or not), converting a `ToolExecutionException` into the gate's own
+  grammar `Error: <code> - <message>[. <hint>]` via the new
+  `helper_error_text(exc)` and `WORKSPACE_ERROR_HINTS`; an unparsable payload
+  is still named (`tool_error`), and `UserInputRequiredException` /
+  `CancelledError` still propagate.  `prepare_resume` uses the same text.
+- **`workspace_search` on a file path answers `not_a_directory` (Issue #780)**
+  — `search` walked the path with `Walk`, which opens it `O_DIRECTORY`, so a
+  file path failed with the generic `path_not_allowed`.  The helper now stats
+  the path first and refuses a non-directory with the new additive code
+  `not_a_directory`; a missing path keeps `path_not_found`.  Tests:
+  `remote/internal/tools/search_test.go`.
+- **`interrupt_subagent` cannot rewrite a terminal child and the cancel flag is
+  consumed (Issue #777)** — `_interrupt_subagent` set the row's status to
+  `interrupted` unconditionally and wrote a `subagent:cancel:<child_id>` flag a
+  finished child would never read, so an `interrupt_subagent` on a completed
+  child destroyed its recorded outcome and broke the next `send_to_subagent`.
+  A terminal child is now refused with `child_not_running` (an already
+  `interrupted` child answers `interrupted` idempotently), the flag is written
+  before the row commits, and `_run_child` consumes the flag
+  (`core.redis.consume_subagent_cancel`) and clears it on every terminal path
+  in its `finally` block.  New `subagent_run_service.TERMINAL_STATUSES` /
+  `is_terminal`.
+
 ## [4.7.3] — 2026-12-19
 
 ### Fixed

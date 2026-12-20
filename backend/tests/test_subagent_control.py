@@ -334,16 +334,16 @@ async def test_send_to_subagent_refuses_a_child_from_an_external_provider(monkey
 
 
 async def test_interrupt_subagent_sets_the_per_child_flag(monkeypatch):
-    _patch_control_env(monkeypatch, row=_run_row(), tool_row=_persona_row())
+    """Issue #777 — the flag is set first, then the row records the interrupt."""
+    row = _run_row(status=run_svc.STATUS_RUNNING)
+    _patch_control_env(monkeypatch, row=row, tool_row=_persona_row())
     flags: list = []
+    order: list = []
 
     async def _set(child_id):
         flags.append(child_id)
+        order.append(("flag", row.status))
 
-    monkeypatch.setattr(
-        "src.core.redis.set_subagent_cancel", _set, raising=False
-    )
-    # the tool imports it inside the function, so patch the module attribute
     import src.core.redis as redis_mod
 
     monkeypatch.setattr(redis_mod, "set_subagent_cancel", _set)
@@ -352,6 +352,55 @@ async def test_interrupt_subagent_sets_the_per_child_flag(monkeypatch):
     payload = json.loads(await tools[1].func(_ctx(), child_id="child-1"))
     assert payload["status"] == "interrupted"
     assert flags == ["child-1"]
+    assert row.status == run_svc.STATUS_INTERRUPTED
+    # The flag was stored while the row still said `running`, so a Redis
+    # failure can never leave a row claiming an interrupt the child never saw.
+    assert order == [("flag", run_svc.STATUS_RUNNING)]
+
+
+async def test_interrupt_subagent_refuses_a_finished_child(monkeypatch):
+    """Issue #777 — a terminal child keeps its recorded outcome."""
+    for status in (
+        run_svc.STATUS_COMPLETED,
+        run_svc.STATUS_FAILED,
+        run_svc.STATUS_CANCELLED,
+    ):
+        row = _run_row(status=status)
+        _patch_control_env(monkeypatch, row=row, tool_row=_persona_row())
+        flags: list = []
+
+        async def _set(child_id):
+            flags.append(child_id)
+
+        import src.core.redis as redis_mod
+
+        monkeypatch.setattr(redis_mod, "set_subagent_cancel", _set)
+
+        tools = _control_tools()
+        payload = json.loads(await tools[1].func(_ctx(), child_id="child-1"))
+        assert payload["reason"] == "child_not_running", (status, payload)
+        assert row.status == status
+        assert flags == []
+
+
+async def test_interrupt_subagent_is_idempotent_on_an_interrupted_child(monkeypatch):
+    """Issue #777 — a second interrupt on the same child rewrites nothing."""
+    row = _run_row(status=run_svc.STATUS_INTERRUPTED)
+    _patch_control_env(monkeypatch, row=row, tool_row=_persona_row())
+    flags: list = []
+
+    async def _set(child_id):
+        flags.append(child_id)
+
+    import src.core.redis as redis_mod
+
+    monkeypatch.setattr(redis_mod, "set_subagent_cancel", _set)
+
+    tools = _control_tools()
+    payload = json.loads(await tools[1].func(_ctx(), child_id="child-1"))
+    assert payload["status"] == "interrupted"
+    assert row.status == run_svc.STATUS_INTERRUPTED
+    assert flags == []
 
 
 async def test_interrupt_subagent_refuses_an_unknown_child(monkeypatch):
@@ -387,6 +436,45 @@ async def test_subagent_cancel_flag_helpers_round_trip(monkeypatch):
     assert await check_subagent_cancel("child-9") is True
     await clear_subagent_cancel("child-9")
     assert await check_subagent_cancel("child-9") is False
+
+
+async def test_consume_subagent_cancel_is_single_use(monkeypatch):
+    """Issue #777 — observing the flag consumes it, so a later continuation
+    starts with a clean slate."""
+    import src.core.redis as redis_mod
+    from src.core.redis import consume_subagent_cancel
+
+    store: dict = {}
+
+    class _FakeRedis:
+        async def setex(self, key, ttl, value):
+            store[key] = (ttl, value)
+
+        async def exists(self, key):
+            return 1 if key in store else 0
+
+        async def delete(self, key):
+            store.pop(key, None)
+
+    async def _get_redis():
+        return _FakeRedis()
+
+    monkeypatch.setattr(redis_mod, "get_redis", _get_redis)
+
+    assert await consume_subagent_cancel("child-9") is False
+    await set_subagent_cancel("child-9")
+    assert await consume_subagent_cancel("child-9") is True
+    assert await check_subagent_cancel("child-9") is False
+
+
+def test_is_terminal_status_table():
+    """Issue #777 — the statuses a control tool must never rewrite."""
+    assert run_svc.is_terminal(run_svc.STATUS_COMPLETED) is True
+    assert run_svc.is_terminal(run_svc.STATUS_FAILED) is True
+    assert run_svc.is_terminal(run_svc.STATUS_CANCELLED) is True
+    assert run_svc.is_terminal(run_svc.STATUS_INTERRUPTED) is True
+    assert run_svc.is_terminal(run_svc.STATUS_RUNNING) is False
+    assert run_svc.is_terminal(None) is False
 
 
 # ---------------------------------------------------------------------------

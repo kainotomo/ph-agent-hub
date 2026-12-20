@@ -580,3 +580,122 @@ async def test_capability_block_for_read_only_child(child_env):
     assert "read-only access to the remote workspace" in instructions
     assert "workspace_write_file" in instructions
     assert "EXPECTED_SHA256" in instructions
+
+
+# ---------------------------------------------------------------------------
+# Issue #777 — the per-child interrupt flag is consumed, on every exit path
+# ---------------------------------------------------------------------------
+
+
+class _FakeCancelRedis:
+    """In-memory stand-in for the Redis cancel-flag helpers."""
+
+    def __init__(self) -> None:
+        self.store: dict = {}
+
+    async def setex(self, key, ttl, value):
+        self.store[key] = (ttl, value)
+
+    async def exists(self, key):
+        return 1 if key in self.store else 0
+
+    async def delete(self, key):
+        self.store.pop(key, None)
+
+
+def _cancel_redis(monkeypatch):
+    import src.core.redis as redis_mod
+
+    fake = _FakeCancelRedis()
+
+    async def _get_redis():
+        return fake
+
+    monkeypatch.setattr(redis_mod, "get_redis", _get_redis)
+    return fake
+
+
+def _child_record(child_id="child-int"):
+    from src.agents.child_run import ChildRun
+
+    return ChildRun(
+        child_id=child_id,
+        parent_call_id="call-parent",
+        parent_child_id=None,
+        depth=1,
+        ancestry=("row-1",),
+        persona_tool_id="row-1",
+        persona_name="Researcher",
+    )
+
+
+async def test_interrupted_child_consumes_the_flag(child_env, monkeypatch):
+    """Observing the interrupt also removes the flag (Issue #777)."""
+    from src.core.redis import check_subagent_cancel, set_subagent_cancel
+
+    _cancel_redis(monkeypatch)
+    await set_subagent_cancel("child-int")
+    bus = SubagentBus("sess-1")
+    stream = _FakeStream(
+        [_update(_text("partial"))],
+        SimpleNamespace(text="done", usage_details=None),
+    )
+
+    text, _ = await _run(bus, stream, child=_child_record())
+
+    assert json.loads(text)["reason"] == "interrupted"
+    assert await check_subagent_cancel("child-int") is False
+
+
+async def test_continued_child_runs_after_a_genuine_interrupt(
+    child_env, monkeypatch
+):
+    """Issue #777 — ``send_to_subagent`` after an interrupt no longer dies on
+    its first step, because the flag was consumed by the run it stopped."""
+    from src.core.redis import set_subagent_cancel
+
+    _cancel_redis(monkeypatch)
+    await set_subagent_cancel("child-int")
+    first_bus = SubagentBus("sess-1")
+    first_stream = _FakeStream(
+        [_update(_text("partial"))],
+        SimpleNamespace(text="partial", usage_details=None),
+    )
+    first_text, _ = await _run(first_bus, first_stream, child=_child_record())
+    assert json.loads(first_text)["reason"] == "interrupted"
+
+    second_bus = SubagentBus("sess-1")
+    second_stream = _FakeStream(
+        [_update(_text("done"))],
+        SimpleNamespace(text="done", usage_details=None),
+    )
+    text, _ = await _run(second_bus, second_stream, child=_child_record())
+
+    assert text == "done"
+
+
+async def test_success_exit_clears_a_leftover_flag(child_env, monkeypatch):
+    """The ``finally`` clear is the backstop for any terminal path (Issue #777)."""
+    from src.core.redis import check_subagent_cancel, set_subagent_cancel
+
+    _cancel_redis(monkeypatch)
+    await set_subagent_cancel("child-int")
+    monkeypatch.setattr(
+        "src.core.redis.consume_subagent_cancel",
+        _never_interrupted,
+        raising=False,
+    )
+    bus = SubagentBus("sess-1")
+    stream = _FakeStream(
+        [_update(_text("done"))],
+        SimpleNamespace(text="done", usage_details=None),
+    )
+
+    text, _ = await _run(bus, stream, child=_child_record())
+
+    assert text == "done"
+    assert await check_subagent_cancel("child-int") is False
+
+
+async def _never_interrupted(child_id: str) -> bool:
+    return False

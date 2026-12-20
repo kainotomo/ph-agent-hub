@@ -272,6 +272,7 @@ The PWA install targets the **Chat Area** as the primary experience. The admin a
 - **Browser notifications** (Issue #619) are client-side only: a tab that stays open shows an OS notification when a run finishes while the page is hidden, unfocused, or showing a different session. Runs this tab starts are registered with the status store immediately, so a run that begins and ends between two polls is still reported; the hidden cadence drops from 15 s to 5 s while such a run is active. There is no Web Push subscription, so a closed tab receives nothing at that moment; the backend records qualifying finishes for the bell instead (`services/run_notifications.py`). Permission is requested only from the `/settings` switch, and `public/sw-notifications.js` (Workbox `importScripts`) handles notification clicks.
 - The tab title shows an unread count while completions are unread — the permission-free fallback when notifications are denied or unsupported.
 - In-app notifications (bell icon, count badge, dropdown panel) are supported for all users via the `/api/notifications` endpoints (see [backend-architecture.md](backend-architecture.md) §3.21)
+- **Mobile composer (Issue #784)** — on a phone (`!screens.md`) the composer is two lines: a tools row with the Chat/Plan/Goal `Segmented` control, the optional Goal **BG** button and the attach button, then the message row with the text area and an icon-only send/stop button (`aria-label` keeps the accessible name). The desktop layout is unchanged.
 
 ---
 

@@ -991,8 +991,10 @@ Click **Cancel** on any running background task. The agent stops at the next saf
 
 ## 13. Composer Modes: Chat, Plan and Goal
 
-The composer has a three-way mode control — beside the message field, in the input area — that
-decides what the next message does.  The three modes are mutually exclusive.
+The composer has a three-way mode control in the input area that decides what the next message
+does.  On a desktop it sits beside the message field; on a phone the input area is two lines —
+the mode control and the attach button above, the message field with the send button below —
+so the message keeps the full width.  The three modes are mutually exclusive.
 
 | Mode | What a message does |
 | --- | --- |

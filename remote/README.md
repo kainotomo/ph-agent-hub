@@ -116,7 +116,7 @@ Paths in file/search/git tools are **relative to the root**. Absolute paths and
 | `edit_file` | Unique literal replacement; requires `expected_sha256` |
 | `delete_file` | Atomic delete; requires `expected_sha256` |
 | `apply_plan` | Internal: apply one reviewed plan after approval (hidden from the model) |
-| `search` | RE2 line search under a relative directory, bounded results |
+| `search` | RE2 line search under a relative directory, bounded results; a file path is refused with `not_a_directory` (Issue #780) |
 | `git_status` | `git status --porcelain=v1` in the root (read-only) |
 | `git_diff` | `git diff` (or `--cached`) in the root (read-only) |
 | `run_start` | Background command; returns `handle`, `pid`, `pgid` |

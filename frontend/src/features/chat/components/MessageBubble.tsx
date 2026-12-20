@@ -137,13 +137,15 @@ function MessageBubbleInner({
 
   // For user messages, derive textItems from content directly.
   // For assistant messages, use text steps from the process.
-  const textItems = isUser
+  // Issue #785 — a system message is the conversation summary; its text
+  // lives directly on the message, exactly like a user message.
+  const textItems = isUser || isSystem
     ? (message.content || []).filter((c: any) => c.type === "text").map((c: any) => ({ text: c.text }))
     : (turn ? turn.process.filter((s) => s.kind === "text").map((s) => ({ text: s.text })) : []);
   const rawText = textUtilsToString(textItems);
   const previewText = truncateMessagePreview(rawText);
   const isLatestVisibleMessage = isUser ? isLatestUserMessage : !isSystem && isLatestAssistantMessage;
-  const shouldCollapseText = !isSystem && !isLatestVisibleMessage && rawText.length > 0 && (rawText.length > 700 || rawText.split(/\r?\n/).length > 8);
+  const shouldCollapseText = !isLatestVisibleMessage && rawText.length > 0 && (rawText.length > 700 || rawText.split(/\r?\n/).length > 8);
 
   // Inline editing state for assistant messages
   const [isEditingAssistant, setIsEditingAssistant] = useState(false);
@@ -292,12 +294,20 @@ function MessageBubbleInner({
           </div>
         ) : (
           <>
-            {(isUser ? textItems.length > 0 : answerText.trim().length > 0) ? (
+            {(isAssistant ? answerText.trim().length > 0 : textItems.length > 0) ? (
               <div style={isUser ? undefined : { maxWidth: 750 }}>
                 {isUser ? (
                   <Text style={{ color: "#fff", whiteSpace: "pre-wrap" }}>
                     {shouldCollapseText && !isExpandedText ? previewText : textItems.map((item) => item.text || "").join("\n")}
                   </Text>
+                ) : isSystem ? (
+                  <div className="markdown-body" style={{ fontSize: 13, textAlign: "left" }}>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                      {shouldCollapseText && !isExpandedText
+                        ? previewText
+                        : textItems.map((item) => item.text || "").join("\n")}
+                    </ReactMarkdown>
+                  </div>
                 ) : (
                   <div className="markdown-body" style={{ fontSize: 14 }}>
                     {shouldCollapseText && !isExpandedText ? (

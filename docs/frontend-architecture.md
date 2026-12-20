@@ -273,6 +273,8 @@ The PWA install targets the **Chat Area** as the primary experience. The admin a
 - The tab title shows an unread count while completions are unread — the permission-free fallback when notifications are denied or unsupported.
 - In-app notifications (bell icon, count badge, dropdown panel) are supported for all users via the `/api/notifications` endpoints (see [backend-architecture.md](backend-architecture.md) §3.21)
 - **Mobile composer (Issue #784)** — on a phone (`!screens.md`) the composer is two lines: a tools row with the Chat/Plan/Goal `Segmented` control, the optional Goal **BG** button and the attach button, then the message row with the text area and an icon-only send/stop button (`aria-label` keeps the accessible name). The desktop layout is unchanged.
+- **Conversation summaries (Issue #785)** — a compaction summary is a `sender: "system"` message whose `content` is a `text` part; `MessageBubble` renders that text as markdown (collapsed behind **Show more** when long, and left expanded while it is the newest message) in the same yellow card as the `Summary` badge. The summary row is written atomically by `_commit_summary` in the runner, so a reload shows the same card.
+- **Chat start rejections (Issue #788)** — when `POST /chat/session/:id/message` answers a non-SSE status (422 attachment guard, 413 oversized input, …), `useStream` reads the body through `serverErrorMessage` (`shared/utils/http.ts`) and shows the server's `detail` sentence instead of a bare `HTTP <status>`. 401, 404 and 409 `session_busy` keep their existing handling, and the generic sentence stays the fallback when no body is parseable.
 
 ---
 

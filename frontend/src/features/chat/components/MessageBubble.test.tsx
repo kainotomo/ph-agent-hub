@@ -503,4 +503,65 @@ describe("MessageBubble", () => {
 
     expect(screen.queryByTestId("streaming-duration")).not.toBeInTheDocument();
   });
+
+  it("renders the text of a system summary message (Issue #785)", () => {
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MessageBubble
+          message={{
+            id: "msg-summary",
+            session_id: "session-1",
+            sender: "system",
+            content: [{ type: "text", text: "Earlier we discussed the release plan." }],
+            model_id: null,
+            tool_calls: null,
+            tokens_in: null,
+            tokens_out: null,
+            is_deleted: false,
+            created_at: "2024-01-01T00:00:00Z",
+            updated_at: "2024-01-01T00:00:00Z",
+          } as any}
+          sessionId="session-1"
+          streaming={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByText("Summary")).toBeInTheDocument();
+    expect(screen.getByText("Earlier we discussed the release plan.")).toBeInTheDocument();
+  });
+
+  it("collapses a long system summary behind Show more (Issue #785)", async () => {
+    const longSummary = "Summary line. " + "C".repeat(900);
+    const user = userEvent.setup();
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MessageBubble
+          message={{
+            id: "msg-summary-long",
+            session_id: "session-1",
+            sender: "system",
+            content: [{ type: "text", text: longSummary }],
+            model_id: null,
+            tool_calls: null,
+            tokens_in: null,
+            tokens_out: null,
+            is_deleted: false,
+            created_at: "2024-01-01T00:00:00Z",
+            updated_at: "2024-01-01T00:00:00Z",
+          } as any}
+          sessionId="session-1"
+          streaming={false}
+        />
+      </QueryClientProvider>,
+    );
+
+    const toggle = screen.getByRole("button", { name: /show more/i });
+    expect(toggle).toBeInTheDocument();
+    expect(screen.queryByText(longSummary)).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(screen.getByText(longSummary)).toBeInTheDocument();
+  });
 });

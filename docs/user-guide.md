@@ -69,6 +69,9 @@ After logging in, you'll see the chat area with:
 - **Context ring** — the provider-reported prompt size of the latest request
   when available, otherwise an estimate after compaction. The popover names the
   source.
+- **Summary card** — when older messages are compacted the summary appears as
+  a yellow **Summary** card in the conversation; its text is rendered as
+  markdown and a long summary opens with **Show more**.
 - **Live updates** — while a turn is running the footer updates from an
   in-flight overlay; when the turn is saved, the persisted row takes over.
   Deleting a message does not reduce lifetime usage totals.

@@ -605,10 +605,10 @@ Raise both the global ceiling and the persona's `max_depth` to let a delegation 
 |---|---|---|---|---|
 | `full` | `full` | `off` | `write` | `full` |
 | `workspace` | `full` | `off` | `write` | `full` |
-| `ask` | `off` | `off` | `write` | `full` |
+| `ask` | `off` | `off` | `off` | `off` |
 | `read_only` | `off` | `off` | `off` | `off` |
 
-The session's level is a ceiling: a child can never exceed it. `inherit` at an `ask` or `read_only` session resolves to read-only, because a child cannot pause for the approval those levels need — so "as the main chat" only reaches the levels the chat window itself runs unattended. Since Issue #752 a `workspace` session is one of those levels in full: the delegated child gets the shell as well, because it runs in the parent's helper, Landlock root and session folder — the kernel still confines it to exactly what the session user allowed. An explicit `off` / `write` / `full` on the persona is the operator's restriction and applies as written. The resolved value decides the child's tool pool, its instructions and the grant it executes under together, so the child never receives a tool every call of which would be refused.
+The session's level is a ceiling: a child can never exceed it, and an explicit persona grant can only narrow what the session itself may execute unattended (Issue #778). `inherit` at an `ask` or `read_only` session resolves to read-only, because a child cannot pause for the approval those levels need — so "as the main chat" only reaches the levels the chat window itself runs unattended. At `ask`, every persona grant resolves to `off`: the chat pauses for the human, and a delegated run cannot. Since Issue #752 a `workspace` session is one of those levels in full: the delegated child gets the shell as well, because it runs in the parent's helper, Landlock root and session folder — the kernel still confines it to exactly what the session user allowed. An explicit `off` / `write` / `full` on the persona is the operator's restriction and applies as written. The resolved value decides the child's tool pool, its instructions and the grant it executes under together, so the child never receives a tool every call of which would be refused.
 
 | Resolved grant | Approval-gated workspace tools the child receives | Effect |
 |---|---|---|
@@ -617,6 +617,12 @@ The session's level is a ceiling: a child can never exceed it. `inherit` at an `
 | `full` | all of them | The child writes **and** runs shell commands. |
 
 - In review mode `off` no tool is gated, so the grant makes no difference.
+- A session at `workspace` or `full` access auto-approves a gated workspace
+  action in **chat, autopilot and workflow runs alike** (Issue #778): the
+  authority comes from the session level (`access_covers_tools`), not from
+  whether the run can pause, so a Goal/autopilot parent and its delegated
+  child reach the same decision. An `ask` session still pauses when it can
+  and is refused (`approval_unavailable`) when it cannot.
 - In review mode `destructive` or `always`, when the helper refuses a gated call, the hub resolves it under the grant: it creates the approval row, approves it as the session user, mints the single-use token bound to that exact command/plan and run id, and executes the action once — no pause, no lost work, no content re-entering the parent conversation.
 - **Who approves:** the administrator who sets `workspace_grant`, or — under `inherit` — the session user who chose the session's access level. There is no per-change approval card under a grant. The session user is recorded as actor and approver, every action is audited (the approval row's policy carries `delegation_grant`), and each auto-approved action leaves an approved-then-consumed `chat_run_approvals` row.
 - A child that is blocked anyway (a tool outside its grant, timeout, step cap `max_steps`, cancellation) returns its accumulated work plus a named `reason`, the tools it used and the tools that were withheld; the parent model is told what to do instead.

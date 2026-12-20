@@ -43,8 +43,18 @@ shell included at `workspace` access).** The persona's
 `workspace_grant` defaults to `inherit` and is resolved to `off`/`write`/`full`
 against the session's effective access (`workspace_gate.resolve_child_grant`)
 *before* the child's tool pool is built: `full` resolves to `full`,
-`workspace` to `full`, `ask` and `read_only` to `off`. An explicit
-`off`/`write`/`full` on the persona is honoured as written. The pool filter,
+`workspace` to `full`, `ask` and `read_only` to `off`.
+
+**Issue #778 — the session level is a ceiling, not a hint.** A child gets the
+parent session's *unattended* authority (`workspace_gate.unattended_grant`:
+`workspace`/`full` → `full`, `ask`/`read_only` → `off`) and an explicit
+`off`/`write`/`full` on the persona can only **narrow** it, never exceed it.
+At `ask` that means every persona grant resolves to `off`: the root turn pauses
+for a human, and a child stream can never pause, so neither side executes
+unattended. The root turn's own `session_access` auto-approval is decided by
+the same table and **no longer checks `pauses_allowed`**, so a
+Goal/autopilot or workflow run at `workspace`/`full` access auto-approves a
+gated command exactly as its delegated child does. The pool filter,
 the child's capability instructions and the executed grant all
 use that one resolved value, so the child never holds a tool every call of
 which the gate would refuse.  The child shares the parent's helper, Landlock

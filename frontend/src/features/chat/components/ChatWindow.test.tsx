@@ -10,7 +10,7 @@
 // =============================================================================
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { cleanup, render, screen, act } from "@testing-library/react";
+import { cleanup, render, screen, act, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { ChatWindow } from "./ChatWindow";
@@ -1421,6 +1421,80 @@ describe("ChatWindow — mobile top bar and controlled options drawer (Issue #57
     await user.click(memoriesButton);
 
     expect(onSettingsOpenChange).toHaveBeenCalledWith(false);
+  });
+});
+
+
+// =============================================================================
+// Issue #784 — two-line mobile composer
+// =============================================================================
+
+describe("ChatWindow — two-line mobile composer (Issue #784)", () => {
+  beforeEach(() => {
+    mockApi.mockReset();
+    mockApi.mockImplementation((url: string) => {
+      if (url === "/models") return Promise.resolve(FAKE_MODELS);
+      return Promise.resolve([]);
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    breakpointMock.md = true;
+  });
+
+  it("puts the mode control and the attach button in a tools row above the message row on mobile", async () => {
+    breakpointMock.md = false;
+    renderChatWindow();
+    await settle();
+
+    const toolsRow = screen.getByTestId("composer-tools-row");
+    expect(within(toolsRow).getByText("Plan")).toBeInTheDocument();
+    expect(within(toolsRow).getByTitle("Attach files")).toBeInTheDocument();
+
+    const messageRow = screen.getByTestId("composer-message-row");
+    const box = within(messageRow).getByRole("textbox");
+    expect(box).toBeInTheDocument();
+    expect(
+      within(messageRow).getByRole("button", { name: /^send$/i }),
+    ).toBeInTheDocument();
+    expect(toolsRow).not.toContainElement(box);
+  });
+
+  it("renders the send button icon-only on mobile and with its label on desktop", async () => {
+    breakpointMock.md = false;
+    renderChatWindow();
+    await settle();
+
+    expect(screen.getByRole("button", { name: /^send$/i }).textContent).toBe("");
+
+    cleanup();
+    mockApi.mockReset();
+    mockApi.mockImplementation((url: string) => {
+      if (url === "/models") return Promise.resolve(FAKE_MODELS);
+      return Promise.resolve([]);
+    });
+    breakpointMock.md = true;
+    renderChatWindow();
+    await settle();
+
+    expect(screen.queryByTestId("composer-tools-row")).toBeNull();
+    const messageRow = screen.getByTestId("composer-message-row");
+    expect(within(messageRow).getByText("Plan")).toBeInTheDocument();
+    expect(
+      within(messageRow).getByRole("button", { name: /^send$/i }),
+    ).toHaveTextContent("Send");
+  });
+
+  it("keeps only the attach button in the tools row for a temporary chat on mobile", async () => {
+    breakpointMock.md = false;
+    renderChatWindow({ isTemporary: true });
+    await settle();
+
+    const toolsRow = screen.getByTestId("composer-tools-row");
+    expect(within(toolsRow).queryByText("Plan")).toBeNull();
+    expect(within(toolsRow).getByTitle("Attach files")).toBeInTheDocument();
   });
 });
 

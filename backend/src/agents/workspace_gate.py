@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -66,10 +67,12 @@ GRANT_WRITE = "write"
 GRANT_FULL = "full"
 GRANT_VALUES = (GRANT_INHERIT, GRANT_OFF, GRANT_WRITE, GRANT_FULL)
 #: Issue #730 — the grant a persona has when its config names none: the child
-#: inherits the session's own access level, capped by it, so a session the
-#: human already allowed to write or run commands delegates seamlessly.  An
-#: explicit ``off``/``write``/``full`` on the persona keeps its #706 meaning:
-#: the operator's deliberate restriction, still capped by the session level.
+#: inherits the session's unattended authority (:func:`unattended_grant`), so
+#: a session the human already allowed to write or run commands delegates
+#: seamlessly.  An explicit ``off``/``write``/``full`` on the persona keeps its
+#: #706 meaning: the operator's deliberate restriction.  Issue #778 — it can
+#: only narrow that authority, never exceed it (a session at ``ask`` delegates
+#: no standing grant at all, whatever the persona says).
 DEFAULT_SUBAGENT_GRANT = GRANT_INHERIT
 #: The grants a child can actually run under.  ``inherit`` is resolved by
 #: :func:`resolve_child_grant` before it reaches the gate, so it is never one
@@ -467,16 +470,56 @@ def begin_child_run(
     return _current_context.set(subtree)
 
 
-def resolve_child_grant(persona_grant: Any, parent_access: Any) -> str:
-    """Return the grant a delegated child actually runs under (Issue #730, #752).
+#: Issue #778 — grant strength order: a narrower grant can never exceed a
+#: wider one.  :func:`narrower_grant` takes the minimum of the two ranks, so a
+#: persona's explicit grant can only ever restrict what the session itself may
+#: execute unattended.
+GRANT_ORDER = (GRANT_OFF, GRANT_WRITE, GRANT_FULL)
 
-    ``inherit`` (the default) means "as the main chat": the child gets the
-    same workspace tools the session itself has.  Since Issue #752 that
-    includes the shell at ``workspace`` access as well as at ``full`` — the
-    child runs inside the parent's helper, its Landlock root and the same
-    session folder, so the session's own level is the only ceiling and no
-    narrower cap is applied.  An explicit persona grant (``off`` / ``write``)
-    stays the operator's deliberate restriction (Issue #711).
+
+def grant_rank(grant: Any) -> int:
+    """Return the position of *grant* in :data:`GRANT_ORDER` (``off`` = 0)."""
+
+    value = normalise_grant(grant)
+    return GRANT_ORDER.index(value) if value in GRANT_ORDER else 0
+
+
+def narrower_grant(first: Any, second: Any) -> str:
+    """Return the weaker of two resolved grants (Issue #778)."""
+
+    return GRANT_ORDER[min(grant_rank(first), grant_rank(second))]
+
+
+def unattended_grant(access: Any) -> str:
+    """Return the grant a session level may execute **without a human pause**.
+
+    Issue #778 — this is the single authority table shared by the root turn
+    and a delegated child, so parent and child cannot disagree about what the
+    same session level may do unattended::
+
+        read_only  -> off
+        ask        -> off   (the root pauses for a human; a child cannot)
+        workspace  -> full
+        full       -> full
+    """
+
+    chosen = normalise_session_access(access)
+    if chosen in SESSION_ACCESS_AUTO:
+        return GRANT_FULL
+    return GRANT_OFF
+
+
+def resolve_child_grant(persona_grant: Any, parent_access: Any) -> str:
+    """Return the grant a delegated child actually runs under (Issues #730, #752, #778).
+
+    Issue #778 — a child gets the parent session's *unattended* authority
+    (:func:`unattended_grant`) and nothing more: the session level is the
+    ceiling and an explicit persona grant can only narrow it.  ``inherit``
+    (the default) means "as the main chat": the child gets the same workspace
+    tools the session itself may execute without a pause.  Since Issue #752
+    that includes the shell at ``workspace`` access as well as at ``full`` —
+    the child runs inside the parent's helper, its Landlock root and the same
+    session folder.
 
     The result is always one of ``off`` / ``write`` / ``full``: ``inherit``
     never escapes this function, so :func:`grant_covers` and the approval
@@ -485,29 +528,25 @@ def resolve_child_grant(persona_grant: Any, parent_access: Any) -> str:
         session access  persona grant        resolved
         --------------  -------------        --------
         read_only       any                  off
-        ask             inherit              off
-        ask             off / write / full   as written
+        ask             any                  off
         workspace       inherit              full
         workspace       off / write / full   as written
         full            inherit              full
         full            off / write / full   as written
 
-    ``ask`` resolves ``inherit`` to ``off`` because a child stream cannot
-    pause for the human approval an ``ask`` session would ask for; an explicit
-    persona grant there keeps its pre-#730 meaning.
+    ``ask`` resolves every persona grant to ``off`` because a child stream
+    cannot pause for the human approval an ``ask`` session asks for, so the
+    session itself executes nothing unattended either (Issue #778): the
+    authority is identical to the parent's, only the mechanism (pause vs
+    refuse) differs.
     """
 
     access = normalise_session_access(parent_access)
     persona = normalise_grant(persona_grant)
-    if access == SESSION_ACCESS_READ_ONLY:
-        return GRANT_OFF
-    if access == SESSION_ACCESS_ASK:
-        return GRANT_OFF if persona == GRANT_INHERIT else persona
-    # Issue #752 — ``workspace`` and ``full`` sessions both delegate the full
-    # tool set the session itself has: the child shares the parent's helper,
-    # Landlock root and session folder, so the kernel still confines it to
-    # exactly what the human allowed.
-    return GRANT_FULL if persona == GRANT_INHERIT else persona
+    allowed = unattended_grant(access)
+    if persona == GRANT_INHERIT:
+        return allowed
+    return narrower_grant(allowed, persona)
 
 
 def resolve_child_grant_for_context(persona_grant: Any) -> str:
@@ -634,6 +673,115 @@ def _parse_helper_error(exc: BaseException) -> tuple[str, dict[str, Any], dict[s
     return code, error, data if isinstance(data, dict) else {}
 
 
+#: Issue #779 — one actionable sentence appended to a named helper refusal, so
+#: a small local child model can choose another route instead of retrying the
+#: same call until its step cap.  Codes not listed here get no hint.
+WORKSPACE_ERROR_HINTS: dict[str, str] = {
+    "not_a_directory": (
+        "path must be a directory; use the parent directory or "
+        "workspace_read_file"
+    ),
+    "path_not_found": (
+        "that path does not exist in the workspace; check workspace_list_dir "
+        "or the path spelling"
+    ),
+    "not_a_regular_file": "that path is not a regular file",
+    "path_not_allowed": "that path is refused by the workspace confinement",
+    "path_traversal": "a path may never leave the workspace root",
+    "outside_workspace": "a path may never leave the workspace root",
+    "path_permission_denied": "the workspace helper cannot access that path",
+    "stale_patch": (
+        "re-read the file with workspace_read_file and retry with its current "
+        "sha256"
+    ),
+    "invalid_pattern": "the pattern is not a valid Go regular expression",
+    "invalid_glob": "the glob is not a valid path pattern",
+    "approval_required": (
+        "the workspace gate did not recognise this request; do not retry it"
+    ),
+    "internal_error": "the workspace helper failed unexpectedly",
+}
+
+
+def helper_error_text(exc: BaseException) -> str:
+    """Render one helper/workspace refusal in the gate's own error grammar.
+
+    Issue #779 — MAF turns any exception raised by a FunctionTool into the
+    opaque ``"Error: Function failed."``, so the named helper code was lost.
+    Every workspace refusal therefore reaches the model as the same
+    ``Error: <code> - <sentence>[. <hint>]`` text the gate itself returns, and
+    an unparsable payload is still named (``tool_error``) rather than dropped.
+    Never raises.
+    """
+
+    parsed = _parse_helper_error(exc)
+    if parsed is not None:
+        code, error, _data = parsed
+        message = str(error.get("message") or "").strip().rstrip(".")
+        text = f"Error: {code}"
+        if message:
+            text = f"{text} - {message}"
+        hint = WORKSPACE_ERROR_HINTS.get(code)
+        if hint:
+            text = f"{text}. {hint}"
+        return text
+    return f"Error: tool_error - {_exception_detail(exc)}"
+
+
+def install_error_surface(mcp_tool: Any) -> int:
+    """Make every workspace tool return its refusal as text (Issue #779).
+
+    The helper answers a refusal as an MCP ``isError`` result carrying
+    ``{"error": {"code", "message"}}``; MAF's MCP client converts that into a
+    ``ToolExecutionException``, and MAF renders any exception raised out of a
+    FunctionTool as ``"Error: Function failed."``.  Installing this surface
+    *outside* the gate (and outside every ungated tool such as ``search`` or
+    ``read_file``) converts that exception back into the named error text.
+
+    Returns the number of tools wrapped.  Never touches a tool already wrapped
+    (``_phub_error_surface``), so a reconnect cannot double-wrap.
+    """
+
+    wrapped = 0
+    for function_tool in list(getattr(mcp_tool, "_functions", None) or []):
+        if getattr(function_tool, "_phub_error_surface", False):
+            continue
+        original = getattr(function_tool, "func", None)
+        if not callable(original):
+            continue
+
+        async def surfaced(
+            *args: Any,
+            _original: Any = original,
+            **kwargs: Any,
+        ) -> Any:
+            try:
+                result = _original(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+            except (UserInputRequiredException, asyncio.CancelledError):
+                raise
+            except ToolExecutionException as exc:
+                return helper_error_text(exc)
+
+        surfaced.__name__ = getattr(original, "__name__", "workspace_tool")
+        surfaced.__doc__ = getattr(original, "__doc__", None)
+        surfaced.__module__ = getattr(original, "__module__", __name__)
+        surfaced.__qualname__ = getattr(original, "__qualname__", surfaced.__name__)
+        function_tool.func = surfaced
+        function_tool._phub_error_surface = True
+        wrapped += 1
+
+    if wrapped:
+        logger.info(
+            "Installed workspace error surface on %d tool(s) for connection %s",
+            wrapped,
+            _connection_meta(mcp_tool).get("id"),
+        )
+    return wrapped
+
+
 def _connection_meta(mcp_tool: Any) -> dict[str, Any]:
     meta = getattr(mcp_tool, "_phub_workspace_meta", None)
     if isinstance(meta, dict) and meta.get("id"):
@@ -733,8 +881,11 @@ def install_workspace_gate(mcp_tool: Any) -> int:
 
     Internal helper tools (currently ``apply_plan``) are removed from the
     model-visible function list first; the hub still calls them by name.
-    Returns the number of tools wrapped.  The output-cap wrapper is installed
-    afterwards by the runner (gate inside, cap outside).
+    Returns the number of gated tools wrapped.  Every remaining model-visible
+    workspace tool (gated or not) also gets the error surface of
+    :func:`install_error_surface` (Issue #779), so a helper refusal reaches the
+    model as the named ``Error: <code> - …`` text.  The output-cap wrapper is
+    installed afterwards by the runner (gate and surface inside, cap outside).
     """
 
     functions = getattr(mcp_tool, "_functions", None)
@@ -804,6 +955,11 @@ def install_workspace_gate(mcp_tool: Any) -> int:
             wrapped,
             _connection_meta(mcp_tool).get("id"),
         )
+    # Issue #779 — the error surface goes outside the gate so that a helper
+    # refusal the gate re-raises (or any refusal from an ungated workspace
+    # tool) still reaches the model as the named error text, never as MAF's
+    # opaque "Error: Function failed.".
+    install_error_surface(mcp_tool)
     return wrapped
 
 
@@ -1842,18 +1998,22 @@ async def _invoke(
                     remote_tool,
                 )
                 return "Error: session_read_only - this session is read-only."
-            # Issue #711 — a session that chose workspace-write or full access
-            # resolves the approval without a human pause.  This reuses the
-            # delegated-grant path: a real approval row is created, approved as
-            # the session user, a single-use token is minted and the action
-            # executes exactly once, audited under the session user.  A
-            # delegated child is never pausable, so it cannot reach this branch
-            # on its persona grant's behalf.
-            if (
-                context is not None
-                and context.pauses_allowed
-                and access_covers_tools(access)
-            ):
+            # Issue #711 / #778 — a session that chose workspace-write or full
+            # access resolves the approval without a human pause, in chat,
+            # autopilot and workflow runs alike.  This reuses the delegated-
+            # grant path: a real approval row is created, approved as the
+            # session user, a single-use token is minted and the action
+            # executes exactly once, audited under the session user.
+            #
+            # Issue #778 — the decision is the session's *unattended*
+            # authority (`access_covers_tools`), NOT `pauses_allowed`: a
+            # non-pausable run (Goal/autopilot, workflow) was the one case in
+            # which the parent was refused while its delegated child — which
+            # runs under `resolve_child_grant` = `unattended_grant(access)` —
+            # auto-approved the same action.  Parent and child now read the
+            # same authority table; an `ask` session still pauses when it can
+            # and is refused when it cannot, and its child is refused too.
+            if context is not None and access_covers_tools(access):
                 return await _auto_approve_granted(
                     context=context,
                     connection=connection,
@@ -2217,10 +2377,10 @@ async def _execute_grant(
             parsed = _parse_helper_error(exc)
             code = parsed[0] if parsed is not None else "tool_error"
             error_code = code
-            text = str(exc)
-            result_text = f"Error: the approved command was not executed ({code})."
-            if text and text != result_text:
-                result_text = f"{result_text}\n{text}"
+            # Issue #779 — the fabricated function-result pair carries the
+            # named refusal in the gate's own error grammar (the resume
+            # instruction above already explains that the command did not run).
+            result_text = helper_error_text(exc)
         except Exception as exc:  # noqa: BLE001 - resume must continue
             error_code = type(exc).__name__
             result_text = (

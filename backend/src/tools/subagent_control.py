@@ -90,6 +90,11 @@ _GUIDANCE = {
         "That sub-agent is still running. Wait for it to finish (or call "
         "interrupt_subagent) before sending it another message."
     ),
+    "child_not_running": (
+        "That sub-agent is not running, so there is nothing to stop; its "
+        "recorded status is kept. Use list_subagents to check, or "
+        "send_to_subagent to continue it."
+    ),
     "persona_missing": (
         "The persona that ran this sub-agent no longer exists, so it cannot be "
         "continued. Delegate the work again to an active persona."
@@ -276,21 +281,50 @@ def build_subagent_control_tools(
                         f"No sub-agent '{child_id}' in this session.",
                         child_id,
                     )
+                # Issue #777 — a finished child can never be stopped, and its
+                # recorded outcome is final: refuse a terminal run instead of
+                # overwriting it, and never leave a stale cancel flag that
+                # would kill the next send_to_subagent.
+                status = str(row.status or "").strip().lower()
+                if status == run_svc.STATUS_INTERRUPTED:
+                    # Idempotent: already interrupted, nothing to write.
+                    return json.dumps(
+                        {
+                            "child_id": child_id,
+                            "status": "interrupted",
+                            "message": (
+                                "The sub-agent was already interrupted; its "
+                                "transcript is kept and it can be continued "
+                                "later."
+                            ),
+                        }
+                    )
+                if status != run_svc.STATUS_RUNNING:
+                    return _error(
+                        "child_not_running",
+                        (
+                            f"Sub-agent '{child_id}' is not running "
+                            f"(status: {status or 'unknown'}); nothing to stop."
+                        ),
+                        child_id,
+                    )
+                # Set the flag first: if Redis refuses, the row stays `running`
+                # instead of claiming an interrupt the child will never see.
+                try:
+                    await set_subagent_cancel(child_id)
+                except Exception:
+                    logger.warning("interrupt flag could not be set", exc_info=True)
+                    return _error(
+                        "control_error",
+                        "The interrupt flag could not be stored.",
+                        child_id,
+                    )
                 row.status = run_svc.STATUS_INTERRUPTED
                 await ctl_db.commit()
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("interrupt_subagent lookup failed", exc_info=True)
             return _error("control_error", f"Sub-agent lookup failed: {exc}", child_id)
 
-        try:
-            await set_subagent_cancel(child_id)
-        except Exception:
-            logger.warning("interrupt flag could not be set", exc_info=True)
-            return _error(
-                "control_error",
-                "The interrupt flag could not be stored.",
-                child_id,
-            )
         return json.dumps(
             {
                 "child_id": child_id,
@@ -307,7 +341,8 @@ def build_subagent_control_tools(
         description=(
             "Stop one running sub-agent without cancelling the whole "
             "conversation. Its transcript is kept, so it can be continued "
-            "later with send_to_subagent."
+            "later with send_to_subagent. A sub-agent that already finished "
+            "is refused with child_not_running and keeps its recorded status."
         ),
         func=_interrupt_subagent,
         input_model=_INTERRUPT_SCHEMA,

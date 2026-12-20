@@ -605,10 +605,10 @@ Raise both the global ceiling and the persona's `max_depth` to let a delegation 
 |---|---|---|---|---|
 | `full` | `full` | `off` | `write` | `full` |
 | `workspace` | `full` | `off` | `write` | `full` |
-| `ask` | `off` | `off` | `write` | `full` |
+| `ask` | `off` | `off` | `off` | `off` |
 | `read_only` | `off` | `off` | `off` | `off` |
 
-The session's level is a ceiling: a child can never exceed it. `inherit` at an `ask` or `read_only` session resolves to read-only, because a child cannot pause for the approval those levels need — so "as the main chat" only reaches the levels the chat window itself runs unattended. Since Issue #752 a `workspace` session is one of those levels in full: the delegated child gets the shell as well, because it runs in the parent's helper, Landlock root and session folder — the kernel still confines it to exactly what the session user allowed. An explicit `off` / `write` / `full` on the persona is the operator's restriction and applies as written. The resolved value decides the child's tool pool, its instructions and the grant it executes under together, so the child never receives a tool every call of which would be refused.
+The session's level is a ceiling: a child can never exceed it, and an explicit persona grant can only narrow what the session itself may execute unattended (Issue #778). `inherit` at an `ask` or `read_only` session resolves to read-only, because a child cannot pause for the approval those levels need — so "as the main chat" only reaches the levels the chat window itself runs unattended. At `ask`, every persona grant resolves to `off`: the chat pauses for the human, and a delegated run cannot. Since Issue #752 a `workspace` session is one of those levels in full: the delegated child gets the shell as well, because it runs in the parent's helper, Landlock root and session folder — the kernel still confines it to exactly what the session user allowed. An explicit `off` / `write` / `full` on the persona is the operator's restriction and applies as written. The resolved value decides the child's tool pool, its instructions and the grant it executes under together, so the child never receives a tool every call of which would be refused.
 
 | Resolved grant | Approval-gated workspace tools the child receives | Effect |
 |---|---|---|
@@ -617,6 +617,12 @@ The session's level is a ceiling: a child can never exceed it. `inherit` at an `
 | `full` | all of them | The child writes **and** runs shell commands. |
 
 - In review mode `off` no tool is gated, so the grant makes no difference.
+- A session at `workspace` or `full` access auto-approves a gated workspace
+  action in **chat, autopilot and workflow runs alike** (Issue #778): the
+  authority comes from the session level (`access_covers_tools`), not from
+  whether the run can pause, so a Goal/autopilot parent and its delegated
+  child reach the same decision. An `ask` session still pauses when it can
+  and is refused (`approval_unavailable`) when it cannot.
 - In review mode `destructive` or `always`, when the helper refuses a gated call, the hub resolves it under the grant: it creates the approval row, approves it as the session user, mints the single-use token bound to that exact command/plan and run id, and executes the action once — no pause, no lost work, no content re-entering the parent conversation.
 - **Who approves:** the administrator who sets `workspace_grant`, or — under `inherit` — the session user who chose the session's access level. There is no per-change approval card under a grant. The session user is recorded as actor and approver, every action is audited (the approval row's policy carries `delegation_grant`), and each auto-approved action leaves an approved-then-consumed `chat_run_approvals` row.
 - A child that is blocked anyway (a tool outside its grant, timeout, step cap `max_steps`, cancellation) returns its accumulated work plus a named `reason`, the tools it used and the tools that were withheld; the parent model is told what to do instead.
@@ -627,13 +633,13 @@ The session's level is a ceiling: a child can never exceed it. `inherit` at an `
 | Tool | Arguments | What it does |
 |---|---|---|
 | `send_to_subagent` | `child_id`, `message` | Continues the *same* child conversation: its persisted transcript is replayed into the child's prompt, then the follow-up message runs with the persona's own tool pool, resolved `workspace_grant`, depth and ancestry. |
-| `interrupt_subagent` | `child_id` | Sets a per-child cancel flag (Redis, `subagent:cancel:<child_id>`, 10-minute TTL); the running child stops at its next step with `reason = interrupted`, keeps its transcript, and can be continued later. The session's own cancel is untouched. |
+| `interrupt_subagent` | `child_id` | Sets a per-child cancel flag (Redis, `subagent:cancel:<child_id>`, 10-minute TTL) and marks a **running** child `interrupted`; the child stops at its next step with `reason = interrupted`, keeps its transcript, and can be continued later. A child that already finished (`completed` / `failed` / `cancelled`) is refused with `child_not_running` and keeps its recorded status; interrupting an already-`interrupted` child answers `interrupted` without rewriting anything (Issue #777). The session's own cancel is untouched. |
 | `list_subagents` | — | Lists this session's children (id, persona, status, depth, model role, provider, tokens, steps, last message). |
 
 - **Authority.** The owning parent session is the authority: `get_run(tenant_id, session_id, child_id)` scopes the lookup, so a child id from another session or another tenant is refused with `unknown_child` and never loaded. A child that is still `running` is refused with `child_busy` (interrupt it first); a persona row that no longer exists is refused with `persona_missing`; a child that ran on an external provider (Issue #760) is refused with `provider_not_continuable` — such a provider executes once and keeps no conversation the hub could resume.
 - **The child id is announced.** A successful delegate answer ends with a one-line trailer `[subagent child_id: <id> — continue it with send_to_subagent]`; a structured failure payload already carries `child_id` in its JSON body, so it is returned unchanged.
 - **No new capability.** Continuing a child rebuilds its tool pool with the same `_build_child_pool` filter a fresh child gets, so `send_to_subagent` can only reproduce the persona's existing restrictions — never widen them. `send_to_subagent` gets the same extended tool timeout a delegate tool has, because it runs a whole child inside one call.
-- **Lifecycle.** The row is written best-effort (a persistence failure is logged and never fails the delegation) and deleted with its session on both single and batch delete (`subagent_run_service.delete_for_session`). The interrupt flag is single-use: it is cleared when the child's run ends.
+- **Lifecycle.** The row is written best-effort (a persistence failure is logged and never fails the delegation) and deleted with its session on both single and batch delete (`subagent_run_service.delete_for_session`). The interrupt flag is single-use and consumed: the child's next poll removes it, and every terminal path of the child run clears it (Issue #777), so a `send_to_subagent` after a real interrupt runs normally instead of stopping at its first step.
 - **Billing.** Child tokens (first run and every continuation) are still billed to the parent turn via `SubagentBus.add_usage`.
 
 ---

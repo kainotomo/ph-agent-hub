@@ -605,7 +605,7 @@ def _write_approval_error():
     )
 
 
-def _parent_context():
+def _parent_context(access="ask"):
     return workspace_gate.set_run_context(
         run_id="run-1",
         session_id="sess-1",
@@ -613,6 +613,7 @@ def _parent_context():
         tenant_id="tenant-1",
         is_temporary=False,
         user_message="edit the file",
+        access=access,
     )
 
 
@@ -670,7 +671,7 @@ def test_session_access_helpers_table():
 
 
 def test_begin_child_run_copies_identity_and_is_non_pausable():
-    parent_token = _parent_context()
+    parent_token = _parent_context("full")
     try:
         child_token = workspace_gate.begin_child_run("full")
         child = workspace_gate.current_context()
@@ -732,7 +733,7 @@ async def test_grant_write_auto_approves_write():
     container = _mcp_tool(fn)
     workspace_gate.install_workspace_gate(container)
 
-    parent_token = _parent_context()
+    parent_token = _parent_context("full")
     child_token = workspace_gate.begin_child_run("write")
     try:
         with patch.object(
@@ -772,7 +773,7 @@ async def test_grant_write_refuses_exec():
     fn = _fn(remote="exec", func=destructive)
     workspace_gate.install_workspace_gate(_mcp_tool(fn))
 
-    parent_token = _parent_context()
+    parent_token = _parent_context("full")
     child_token = workspace_gate.begin_child_run("write")
     try:
         with patch.object(
@@ -797,7 +798,7 @@ async def test_grant_full_auto_approves_exec():
     fn = _fn(remote="exec", func=destructive)
     workspace_gate.install_workspace_gate(_mcp_tool(fn))
 
-    parent_token = _parent_context()
+    parent_token = _parent_context("full")
     child_token = workspace_gate.begin_child_run("full")
     try:
         with patch.object(
@@ -837,7 +838,7 @@ async def test_auto_approve_persistence_failure_is_named(monkeypatch):
     fn = _fn(remote="exec", func=destructive)
     workspace_gate.install_workspace_gate(_mcp_tool(fn))
 
-    parent_token = _parent_context()
+    parent_token = _parent_context("full")
     child_token = workspace_gate.begin_child_run("full")
     try:
         with patch.object(
@@ -1104,11 +1105,13 @@ async def test_create_pending_uses_session_access_policy():
 
 
 def test_begin_child_run_clamps_grant_to_session_level():
+    """Issue #778 — at ``ask`` the session pauses for a human, so a child can
+    never run unattended there, whatever grant the persona names."""
     cases = {
         ("ask", "inherit"): "off",
         ("ask", "off"): "off",
-        ("ask", "write"): "write",
-        ("ask", "full"): "full",
+        ("ask", "write"): "off",
+        ("ask", "full"): "off",
         ("read_only", "inherit"): "off",
         ("read_only", "off"): "off",
         ("read_only", "write"): "off",
@@ -1160,8 +1163,10 @@ def test_begin_child_run_defaults_to_inherit():
 
 def test_resolve_child_grant_table():
     """Issue #730 — inherit = the session's own level.  Issue #752 — that
-    includes ``workspace`` without a write-only cap, so a delegated child gets
-    the same tools the chat window has."""
+    includes ``workspace`` without a write-only cap.  Issue #778 — the session
+    level is the ceiling: an explicit persona grant only narrows the session's
+    unattended authority, and ``ask`` delegates none (the root pauses for a
+    human; a child cannot)."""
     cases = {
         ("inherit", "read_only"): "off",
         ("inherit", "ask"): "off",
@@ -1172,11 +1177,11 @@ def test_resolve_child_grant_table():
         ("off", "workspace"): "off",
         ("off", "full"): "off",
         ("write", "read_only"): "off",
-        ("write", "ask"): "write",
+        ("write", "ask"): "off",
         ("write", "workspace"): "write",
         ("write", "full"): "write",
         ("full", "read_only"): "off",
-        ("full", "ask"): "full",
+        ("full", "ask"): "off",
         ("full", "workspace"): "full",
         ("full", "full"): "full",
     }
@@ -1212,9 +1217,13 @@ def test_resolve_child_grant_for_context_uses_parent_access():
 
 
 def test_resolve_child_grant_for_context_without_parent_is_conservative():
+    """Issue #778 — with no parent run the session level is ``ask``, which may
+    execute nothing unattended: every persona grant resolves to ``off``."""
     assert workspace_gate.current_context() is None
     assert workspace_gate.resolve_child_grant_for_context("inherit") == "off"
-    assert workspace_gate.resolve_child_grant_for_context("full") == "full"
+    assert workspace_gate.resolve_child_grant_for_context("full") == "off"
+    assert workspace_gate.resolve_child_grant_for_context("write") == "off"
+    assert workspace_gate.resolve_child_grant_for_context("off") == "off"
 
 
 async def test_child_inherit_grant_auto_approves_write_in_workspace_session():
@@ -1563,7 +1572,7 @@ async def test_auto_approve_grant_failure_names_the_error_and_warns():
 
     fn = _fn(remote="exec", func=destructive)
     workspace_gate.install_workspace_gate(_mcp_tool(fn))
-    parent_token = _parent_context()
+    parent_token = _parent_context("full")
     child_token = workspace_gate.begin_child_run("full")
     try:
         with patch.object(
@@ -1973,7 +1982,7 @@ async def test_child_run_shares_the_persist_failure_history(monkeypatch):
 
     fn = _fn(remote="exec", func=destructive)
     workspace_gate.install_workspace_gate(_mcp_tool(fn))
-    parent_token = _parent_context()
+    parent_token = _parent_context("full")
     try:
         with patch.object(
             workspace_gate,
@@ -2017,7 +2026,7 @@ async def test_approve_stage_failure_uses_classified_wording():
 
     fn = _fn(remote="exec", func=destructive)
     workspace_gate.install_workspace_gate(_mcp_tool(fn))
-    parent_token = _parent_context()
+    parent_token = _parent_context("full")
     child_token = workspace_gate.begin_child_run("full")
     try:
         with patch.object(
@@ -2093,3 +2102,125 @@ def test_context_for_audit_omits_trusted_shell_when_absent():
         },
     )
     assert "trusted_shell" not in snapshot
+
+
+# ---------------------------------------------------------------------------
+# Issue #779 — a workspace refusal reaches the model as a named error
+# ---------------------------------------------------------------------------
+
+
+def _helper_error(code, message="nope"):
+    return ToolExecutionException(
+        json.dumps({"error": {"code": code, "message": message}})
+    )
+
+
+def test_helper_error_text_renders_named_code_with_hint():
+    text = workspace_gate.helper_error_text(
+        _helper_error("not_a_directory", "not a directory: src/a.py")
+    )
+    assert text.startswith("Error: not_a_directory - not a directory: src/a.py")
+    assert "Function failed" not in text
+    assert "path must be a directory" in text
+
+
+def test_helper_error_text_names_an_unparsable_payload():
+    text = workspace_gate.helper_error_text(ToolExecutionException("boom"))
+    assert text == "Error: tool_error - ToolExecutionException: boom"
+    assert "Function failed" not in text
+
+
+def test_helper_error_text_survives_no_message():
+    text = workspace_gate.helper_error_text(
+        ToolExecutionException(json.dumps({"error": {"code": "odd_code"}}))
+    )
+    assert text == "Error: odd_code"
+
+
+async def test_gated_tool_surfaces_a_helper_refusal_as_text():
+    """A gated tool whose helper refuses with a non-approval code used to
+    raise out of the gate and reach the model as ``Function failed.``."""
+
+    async def refusing(ctx=None, **kwargs):
+        raise _helper_error("stale_patch", "old_string was not found")
+
+    fn = _fn(remote="exec", func=refusing)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+    token = _parent_context()
+    try:
+        with patch.object(
+            workspace_gate.workspace_audit,
+            "record_command",
+            AsyncMock(return_value=True),
+        ) as audit:
+            result = await fn.func(ctx=_ctx({"command": "git status"}))
+    finally:
+        workspace_gate.reset_run_context(token)
+
+    assert result.startswith("Error: stale_patch - old_string was not found")
+    assert "re-read the file" in result
+    assert "Function failed" not in result
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["error_code"] == "stale_patch"
+
+
+async def test_ungated_tool_surfaces_a_helper_refusal_as_text():
+    """Issue #780/#779 — ``workspace_search`` on a file path raised and the
+    model only ever saw ``Error: Function failed.``."""
+
+    async def refusing(ctx=None, **kwargs):
+        raise _helper_error("path_not_allowed", "not a file or directory: x")
+
+    fn = _fn(remote="search", func=refusing)
+    container = _mcp_tool(fn)
+    assert workspace_gate.install_workspace_gate(container) == 0
+    assert getattr(fn, "_phub_error_surface", False) is True
+
+    result = await fn.func(ctx=_ctx({"pattern": "x", "path": "a.txt"}))
+    assert result.startswith("Error: path_not_allowed - not a file")
+    assert "Function failed" not in result
+
+
+async def test_error_surface_keeps_a_pause_a_pause():
+    from agent_framework import Content
+
+    async def pausing(ctx=None, **kwargs):
+        raise UserInputRequiredException([Content.from_text(text="approve?")])
+
+    fn = _fn(remote="search", func=pausing)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    with pytest.raises(UserInputRequiredException):
+        await fn.func(ctx=_ctx({}))
+
+
+async def test_error_surface_keeps_cancellation():
+    import asyncio
+
+    async def cancelled(ctx=None, **kwargs):
+        raise asyncio.CancelledError()
+
+    fn = _fn(remote="search", func=cancelled)
+    workspace_gate.install_workspace_gate(_mcp_tool(fn))
+
+    with pytest.raises(asyncio.CancelledError):
+        await fn.func(ctx=_ctx({}))
+
+
+def test_error_surface_is_installed_once():
+    fn = _fn(remote="search", func=AsyncMock(return_value="ok"))
+    container = _mcp_tool(fn)
+    workspace_gate.install_workspace_gate(container)
+    first = fn.func
+    workspace_gate.install_workspace_gate(container)
+    assert fn.func is first
+
+
+def test_surfaced_refusal_is_flagged_as_a_tool_error():
+    """The text the model sees must still read as an error to ``_is_tool_error``."""
+    from src.agents.runner import _is_tool_error
+
+    text = workspace_gate.helper_error_text(
+        _helper_error("not_a_directory", "not a directory: a.py")
+    )
+    assert _is_tool_error(text) is True

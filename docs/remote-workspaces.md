@@ -108,8 +108,8 @@ sessions; only an explicit choice above the ceiling is refused with
 |---|---|---|---|---|---|
 | `ask` (default) | root + folder if set | RW | no | no (the root is already the folder) | pause — pre-#711 behaviour |
 | `read_only` | connection root | RO | yes | folder when set (starting cwd) | refuse `session_read_only`, never pause |
-| `workspace` | root + folder | RW | no | no (the root is the folder) | auto-approve every gated tool |
-| `full` | connection root | RW | no | folder when set (starting cwd) | auto-approve every gated tool |
+| `workspace` | root + folder | RW | no | no (the root is the folder) | auto-approve every gated tool (also in a non-pausable run, Issue #778) |
+| `full` | connection root | RW | no | folder when set (starting cwd) | auto-approve every gated tool (also in a non-pausable run, Issue #778) |
 
 `workspace` and `full` differ only in the sandbox root: `workspace` shrinks
 the helper root to the session folder, so safefs (file tools), Landlock
@@ -126,12 +126,15 @@ execution, one audit row). Their approval policy is
 pauses: file mutations are refused by the gate with `session_read_only` and a
 shell write is denied at the kernel (Landlock).
 
-A delegated child is capped by its parent session's effective level, and only
-that level: `read_only` → grant `off`; `ask` → `off` under `inherit`;
-`workspace` and `full` → the full tool set the session itself has (shell
-included, since Issue #752 — the child runs in the parent's helper and
-Landlock root, so the kernel still confines it to the session folder). An
-explicit persona `off` / `write` stays the operator's restriction.
+A delegated child gets its parent session's *unattended* authority and
+nothing more (Issue #778): `read_only` → grant `off`; `ask` → `off` for every
+persona grant; `workspace` and `full` → the full tool set the session itself
+has (shell included, since Issue #752 — the child runs in the parent's helper
+and Landlock root, so the kernel still confines it to the session folder). An
+explicit persona `off` / `write` only narrows that authority. The root turn
+reads the same table (`workspace_gate.unattended_grant`): a `workspace`/`full`
+session auto-approves a gated action in chat, autopilot and workflow runs
+alike, so parent and child agree in every mode.
 
 A child provider other than `hub` (Issue #760, e.g. `a2a`) runs **outside**
 the hub's confinement: the remote agent brings its own tools, model and

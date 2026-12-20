@@ -250,6 +250,25 @@ async def clear_subagent_cancel(child_id: str) -> None:
     await r.delete(f"{SUBAGENT_CANCEL_PREFIX}{child_id}")
 
 
+async def consume_subagent_cancel(child_id: str) -> bool:
+    """Return True and remove the flag when an interrupt was requested (#777).
+
+    The flag is single-use for the run it stops: observing it consumes it, so
+    a later ``send_to_subagent`` on the same child starts with a clean slate
+    instead of dying on its first step.  Uses ``GETDEL`` when the client
+    offers it, otherwise ``EXISTS`` + ``DELETE``.
+    """
+    r = await get_redis()
+    key = f"{SUBAGENT_CANCEL_PREFIX}{child_id}"
+    getdel = getattr(r, "getdel", None)
+    if callable(getdel):
+        return bool(await getdel(key))
+    present = await r.exists(key) > 0
+    if present:
+        await r.delete(key)
+    return present
+
+
 # ---------------------------------------------------------------------------
 # Stream active flag helpers — DEPRECATED (Issue #604).
 #

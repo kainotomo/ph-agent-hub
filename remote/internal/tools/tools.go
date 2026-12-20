@@ -295,7 +295,7 @@ func startProgress(ctx context.Context, req *mcp.CallToolRequest, out *execx.Out
 
 type SearchInput struct {
 	Pattern       string `json:"pattern" jsonschema:"Go regular expression"`
-	Path          string `json:"path,omitempty" jsonschema:"directory relative to the workspace root (default .)"`
+	Path          string `json:"path,omitempty" jsonschema:"directory relative to the workspace root (default .); a file path is refused with not_a_directory"`
 	Glob          string `json:"glob,omitempty" jsonschema:"optional basename glob (e.g. *.go)"`
 	CaseSensitive bool   `json:"case_sensitive,omitempty" jsonschema:"case-sensitive match (default false)"`
 	MaxResults    int    `json:"max_results,omitempty" jsonschema:"maximum hits (default 200, max 1000)"`
@@ -323,6 +323,17 @@ func (d *Deps) search(ctx context.Context, req *mcp.CallToolRequest, in SearchIn
 	}
 	if in.MaxFileBytes <= 0 || in.MaxFileBytes > safefs.MaxReadBytes {
 		in.MaxFileBytes = 1024 * 1024
+	}
+	// Issue #780 — Walk opens the path with O_DIRECTORY, so a file path used
+	// to fail with the generic path_not_allowed.  Name it for the model.
+	if in.Path != "." {
+		info, err := d.Root.Stat(in.Path)
+		if err != nil {
+			return failure(err)
+		}
+		if !info.IsDir() {
+			return failure(&safefs.Error{Code: "not_a_directory", Message: "not a directory: " + in.Path})
+		}
 	}
 	pattern := in.Pattern
 	if !in.CaseSensitive {

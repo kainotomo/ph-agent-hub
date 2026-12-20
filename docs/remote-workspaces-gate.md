@@ -43,8 +43,18 @@ shell included at `workspace` access).** The persona's
 `workspace_grant` defaults to `inherit` and is resolved to `off`/`write`/`full`
 against the session's effective access (`workspace_gate.resolve_child_grant`)
 *before* the child's tool pool is built: `full` resolves to `full`,
-`workspace` to `full`, `ask` and `read_only` to `off`. An explicit
-`off`/`write`/`full` on the persona is honoured as written. The pool filter,
+`workspace` to `full`, `ask` and `read_only` to `off`.
+
+**Issue #778 — the session level is a ceiling, not a hint.** A child gets the
+parent session's *unattended* authority (`workspace_gate.unattended_grant`:
+`workspace`/`full` → `full`, `ask`/`read_only` → `off`) and an explicit
+`off`/`write`/`full` on the persona can only **narrow** it, never exceed it.
+At `ask` that means every persona grant resolves to `off`: the root turn pauses
+for a human, and a child stream can never pause, so neither side executes
+unattended. The root turn's own `session_access` auto-approval is decided by
+the same table and **no longer checks `pauses_allowed`**, so a
+Goal/autopilot or workflow run at `workspace`/`full` access auto-approves a
+gated command exactly as its delegated child does. The pool filter,
 the child's capability instructions and the executed grant all
 use that one resolved value, so the child never holds a tool every call of
 which the gate would refuse.  The child shares the parent's helper, Landlock
@@ -65,6 +75,18 @@ The gate resolves a child's gated call in one of three ways:
   the grant cannot use.
 - **No grant** (`off`) — the child gets read-only workspace tools; a gated
   call is refused with `approval_unavailable` and audited.
+
+**Named refusals reach the model (Issue #779).** The helper answers a refusal as an
+MCP `isError` result carrying `{"error": {"code", "message"}}`; MAF converts that
+into a `ToolExecutionException` and would render it as the opaque
+`Error: Function failed.`.  `workspace_gate.install_workspace_gate` therefore also
+installs an error surface (`install_error_surface`) around **every** model-visible
+workspace tool, gated or not, which converts that exception back into the gate's own
+grammar: `Error: <code> - <sentence>` plus a `. <hint>` sentence for codes in
+`WORKSPACE_ERROR_HINTS` (`not_a_directory`, `path_not_found`, `stale_patch`, …).  An
+unparsable payload is named `tool_error`, and a `UserInputRequiredException` or
+`CancelledError` still propagates.  `prepare_resume` uses the same text for a
+non-`approval_required` helper failure.
 
 No `chat_approval_required` SSE event is emitted for child actions; they
 appear in the child's nested timeline and the workspace audit log. The

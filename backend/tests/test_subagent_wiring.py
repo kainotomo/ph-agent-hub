@@ -128,6 +128,9 @@ async def test_delegate_child_pool_excludes_siblings_and_approval(monkeypatch):
 
 
 async def test_delegate_forwards_workspace_grant(monkeypatch):
+    """Issue #778 — the persona grant is forwarded, clamped by the session."""
+    from src.agents import workspace_gate
+
     captured: dict = {}
 
     async def _fake_run_child(**kwargs):
@@ -149,7 +152,19 @@ async def test_delegate_forwards_workspace_grant(monkeypatch):
         session_data={"id": "s1"},
     )
 
-    await pool[-1].func(SimpleNamespace(metadata={"call_id": "c"}), task="t")
+    token = workspace_gate.set_run_context(
+        run_id="run-1",
+        session_id="s1",
+        user_id="user-1",
+        tenant_id="t1",
+        is_temporary=False,
+        user_message="t",
+        access="full",
+    )
+    try:
+        await pool[-1].func(SimpleNamespace(metadata={"call_id": "c"}), task="t")
+    finally:
+        workspace_gate.reset_run_context(token)
 
     assert captured["grant"] == "full"
 

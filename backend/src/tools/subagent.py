@@ -24,6 +24,11 @@
 # the opening line of its instructions — plus one usage sentence, because
 # that description is the only thing the parent model ever sees about the
 # persona it is offered.
+# Issue #778.  A delegated child gets the parent session's *unattended*
+# workspace authority (``workspace_gate.unattended_grant``) and nothing more:
+# the session level is the ceiling and an explicit persona grant can only
+# narrow it.  At ``ask`` that means no standing grant at all, whatever the
+# persona says — the session pauses for a human and the child cannot.
 # Issue #757.  Nesting is no longer hard-capped at one level: a child below
 # the depth ceiling keeps the sibling delegate tools (never its own persona
 # or an ancestor, and never past the tree's ``max_depth``), and every child
@@ -602,6 +607,10 @@ def _child_interrupted(child_id: str) -> Any:
 
     Issue #758 — a best-effort check: a Redis hiccup must never fail a running
     child, so an unavailable cache reads as "not interrupted".
+
+    Issue #777 — the flag is *consumed* by observing it: it is single-use for
+    the run it stops, so a later ``send_to_subagent`` on the same child starts
+    with a clean slate instead of dying on its first step.
     """
     import asyncio
 
@@ -609,9 +618,9 @@ def _child_interrupted(child_id: str) -> Any:
         if not child_id:
             return False
         try:
-            from ..core.redis import check_subagent_cancel
+            from ..core.redis import consume_subagent_cancel
 
-            return bool(await check_subagent_cancel(child_id))
+            return bool(await consume_subagent_cancel(child_id))
         except Exception:
             logger.debug("Subagent interrupt check failed", exc_info=True)
             return False
@@ -1542,6 +1551,17 @@ async def _run_child(
                 await _slot_ctx.__aexit__(None, None, None)
             except Exception:
                 logger.debug("Subagent slot release failed", exc_info=True)
+        # Issue #777 — the cancel flag is cleared on *every* terminal path
+        # (interrupted, failed, structured-output failure, cancelled, or a
+        # normal completion), not only on success: a flag left behind would
+        # stop the next ``send_to_subagent`` on this child at its first step.
+        if child_id:
+            try:
+                from ..core.redis import clear_subagent_cancel
+
+                await clear_subagent_cancel(child_id)
+            except Exception:
+                logger.debug("Subagent interrupt flag clear failed", exc_info=True)
         workspace_gate.end_child_run(child_token)
 
     child_text = "".join(text_parts).strip()
@@ -1712,13 +1732,8 @@ async def _run_child(
         steps=step_count,
     )
     # Issue #758 — the interrupt flag is single-use for the run it stopped.
-    if child_id:
-        try:
-            from ..core.redis import clear_subagent_cancel
-
-            await clear_subagent_cancel(child_id)
-        except Exception:
-            logger.debug("Subagent interrupt flag clear failed", exc_info=True)
+    # Issue #777 — that clear now happens on every terminal path in the
+    # ``finally`` block above, so a success run no longer has to do it itself.
     # Issue #758 — the child id trailer is added by the delegate wrapper
     # (``_with_child_id_trailer``) so a continued child's answer, which already
     # knows its id, does not repeat it.

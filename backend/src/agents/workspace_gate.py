@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -672,6 +673,115 @@ def _parse_helper_error(exc: BaseException) -> tuple[str, dict[str, Any], dict[s
     return code, error, data if isinstance(data, dict) else {}
 
 
+#: Issue #779 — one actionable sentence appended to a named helper refusal, so
+#: a small local child model can choose another route instead of retrying the
+#: same call until its step cap.  Codes not listed here get no hint.
+WORKSPACE_ERROR_HINTS: dict[str, str] = {
+    "not_a_directory": (
+        "path must be a directory; use the parent directory or "
+        "workspace_read_file"
+    ),
+    "path_not_found": (
+        "that path does not exist in the workspace; check workspace_list_dir "
+        "or the path spelling"
+    ),
+    "not_a_regular_file": "that path is not a regular file",
+    "path_not_allowed": "that path is refused by the workspace confinement",
+    "path_traversal": "a path may never leave the workspace root",
+    "outside_workspace": "a path may never leave the workspace root",
+    "path_permission_denied": "the workspace helper cannot access that path",
+    "stale_patch": (
+        "re-read the file with workspace_read_file and retry with its current "
+        "sha256"
+    ),
+    "invalid_pattern": "the pattern is not a valid Go regular expression",
+    "invalid_glob": "the glob is not a valid path pattern",
+    "approval_required": (
+        "the workspace gate did not recognise this request; do not retry it"
+    ),
+    "internal_error": "the workspace helper failed unexpectedly",
+}
+
+
+def helper_error_text(exc: BaseException) -> str:
+    """Render one helper/workspace refusal in the gate's own error grammar.
+
+    Issue #779 — MAF turns any exception raised by a FunctionTool into the
+    opaque ``"Error: Function failed."``, so the named helper code was lost.
+    Every workspace refusal therefore reaches the model as the same
+    ``Error: <code> - <sentence>[. <hint>]`` text the gate itself returns, and
+    an unparsable payload is still named (``tool_error``) rather than dropped.
+    Never raises.
+    """
+
+    parsed = _parse_helper_error(exc)
+    if parsed is not None:
+        code, error, _data = parsed
+        message = str(error.get("message") or "").strip().rstrip(".")
+        text = f"Error: {code}"
+        if message:
+            text = f"{text} - {message}"
+        hint = WORKSPACE_ERROR_HINTS.get(code)
+        if hint:
+            text = f"{text}. {hint}"
+        return text
+    return f"Error: tool_error - {_exception_detail(exc)}"
+
+
+def install_error_surface(mcp_tool: Any) -> int:
+    """Make every workspace tool return its refusal as text (Issue #779).
+
+    The helper answers a refusal as an MCP ``isError`` result carrying
+    ``{"error": {"code", "message"}}``; MAF's MCP client converts that into a
+    ``ToolExecutionException``, and MAF renders any exception raised out of a
+    FunctionTool as ``"Error: Function failed."``.  Installing this surface
+    *outside* the gate (and outside every ungated tool such as ``search`` or
+    ``read_file``) converts that exception back into the named error text.
+
+    Returns the number of tools wrapped.  Never touches a tool already wrapped
+    (``_phub_error_surface``), so a reconnect cannot double-wrap.
+    """
+
+    wrapped = 0
+    for function_tool in list(getattr(mcp_tool, "_functions", None) or []):
+        if getattr(function_tool, "_phub_error_surface", False):
+            continue
+        original = getattr(function_tool, "func", None)
+        if not callable(original):
+            continue
+
+        async def surfaced(
+            *args: Any,
+            _original: Any = original,
+            **kwargs: Any,
+        ) -> Any:
+            try:
+                result = _original(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+            except (UserInputRequiredException, asyncio.CancelledError):
+                raise
+            except ToolExecutionException as exc:
+                return helper_error_text(exc)
+
+        surfaced.__name__ = getattr(original, "__name__", "workspace_tool")
+        surfaced.__doc__ = getattr(original, "__doc__", None)
+        surfaced.__module__ = getattr(original, "__module__", __name__)
+        surfaced.__qualname__ = getattr(original, "__qualname__", surfaced.__name__)
+        function_tool.func = surfaced
+        function_tool._phub_error_surface = True
+        wrapped += 1
+
+    if wrapped:
+        logger.info(
+            "Installed workspace error surface on %d tool(s) for connection %s",
+            wrapped,
+            _connection_meta(mcp_tool).get("id"),
+        )
+    return wrapped
+
+
 def _connection_meta(mcp_tool: Any) -> dict[str, Any]:
     meta = getattr(mcp_tool, "_phub_workspace_meta", None)
     if isinstance(meta, dict) and meta.get("id"):
@@ -771,8 +881,11 @@ def install_workspace_gate(mcp_tool: Any) -> int:
 
     Internal helper tools (currently ``apply_plan``) are removed from the
     model-visible function list first; the hub still calls them by name.
-    Returns the number of tools wrapped.  The output-cap wrapper is installed
-    afterwards by the runner (gate inside, cap outside).
+    Returns the number of gated tools wrapped.  Every remaining model-visible
+    workspace tool (gated or not) also gets the error surface of
+    :func:`install_error_surface` (Issue #779), so a helper refusal reaches the
+    model as the named ``Error: <code> - …`` text.  The output-cap wrapper is
+    installed afterwards by the runner (gate and surface inside, cap outside).
     """
 
     functions = getattr(mcp_tool, "_functions", None)
@@ -842,6 +955,11 @@ def install_workspace_gate(mcp_tool: Any) -> int:
             wrapped,
             _connection_meta(mcp_tool).get("id"),
         )
+    # Issue #779 — the error surface goes outside the gate so that a helper
+    # refusal the gate re-raises (or any refusal from an ungated workspace
+    # tool) still reaches the model as the named error text, never as MAF's
+    # opaque "Error: Function failed.".
+    install_error_surface(mcp_tool)
     return wrapped
 
 
@@ -2259,10 +2377,10 @@ async def _execute_grant(
             parsed = _parse_helper_error(exc)
             code = parsed[0] if parsed is not None else "tool_error"
             error_code = code
-            text = str(exc)
-            result_text = f"Error: the approved command was not executed ({code})."
-            if text and text != result_text:
-                result_text = f"{result_text}\n{text}"
+            # Issue #779 — the fabricated function-result pair carries the
+            # named refusal in the gate's own error grammar (the resume
+            # instruction above already explains that the command did not run).
+            result_text = helper_error_text(exc)
         except Exception as exc:  # noqa: BLE001 - resume must continue
             error_code = type(exc).__name__
             result_text = (

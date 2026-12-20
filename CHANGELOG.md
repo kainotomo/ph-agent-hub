@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.7.5] — 2026-12-20
+
+### Fixed
+
+- **Scheduled tasks now actually execute (Issue #782)** —
+  `execute_scheduled_task()` initialised the run status from
+  `ScheduledTask.STATE_FAILED`, a constant the model does not define (it has
+  only `STATE_ACTIVE`, `STATE_PAUSED`, `STATE_DELETED`), so every due task
+  raised `AttributeError` before the `try:` block: no session created, no
+  autopilot run, `last_run_status`/`last_run_error` left NULL, no
+  notification, and the task re-claimed every `SCHEDULER_CLAIM_TTL_SECONDS`
+  instead of being rescheduled from its cron expression.  The status now
+  starts as the plain string `"FAILED"`, matching the `"SUCCESS"`/`"FAILED"`
+  values `record_run_result()` and `last_run_status` already use.  New
+  regression tests in `backend/tests/test_scheduler_executor.py` cover the
+  success and the failure path with a mocked autopilot.
+
 ## [4.7.4] — 2026-12-20
 
 ### Fixed

@@ -74,7 +74,7 @@ describe("serverErrorMessage", () => {
     const response = new Response("Internal Server Error", {
       status: 500,
       headers: { "Content-Type": "text/plain; charset=utf-8" },
-    );
+    });
 
     await expect(serverErrorMessage(response)).resolves.toBeNull();
   });

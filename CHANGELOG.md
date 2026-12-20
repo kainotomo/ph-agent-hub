@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.2] — 2026-12-20
+
+### Fixed
+
+- **The frontend image no longer fails to build (a syntax error in a test file)** — the
+  `serverErrorMessage` test added in 4.8.1 closed its `new Response(...)` call with `);` instead
+  of `});` in `frontend/src/shared/utils/http.test.ts`, so `tsc` — which `npm run build` runs in
+  `frontend/Dockerfile.prod` and which type-checks `src` including tests — stopped with
+  `error TS1136: Property assignment expected` and the frontend image could not be built.  The
+  call is closed correctly; the three frontend suites touched by 4.8.1 (60 tests) and
+  `frontend/Dockerfile.prod` now build clean.
+
 ## [4.8.1] — 2026-12-20
 
 ### Fixed

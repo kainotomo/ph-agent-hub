@@ -14,7 +14,7 @@ import {
 } from "@microsoft/fetch-event-source";
 import { getToken, refreshAccessToken } from "../../../services/api";
 import { useStreamingContext } from "../../../providers/StreamingProvider";
-import { describeHttpError, readJsonResponse } from "../../../shared/utils/http";
+import { describeHttpError, readJsonResponse, serverErrorMessage } from "../../../shared/utils/http";
 
 const BASE_URL = import.meta.env.VITE_API_URL || "/api";
 
@@ -829,10 +829,22 @@ export function useStream(apiPrefix: string = "chat") {
                 handlers.onClose?.();
                 return;
               }
+              // Issue #788 — a rejected start (422 attachment guard, 413
+              // too-large, …) carries an actionable `detail`.  Prefer it over
+              // the bare HTTP status; keep the generic sentence otherwise.
+              let serverDetail: string | null = null;
+              if (!response.ok) {
+                try {
+                  serverDetail = await serverErrorMessage(response.clone());
+                } catch {
+                  serverDetail = null;
+                }
+              }
               handlers.onError?.(
-                response.ok
-                  ? "The server did not start a response stream. Please try again."
-                  : `The server could not start the response (HTTP ${response.status}). Please try again.`,
+                serverDetail ||
+                  (response.ok
+                    ? "The server did not start a response stream. Please try again."
+                    : `The server could not start the response (HTTP ${response.status}). Please try again.`),
                 "",
               );
               handlers.onClose?.();
@@ -1250,8 +1262,18 @@ export function useStream(apiPrefix: string = "chat") {
                 handlers.onClose?.();
                 return;
               }
+              // Issue #788 — show the server's own sentence when there is one.
+              let resumeDetail: string | null = null;
+              if (!response.ok) {
+                try {
+                  resumeDetail = await serverErrorMessage(response.clone());
+                } catch {
+                  resumeDetail = null;
+                }
+              }
               handlers.onError?.(
-                `Could not resume the response (HTTP ${response.status}). Please try again.`,
+                resumeDetail ||
+                  `Could not resume the response (HTTP ${response.status}). Please try again.`,
                 "",
               );
               handlers.onClose?.();

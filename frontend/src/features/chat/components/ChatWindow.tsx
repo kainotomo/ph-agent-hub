@@ -2765,6 +2765,110 @@ export const ChatWindow = React.memo(function ChatWindow({
     return assistantMessages[assistantMessages.length - 1]?.id ?? null;
   }, [displayMessages]);
 
+  // ---- Issue #784: the composer on a phone is two lines -------------------
+  // After the Chat | Plan | Goal control moved beside the message field, a
+  // single row left the field almost no width on a phone.  Mobile renders a
+  // tools row (mode control, Goal BG button, attach button) above the message
+  // row (text field + send button).  Desktop keeps one row, unchanged.
+  const showComposerMode = !demo && !widget && !editingMsgId && !isTemporary;
+  const showAttachButton = featureFlags.file_upload ?? true;
+  const sendLabel = editingMsgId
+    ? "Edit & Send"
+    : isAutopilotMode
+    ? "Start Autopilot"
+    : isPlanMode
+    ? "Plan"
+    : "Send";
+
+  const composerModeControl = showComposerMode ? (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: isMobile ? "row" : "column",
+        alignItems: isMobile ? "center" : undefined,
+        gap: isMobile ? 6 : 2,
+      }}
+    >
+      {/* Composer mode (Issue #762): Chat | Plan | Goal, plus the
+          background sub-option of Goal (Issue #449) */}
+      <Segmented
+        size="small"
+        value={isPlanMode ? "plan" : isAutopilotMode ? "goal" : "chat"}
+        onChange={(value) =>
+          setComposerMode(value as "chat" | "plan" | "goal")
+        }
+        options={[
+          { label: "Chat", value: "chat", title: "Answer normally" },
+          {
+            label: "Plan",
+            value: "plan",
+            title:
+              "Plan mode: answer with an implementation plan. Write-capable tools are removed for this answer.",
+          },
+          {
+            label: "Goal",
+            value: "goal",
+            title:
+              "Goal mode: work autonomously toward the objective until it is done",
+          },
+        ]}
+        style={{ fontSize: 11 }}
+      />
+      {/* Background mode toggle (Issue #449) — only when autopilot is active */}
+      {isAutopilotMode && (
+        <Button
+          size="small"
+          type={isBackgroundMode ? "primary" : "default"}
+          onClick={() => setIsBackgroundMode(!isBackgroundMode)}
+          title={
+            isBackgroundMode
+              ? "Disable background mode"
+              : "Run in background: task continues after you close"
+          }
+          style={{
+            fontSize: 11,
+            padding: "0 6px",
+            height: 22,
+            lineHeight: "20px",
+            background: isBackgroundMode ? "#722ed1" : undefined,
+            borderColor: isBackgroundMode ? "#722ed1" : undefined,
+            color: isBackgroundMode ? "#fff" : undefined,
+          }}
+        >
+          {isBackgroundMode ? "BG ON" : "BG"}
+        </Button>
+      )}
+    </div>
+  ) : null;
+
+  const composerAttachButton = showAttachButton ? (
+    <Upload
+      multiple
+      showUploadList={false}
+      beforeUpload={async (file) => {
+        await handleFileUpload(file);
+        return false;
+      }}
+      disabled={streaming || !!editingMsgId}
+      accept={
+        ".pdf,.csv,.txt,.md,.json,.png,.jpg,.jpeg,.gif,.webp,.xlsx,.docx,.pptx," +
+        "application/pdf,text/csv,text/plain,text/markdown," +
+        "application/json,image/png,image/jpeg,image/gif,image/webp," +
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet," +
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document," +
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+      }
+    >
+      <Button
+        size={isMobile ? "small" : undefined}
+        icon={<PaperClipOutlined />}
+        disabled={streaming || !!editingMsgId}
+        loading={uploading}
+        title="Attach files"
+      />
+    </Upload>
+  ) : null;
+
   return (
     <ComposerReferenceContext.Provider value={composerReferenceApi}>
       <div
@@ -3636,86 +3740,29 @@ export const ChatWindow = React.memo(function ChatWindow({
           </div>
         )}
 
-        <div style={{ display: "flex", alignItems: "flex-end", gap: 8, width: "100%" }}>
-          {/* Composer mode (Issue #762): Chat | Plan | Goal, plus the
-              background sub-option of Goal (Issue #449) */}
-          {!demo && !widget && !editingMsgId && !isTemporary ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              <Segmented
-                size="small"
-                value={isPlanMode ? "plan" : isAutopilotMode ? "goal" : "chat"}
-                onChange={(value) =>
-                  setComposerMode(value as "chat" | "plan" | "goal")
-                }
-                options={[
-                  { label: "Chat", value: "chat", title: "Answer normally" },
-                  {
-                    label: "Plan",
-                    value: "plan",
-                    title:
-                      "Plan mode: answer with an implementation plan. Write-capable tools are removed for this answer.",
-                  },
-                  {
-                    label: "Goal",
-                    value: "goal",
-                    title:
-                      "Goal mode: work autonomously toward the objective until it is done",
-                  },
-                ]}
-                style={{ fontSize: 11 }}
-              />
-              {/* Background mode toggle (Issue #449) — only when autopilot is active */}
-              {isAutopilotMode && (
-                <Button
-                  size="small"
-                  type={isBackgroundMode ? "primary" : "default"}
-                  onClick={() => setIsBackgroundMode(!isBackgroundMode)}
-                  title={
-                    isBackgroundMode
-                      ? "Disable background mode"
-                      : "Run in background: task continues after you close"
-                  }
-                  style={{
-                    fontSize: 11,
-                    padding: "0 6px",
-                    height: 22,
-                    lineHeight: "20px",
-                    background: isBackgroundMode ? "#722ed1" : undefined,
-                    borderColor: isBackgroundMode ? "#722ed1" : undefined,
-                    color: isBackgroundMode ? "#fff" : undefined,
-                  }}
-                >
-                  {isBackgroundMode ? "BG ON" : "BG"}
-                </Button>
-              )}
-            </div>
-          ) : null}
-          {(featureFlags.file_upload ?? true) && (
-            <Upload
-              multiple
-              showUploadList={false}
-              beforeUpload={async (file) => {
-                await handleFileUpload(file);
-                return false;
-              }}
-              disabled={streaming || !!editingMsgId}
-              accept={
-                ".pdf,.csv,.txt,.md,.json,.png,.jpg,.jpeg,.gif,.webp,.xlsx,.docx,.pptx," +
-                "application/pdf,text/csv,text/plain,text/markdown," +
-                "application/json,image/png,image/jpeg,image/gif,image/webp," +
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet," +
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document," +
-                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-              }
-            >
-              <Button
-                icon={<PaperClipOutlined />}
-                disabled={streaming || !!editingMsgId}
-                loading={uploading}
-                title="Attach files"
-              />
-            </Upload>
-          )}
+        {isMobile && (showComposerMode || showAttachButton) && (
+          <div
+            data-testid="composer-tools-row"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              width: "100%",
+              marginBottom: 8,
+            }}
+          >
+            {composerModeControl}
+            {composerAttachButton}
+          </div>
+        )}
+        <div
+          data-testid="composer-message-row"
+          style={{ display: "flex", alignItems: "flex-end", gap: 8, width: "100%" }}
+        >
+          {/* Issue #784 — on mobile the composer tooling sits in the tools row
+              above, so the message field keeps the full width. */}
+          {!isMobile && composerModeControl}
+          {!isMobile && composerAttachButton}
           <div style={{ flex: 1, minWidth: 0, position: "relative" }}>
             {mentions.open && (
               <ComposerFilePicker
@@ -3793,8 +3840,10 @@ export const ChatWindow = React.memo(function ChatWindow({
                   danger
                   icon={<StopOutlined />}
                   onClick={handleStop}
+                  aria-label={isMobile ? "Stop" : undefined}
+                  title={isMobile ? "Stop" : undefined}
                 >
-                  Stop
+                  {isMobile ? undefined : "Stop"}
                 </Button>
               ) : (
                 <Button
@@ -3813,14 +3862,10 @@ export const ChatWindow = React.memo(function ChatWindow({
               icon={editingMsgId ? <EditOutlined /> : isAutopilotMode ? <RobotOutlined /> : <SendOutlined />}
               onClick={handleSend}
               disabled={!inputValue.trim()}
+              aria-label={isMobile ? sendLabel : undefined}
+              title={isMobile ? sendLabel : undefined}
             >
-              {editingMsgId
-                ? "Edit & Send"
-                : isAutopilotMode
-                ? "Start Autopilot"
-                : isPlanMode
-                ? "Plan"
-                : "Send"}
+              {isMobile ? undefined : sendLabel}
             </Button>
           )}
         </div>

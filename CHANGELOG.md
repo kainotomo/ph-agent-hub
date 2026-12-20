@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.0] — 2026-12-20
+
+### Changed
+
+- **The mobile composer is now two lines (Issue #784)** — after the Chat | Plan | Goal control
+  arrived beside the message field, the single-line input area on a phone left the message
+  field almost no width.  On mobile the composer renders a tools row above the message row:
+  the mode control (with the Goal **BG** button) and the attach button on the first line, the
+  message field and the send button on the second; send and stop are icon-only on mobile
+  (`aria-label` keeps the accessible name).  Desktop is unchanged.  New tests in
+  `frontend/src/features/chat/components/ChatWindow.test.tsx`.
+
 ## [4.7.5] — 2026-12-20
 
 ### Fixed

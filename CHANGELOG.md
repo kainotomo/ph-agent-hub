@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.1] — 2026-12-20
+
+### Fixed
+
+- **The auto-summary card had no text (Issue #785)** — a compaction summary is stored as a
+  `sender: "system"` message, but `MessageBubble` rendered only the yellow **Summary** badge:
+  the body read its text from the user path and from the assistant process steps, so a system
+  message always produced an empty card.  System bubbles now render their text as markdown,
+  collapse behind **Show more** when long, and stay expanded while they are the newest message.
+  New tests in `frontend/src/features/chat/components/MessageBubble.test.tsx`.
+- **An image attachment on a non-vision model reported only "HTTP 422" (Issue #788)** — the chat
+  start rejection (`POST /chat/session/:id/message`) answered with a JSON `detail` that
+  `useStream` discarded, so the user saw `The server could not start the response (HTTP 422)`.
+  `useStream` now reads the body through the new `serverErrorMessage` helper
+  (`frontend/src/shared/utils/http.ts`) and shows the server's own sentence for a new turn and
+  for a resumed stream, keeping the generic message as the fallback.  The DeepSeek image guard
+  now answers *"This model cannot accept an image attachment. Remove the image, or attach a PDF
+  or text file instead."* with `code: "image_attachment_unsupported"`.  New tests in
+  `frontend/src/features/chat/hooks/useStream.test.ts`,
+  `frontend/src/shared/utils/http.test.ts` and `backend/tests/test_chat_api.py`.
+
 ## [4.8.0] — 2026-12-20
 
 ### Changed

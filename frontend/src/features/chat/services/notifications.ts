@@ -88,6 +88,8 @@ export interface RecordRunNotificationPayload {
   session_id: string;
   outcome: "completed" | "failed";
   started_at?: string | null;
+  /** The run that finished — the backend's idempotency key (Issue #793). */
+  run_id?: string | null;
 }
 
 export function recordRunFinishedNotification(

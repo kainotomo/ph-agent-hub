@@ -39,6 +39,7 @@ import {
   UnreadCountResponse,
 } from "../../features/chat/services/notifications";
 import { useNavigate } from "react-router-dom";
+import { parseServerDate } from "../utils/datetime";
 
 const { Text, Paragraph } = Typography;
 
@@ -60,7 +61,7 @@ const STATUS_ICONS: Record<string, React.ReactNode> = {
 
 function timeAgo(dateStr: string): string {
   const now = Date.now();
-  const then = new Date(dateStr).getTime();
+  const then = parseServerDate(dateStr).getTime();
   const diffMs = now - then;
   const diffSec = Math.floor(diffMs / 1000);
   if (diffSec < 60) return "just now";
@@ -70,7 +71,7 @@ function timeAgo(dateStr: string): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDay = Math.floor(diffHr / 24);
   if (diffDay < 7) return `${diffDay}d ago`;
-  return new Date(dateStr).toLocaleDateString();
+  return parseServerDate(dateStr).toLocaleDateString();
 }
 
 // ---------------------------------------------------------------------------

@@ -150,6 +150,31 @@ describe("NotificationBell — clear read", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("reads an offset-less timestamp as UTC when showing the age", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-12-21T05:35:35Z"));
+    mocks.getUnreadCount.mockResolvedValue({ count: 1 });
+    mocks.listNotifications.mockResolvedValue({
+      items: [
+        {
+          ...unreadNotification,
+          // No zone designator: MariaDB handed the old API a naive value.
+          created_at: "2026-12-21T05:30:35",
+        },
+      ],
+      total: 1,
+    });
+
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      renderBell();
+      await openBell(user);
+      expect(await screen.findByText("5m ago")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps Clear read available when deletion fails", async () => {
     mocks.getUnreadCount.mockResolvedValue({ count: 1 });
     mocks.listNotifications.mockResolvedValue({

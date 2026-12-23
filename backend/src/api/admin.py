@@ -186,6 +186,7 @@ from ..services.workflow_reference_service import (
     assert_definition_references,
 )
 from ..services.workflow_checkpoint_service import count_paused_runs
+from ..core.schemas import UtcDatetime, iso_utc, to_naive_utc
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -208,7 +209,7 @@ class UsageLogResponse(BaseModel):
     tokens_out: int
     cache_hit_tokens: int | None = None
     cost: float | None = None
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -226,7 +227,7 @@ class AuditLogResponse(BaseModel):
     target_id: str | None
     payload: dict | None
     ip_address: str | None
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -252,8 +253,8 @@ class TenantResponse(BaseModel):
     balance_euros: float | None = None
     warning_threshold_eur: float | None = None
     balance_warning: bool = False
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
     total_tokens_in: int = 0
     total_tokens_out: int = 0
     total_cost: float = 0.0
@@ -285,8 +286,8 @@ class UserResponse(BaseModel):
     role: str
     tenant_id: str
     is_active: bool
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
     total_tokens_in: int = 0
     total_tokens_out: int = 0
     total_cost: float = 0.0
@@ -408,8 +409,8 @@ class ModelResponse(BaseModel):
     input_price_per_1m: float | None = None
     output_price_per_1m: float | None = None
     cache_hit_price_per_1m: float | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -459,8 +460,8 @@ class ToolResponse(BaseModel):
     enabled: bool
     approval_required: bool
     is_public: bool
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -515,8 +516,8 @@ class GroupResponse(BaseModel):
     id: str
     tenant_id: str
     name: str
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -759,7 +760,7 @@ class BalanceTransactionResponse(BaseModel):
     reason: str
     reference_type: str | None = None
     reference_id: str | None = None
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -1663,8 +1664,8 @@ class McpServerResponse(BaseModel):
     headers: dict | None = None  # masked values
     allowed_tools: list | None = None
     enabled: bool
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -1993,9 +1994,9 @@ class A2aServerResponse(BaseModel):
     oauth2_scopes: str | None = None
     oauth2_tokens_status: str | None = None  # "authorized" | "expired" | "none" | None
     agent_card_cache: dict | None = None
-    agent_card_cached_at: datetime | None = None
-    created_at: datetime
-    updated_at: datetime
+    agent_card_cached_at: UtcDatetime | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -2365,7 +2366,7 @@ class A2aCallLogResponse(BaseModel):
     latency_ms: int | None = None
     retry_count: int = 0
     error_message: str | None = None
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -2513,8 +2514,8 @@ class AdminTemplateResponse(BaseModel):
     scope: str
     assigned_user_id: str | None
     agent_config: dict | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -2737,8 +2738,8 @@ class AdminSkillResponse(BaseModel):
     constraints: list[str] | None = None
     success_criteria: str | None = None
     agent_config: dict | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
     tool_ids: list[str] = []
 
     model_config = {"from_attributes": True}
@@ -2780,8 +2781,8 @@ class WorkflowDefinitionResponse(BaseModel):
     signature_hash: str | None
     created_by: str | None
     updated_by: str | None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -3390,8 +3391,10 @@ async def get_usage(
         user_id=user_id,
         search=search,
         provider=provider,
-        date_from=date_from,
-        date_to=date_to,
+        # The browser sends ``date_from``/``date_to`` with a ``Z`` suffix;
+        # the MariaDB DATETIME column needs the naive-UTC form (Issue #793).
+        date_from=to_naive_utc(date_from) if date_from else None,
+        date_to=to_naive_utc(date_to) if date_to else None,
         sort_by=sort_by,
         sort_dir=sort_dir,
         page=page,
@@ -3999,8 +4002,8 @@ class AdminMemoryResponse(BaseModel):
     key: str
     value: str
     source: str
-    created_at: datetime
-    updated_at: datetime | None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime | None
 
     model_config = {"from_attributes": True}
 
@@ -4179,8 +4182,8 @@ class AdminSessionResponse(BaseModel):
     is_pinned: bool
     is_temporary: bool
     tags: list[dict] = []
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -4558,7 +4561,7 @@ async def get_license_status_endpoint(
         status=status.value,
         licensee=info.licensee if info else None,
         max_tenants=info.max_tenants if info else None,
-        expires_at=info.expires_at.isoformat() if info else None,
+        expires_at=iso_utc(info.expires_at) if info else None,
         tenant_count=total,
         tenant_limit=display_limit,
     )
@@ -4728,8 +4731,8 @@ class EmbedConfigAdminResponse(BaseModel):
     default_skill_id: str | None = None
     default_template_id: str | None = None
     guest_token: str | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 

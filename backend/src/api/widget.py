@@ -31,6 +31,7 @@ from ..core.redis import (
 )
 from ..services.embed_service import get_embed_config_by_token
 from ..core.redis import get_follow_up_questions as _get_follow_up_questions
+from ..core.schemas import UtcDatetime, iso_utc
 
 router = APIRouter(prefix="/widget", tags=["widget"])
 
@@ -79,7 +80,7 @@ class WidgetMessageResponse(BaseModel):
     session_id: str
     role: str
     content: str
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -133,8 +134,8 @@ async def get_widget_config(
         "thinking_enabled": False,
         "temperature": None,
         "active_tool_ids": [],
-        "created_at": now.isoformat(),
-        "updated_at": now.isoformat(),
+        "created_at": iso_utc(now),
+        "updated_at": iso_utc(now),
     }
     await store_temp_session(session_id, data)
 

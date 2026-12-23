@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.dependencies import get_current_user, get_db
 from ..core.exceptions import NotFoundError, ValidationError
+from ..core.schemas import iso_utc
 from ..db.orm.users import User as UserORM
 from ..db.orm.tools import Tool as ToolORM
 from ..services.credential_service import (
@@ -116,8 +117,8 @@ def _cred_to_response(
         is_default=cred.is_default,
         status=cred.status,
         public_config=_svc_public_config_for(cred),
-        created_at=cred.created_at.isoformat() if cred.created_at else "",
-        updated_at=cred.updated_at.isoformat() if cred.updated_at else "",
+        created_at=iso_utc(cred.created_at) or "",
+        updated_at=iso_utc(cred.updated_at) or "",
     )
 
 

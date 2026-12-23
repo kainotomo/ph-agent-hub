@@ -185,6 +185,8 @@ class TestListA2aCallLogs:
         body = response.json()
         assert body["total"] == 5
         assert len(body["items"]) == 2
+        # Issue #793 — admin response timestamps carry the UTC zone.
+        assert body["items"][0]["created_at"].endswith("Z")
         assert body["page"] == 1
         assert body["total_pages"] == 3
 

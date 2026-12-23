@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel
+
+from ..core.schemas import UtcDatetime
 
 
 class NotificationResponse(BaseModel):
@@ -18,7 +19,7 @@ class NotificationResponse(BaseModel):
     reference_id: str | None = None
     reference_type: str | None = None
     is_read: bool
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -42,7 +43,9 @@ class RecordRunNotificationRequest(BaseModel):
 
     session_id: str
     outcome: Literal["completed", "failed"]
-    started_at: datetime | None = None
+    started_at: UtcDatetime | None = None
+    run_id: str | None = None
+    """The run that finished (``chat_runs.id``) — the idempotency key."""
 
 
 class RecordRunNotificationResponse(BaseModel):

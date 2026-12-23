@@ -17,6 +17,7 @@ from ..db.orm.users import User as UserORM
 from ..services import audit_service, memory_service
 from ..services.memory_service import MEMORY_KEY_MAX_CHARS, MEMORY_VALUE_MAX_CHARS
 from sqlalchemy.ext.asyncio import AsyncSession
+from ..core.schemas import UtcDatetime
 
 logger = logging.getLogger(__name__)
 
@@ -55,14 +56,14 @@ class MemoryResponse(BaseModel):
     key: str
     value: str
     source: str
-    created_at: datetime
-    updated_at: datetime | None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime | None
 
     model_config = {"from_attributes": True}
 
 
 class MemoryExportResponse(BaseModel):
-    exported_at: datetime
+    exported_at: UtcDatetime
     count: int
     entries: list[MemoryResponse]
 

@@ -817,6 +817,8 @@ Notifications are created for background task completion, scheduled task events,
 
 Chat runs also produce a record when they end while nobody is watching (`services/run_notifications.py`): failures are recorded whenever the user's notifications are enabled, and successful completions only when no browser was subscribed to the run's stream and the run lasted at least `NOTIFY_MIN_COMPLETED_SECONDS` (default `60`). These records point at a session (`reference_type = "session"`) and are gated by the user's notification preferences below.
 
+Two writers can report the same finished run — that catch-up path and the browser's `POST /notifications/run-finished` — so run records carry a `dedupe_key` (`chat_run:<run_id>`, Issue #793) under a unique index on `(user_id, dedupe_key)`. `services/notification_service.create_notification` performs the insert inside a savepoint and returns `None` when the key already exists, which makes the write idempotent even when both requests arrive at once. Records created without a key (`TASK_*`, `TASK_SCHEDULED_*`) are unaffected: MariaDB allows many NULLs in a unique index.
+
 Per-user preferences live in the `users.notification_prefs` JSON column and are normalised by `services/user_preferences.py`:
 
 ```
@@ -838,6 +840,16 @@ This is implemented via Pydantic's `model_dump(exclude_unset=True)`, which retur
 **Before this convention** (legacy pattern), `PUT` endpoints used `if val is not None` guards that treated explicit `null` the same as omission, making it impossible for clients to clear nullable fields.
 
 > Use `PATCH` semantics with `PUT`: send only the fields you want to change. See `backend/src/core/schemas.py` for the shared utility.
+
+### **3.22.1 Datetime serialization** *(Issue #793)*
+
+MariaDB's `DATETIME` carries no zone: the columns hold UTC, but SQLAlchemy hands back a **naive** `datetime`. Pydantic would then serialize it without an offset and the browser would read the string as *local* time (a UTC+2 user saw every timestamp two hours old). Three helpers in `backend/src/core/schemas.py` keep the wire format unambiguous:
+
+- **`UtcDatetime`** — the type every datetime field of a response model under `src/api/` and `src/models/` uses. In Python it is still a `datetime`; in JSON it is `...Z`, and the OpenAPI field stays `string` / `date-time`. `tests/test_datetime_serialization.py` fails if a Pydantic model reintroduces a bare `datetime` field.
+- **`iso_utc(value)`** — the same format for fields typed `str` (credentials, the session dict, RAG documents, the license `expires_at`, session export).
+- **`to_naive_utc(value)`** — for a client-supplied timestamp that gets bound to or compared against a column (the message-list cursor, admin `date_from` / `date_to`). Without it an aware `Z` value would reach a MariaDB bind.
+
+Request bodies and query params accept both forms: a naive value is treated as UTC (`as_utc`).
 
 ### **3.23 A2A Server** *(A2A Protocol — Inbound)*
 

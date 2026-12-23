@@ -134,7 +134,13 @@ describe("useSessionStatusStream", () => {
         jsonResponse({
           runs: [],
           finished: [
-            { session_id: "s1", run_id: "r1", outcome: "completed", revision: 41 },
+            {
+              session_id: "s1",
+              run_id: "r1",
+              outcome: "completed",
+              started_at: "2026-12-21T05:00:00Z",
+              revision: 41,
+            },
           ],
         }),
       );
@@ -163,6 +169,7 @@ describe("useSessionStatusStream", () => {
         run_id: "r1",
         state: "finished",
         outcome: "completed",
+        started_at: "2026-12-21T05:00:00Z",
         revision: 41,
       }),
     );

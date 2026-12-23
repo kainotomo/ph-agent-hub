@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel
+from ..core.schemas import UtcDatetime
 
 
 class BackgroundTaskResponse(BaseModel):
@@ -24,8 +25,8 @@ class BackgroundTaskResponse(BaseModel):
     cumulative_tokens_in: int = 0
     cumulative_tokens_out: int = 0
     error_message: str | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 

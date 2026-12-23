@@ -338,6 +338,8 @@ export function StreamingProvider({
             event.started_at ??
             runsRef.current[event.session_id]?.startedAt ??
             null,
+          run_id:
+            event.run_id ?? runsRef.current[event.session_id]?.runId ?? null,
         }).then(() => {
           queryClient.invalidateQueries({
             queryKey: ["notification-unread-count"],

@@ -57,6 +57,7 @@ from ..services import (
     workspace_service,
     workspace_terminals,
 )
+from ..core.schemas import UtcDatetime
 
 router = APIRouter(prefix="/workspace", tags=["workspace"])
 logger = logging.getLogger(__name__)
@@ -189,20 +190,20 @@ class WorkspaceConnectionResponse(BaseModel):
     credential_fingerprint: str | None = None
     # Issue #770 — whether this caller's key opted in to the trusted shell.
     credential_trusted_agent_shell: bool = False
-    last_used_at: datetime | None = None
+    last_used_at: UtcDatetime | None = None
     last_error: str | None = None
     # Issue #697 — state of the auto-installed remote helper.
     helper_version: str | None = None
     helper_protocol: str | None = None
     helper_sha256: str | None = None
-    helper_installed_at: datetime | None = None
-    helper_checked_at: datetime | None = None
+    helper_installed_at: UtcDatetime | None = None
+    helper_checked_at: UtcDatetime | None = None
     # Issue #732 — the helper build this hub expects, so the rail panel can
     # tell a stale helper from a healthy connection without an SSH probe.
     helper_expected_version: str | None = None
     helper_expected_protocol: str | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
 
 class WorkspaceConnectionListResponse(BaseModel):
@@ -217,8 +218,8 @@ class WorkspaceCredentialResponse(BaseModel):
     has_passphrase: bool
     # Issue #770 — trusted agent shell opt-in for this key.
     trusted_agent_shell: bool = False
-    created_at: datetime | None = None
-    updated_at: datetime | None = None
+    created_at: UtcDatetime | None = None
+    updated_at: UtcDatetime | None = None
 
 
 # =============================================================================

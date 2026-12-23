@@ -126,6 +126,8 @@ class TestListMemory:
         keys = [e["key"] for e in items]
         assert "k1" in keys
         assert "k2" in keys
+        # Issue #793 — response timestamps carry the UTC zone.
+        assert items[0]["created_at"].endswith("Z")
 
     async def test_list_memory_empty(
         self, async_client, auth_headers, test_user

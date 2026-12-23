@@ -555,6 +555,8 @@ class TestStatusAndSnapshot:
             assert finished[0]["run_id"] == run_id
             assert finished[0]["state"] == "finished"
             assert finished[0]["outcome"] == "completed"
+            # Issue #793 — the client needs the run's start time to dedupe.
+            assert "started_at" in finished[0]
         finally:
             await _cleanup(sid, test_user.id)
 

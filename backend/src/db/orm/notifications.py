@@ -8,6 +8,13 @@
 #
 # The frontend polls ``GET /notifications/unread-count`` for the badge
 # and displays recent notifications in a bell dropdown.
+#
+# Issue #793 — a finished run is reported by two independent writers (the
+# server's unattended catch-up and the browser's ``POST /run-finished``),
+# so a run-scoped ``dedupe_key`` (``chat_run:<run_id>``) plus a unique
+# index on ``(user_id, dedupe_key)`` makes the insert idempotent.  MariaDB
+# allows many NULLs in a unique index, so the ``TASK_*`` records created
+# without a key are unaffected.
 # =============================================================================
 
 from __future__ import annotations
@@ -15,7 +22,17 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, TextClause, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    TextClause,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.mysql import CHAR
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -24,6 +41,10 @@ from ..base import Base
 
 class Notification(Base):
     __tablename__ = "notifications"
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "dedupe_key", name="uq_notifications_user_dedupe"),
+    )
 
     # --- Type constants ---
     TYPE_TASK_COMPLETED = "TASK_COMPLETED"
@@ -76,6 +97,12 @@ class Notification(Base):
     reference_type: Mapped[str | None] = mapped_column(
         String(32), nullable=True,
         comment="Entity type: 'autopilot_run', 'session'",
+    )
+
+    # --- Idempotency (Issue #793) ---
+    dedupe_key: Mapped[str | None] = mapped_column(
+        String(64), nullable=True,
+        comment="Idempotency key, e.g. 'chat_run:<run_id>'",
     )
 
     # --- Read state ---

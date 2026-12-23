@@ -25,6 +25,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import settings
+from ..core.schemas import as_utc, iso_utc
 from ..db.orm.chat_runs import ChatRun
 from ..db.orm.messages import Message
 from .run_registry import (
@@ -52,12 +53,11 @@ def _as_aware(value: datetime | None) -> datetime | None:
     """MariaDB returns naive datetimes; treat them as UTC."""
     if value is None:
         return None
-    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return as_utc(value)
 
 
 def _iso(value: datetime | None) -> str | None:
-    aware = _as_aware(value)
-    return aware.isoformat().replace("+00:00", "Z") if aware else None
+    return iso_utc(value)
 
 
 def _parse_iso(value: Any) -> datetime | None:

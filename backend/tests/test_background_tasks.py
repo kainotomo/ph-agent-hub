@@ -695,12 +695,54 @@ class TestRecordRunNotification:
         assert item["is_read"] is False
         assert item["reference_id"] == test_session.id
         assert item["reference_type"] == "session"
+        # Issue #793 — the bell parses this; it must carry the UTC zone.
+        assert item["created_at"].endswith("Z")
 
         count_resp = await async_client.get(
             "/api/notifications/unread-count",
             headers=headers,
         )
         assert count_resp.json()["count"] == 1
+
+    async def test_is_idempotent_for_the_same_run_id(
+        self,
+        override_get_db,
+        async_client: httpx.AsyncClient,
+        auth_headers,
+        test_user,
+        test_session,
+        db_session: AsyncSession,
+    ) -> None:
+        """Issue #793 — the run id alone keeps the two writers to one row."""
+        await self._enable_notifications(db_session, test_user)
+        headers = auth_headers(test_user)
+        payload = {
+            "session_id": test_session.id,
+            "outcome": "completed",
+            "run_id": f"run-{uuid.uuid4().hex[:8]}",
+        }
+
+        first = await async_client.post(
+            "/api/notifications/run-finished", headers=headers, json=payload
+        )
+        second = await async_client.post(
+            "/api/notifications/run-finished", headers=headers, json=payload
+        )
+        assert first.json() == {"status": "ok", "created": True}
+        assert second.json() == {"status": "ok", "created": False}
+
+        list_resp = await async_client.get("/api/notifications", headers=headers)
+        assert list_resp.json()["total"] == 1
+
+        # A different run in the same session still gets its own record.
+        third = await async_client.post(
+            "/api/notifications/run-finished",
+            headers=headers,
+            json={**payload, "run_id": f"run-{uuid.uuid4().hex[:8]}"},
+        )
+        assert third.json() == {"status": "ok", "created": True}
+        list_resp = await async_client.get("/api/notifications", headers=headers)
+        assert list_resp.json()["total"] == 2
 
     async def test_is_idempotent_for_the_same_run(
         self,

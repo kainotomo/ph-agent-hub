@@ -40,6 +40,7 @@ from ..services.tenant_service import get_demo_tenant
 from ..services.upload_service import create_upload
 
 import logging
+from ..core.schemas import UtcDatetime, iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,7 @@ class DemoMessageResponse(BaseModel):
     session_id: str
     role: str
     content: str
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -98,7 +99,7 @@ class FileUploadResponse(BaseModel):
     original_filename: str
     content_type: str
     size_bytes: int
-    created_at: datetime
+    created_at: UtcDatetime
     embedding_warning: str | None = None
     """If set, the embedding API was unavailable and TF-IDF fallback was used."""
 
@@ -206,8 +207,8 @@ async def create_demo_session(
         "thinking_enabled": False,
         "temperature": None,
         "active_tool_ids": [],
-        "created_at": now.isoformat(),
-        "updated_at": now.isoformat(),
+        "created_at": iso_utc(now),
+        "updated_at": iso_utc(now),
     }
     await store_temp_session(session_id, data, ttl=settings.DEMO_SESSION_TTL_SECONDS)
 

@@ -19,6 +19,7 @@ from ..services.prompt_service import (
     list_prompts as _svc_list_prompts,
     update_prompt as _svc_update_prompt,
 )
+from ..core.schemas import UtcDatetime
 
 router = APIRouter(prefix="/prompts", tags=["prompts"])
 
@@ -50,8 +51,8 @@ class PromptResponse(BaseModel):
     title: str
     description: str
     content: str
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 

@@ -15,8 +15,12 @@
 #   * cancelled / lost → never (user-initiated or unclean shutdown)
 #
 # Records point at the *session* (``reference_type="session"``) so the bell
-# can navigate to it.  Duplicates are detected by comparing the newest
-# record of the same type and session with the run start time.
+# can navigate to it.  Duplicates are detected by the run-scoped
+# ``dedupe_key`` (``chat_run:<run_id>``, backed by a unique index) when the
+# run id is known — that is what stops the server catch-up and the browser's
+# ``POST /run-finished`` from writing the same run twice.  Without a run id
+# the older rule applies: compare the newest record of the same type and
+# session with the run start time.
 #
 # Every entry point swallows its own failures: a notification problem must
 # never change how a run ends.
@@ -31,6 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import settings
+from ..core.schemas import as_utc
 from ..db.orm.notifications import Notification
 from ..db.orm.sessions import Session as SessionORM
 from .notification_service import create_notification
@@ -71,7 +76,8 @@ def should_record_outcome(
 
 
 def _as_aware(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    """Naive DB values are UTC (see ``core.schemas.as_utc``)."""
+    return as_utc(value)
 
 
 async def _session_title(db: AsyncSession, session_id: str) -> str:
@@ -110,6 +116,31 @@ async def _already_recorded(
     return _as_aware(last) >= _as_aware(started_at)
 
 
+async def _already_recorded_key(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    dedupe_key: str,
+) -> bool:
+    """True when a record with exactly this idempotency key already exists.
+
+    Cheap short-circuit ahead of the insert; the unique index on
+    ``(user_id, dedupe_key)`` is what actually decides a race.
+    """
+    result = await db.execute(
+        select(Notification.id).where(
+            Notification.user_id == user_id,
+            Notification.dedupe_key == dedupe_key,
+        )
+    )
+    return result.first() is not None
+
+
+def _dedupe_key(run_id: str | None) -> str | None:
+    """Run-scoped idempotency key, or ``None`` when the run is unknown."""
+    return f"chat_run:{run_id}" if run_id else None
+
+
 async def _record(
     db: AsyncSession,
     *,
@@ -118,8 +149,14 @@ async def _record(
     user_id: str,
     tenant_id: str,
     started_at: datetime | None,
+    dedupe_key: str | None = None,
 ) -> Notification | None:
-    if await _already_recorded(
+    if dedupe_key is not None:
+        if await _already_recorded_key(
+            db, user_id=user_id, dedupe_key=dedupe_key
+        ):
+            return None
+    elif await _already_recorded(
         db,
         user_id=user_id,
         session_id=session_id,
@@ -137,6 +174,7 @@ async def _record(
         body=_BODIES[type_].format(title=title),
         reference_id=session_id,
         reference_type="session",
+        dedupe_key=dedupe_key,
     )
 
 
@@ -150,6 +188,7 @@ async def record_run_outcome(
     duration_s: float,
     attached: bool,
     started_at: datetime | None = None,
+    run_id: str | None = None,
 ) -> Notification | None:
     """Persist a notification for a finished run when the policy says so."""
     type_ = should_record_outcome(
@@ -169,6 +208,7 @@ async def record_run_outcome(
         user_id=user_id,
         tenant_id=tenant_id,
         started_at=started_at,
+        dedupe_key=_dedupe_key(run_id),
     )
 
 
@@ -180,6 +220,7 @@ async def record_notified_outcome(
     tenant_id: str,
     outcome: str,
     started_at: datetime | None = None,
+    run_id: str | None = None,
 ) -> Notification | None:
     """Persist a record for a run the client already notified the user about.
 
@@ -187,7 +228,9 @@ async def record_notified_outcome(
     notification, so the ``attached``/duration gates of
     ``record_run_outcome`` do not apply here.  Preferences and duplicate
     detection still do: when the server already stored the same run (the
-    unattended catch-up path), this is a no-op.
+    unattended catch-up path), this is a no-op.  With *run_id* the
+    idempotency key decides that — it holds even when the client could not
+    supply a ``started_at``.
     """
     if outcome == "completed":
         type_ = Notification.TYPE_CHAT_RUN_COMPLETED
@@ -207,6 +250,7 @@ async def record_notified_outcome(
         user_id=user_id,
         tenant_id=tenant_id,
         started_at=started_at,
+        dedupe_key=_dedupe_key(run_id),
     )
 
 

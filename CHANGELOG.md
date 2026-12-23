@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.3] — 2026-12-23
+
+### Fixed
+
+- **Every "Response ready" notification appeared twice (Issue #793)** — a finished chat run was
+  reported by two independent writers: the server's unattended catch-up
+  (`services/run_notifications.py`, called from the run's teardown in `api/chat.py`) and the
+  browser's `POST /api/notifications/run-finished`.  The duplicate check compared the newest
+  record's `created_at` with the `started_at` the client sent, and answered "not recorded" when
+  that timestamp was missing — which it was on the polling path: `GET /chat/runs` omitted
+  `started_at` from its `finished` entries, and the optimistic local run carried no start time
+  either.  `notifications` now has a run-scoped `dedupe_key` (`chat_run:<run_id>`) with a unique
+  index on `(user_id, dedupe_key)` (new migration `i4j5k6l7m8n9`), the insert in
+  `services/notification_service.create_notification` is idempotent inside a savepoint, and both
+  writers pass the run id.  `GET /chat/runs` now carries `started_at` on `finished` entries and
+  the client forwards `run_id`.
+- **Notification timestamps were two hours old for a UTC+2 user (Issue #793)** — MariaDB
+  returns `DATETIME` columns *naive*, so Pydantic serialized `created_at` with no offset and the
+  browser read the string as local time.  Every response model in `api/` and `models/` now types
+  its datetime fields as `UtcDatetime` (`core/schemas.py`), which serializes to UTC ISO-8601 with
+  a trailing `Z` while staying a `datetime` in Python and keeping the OpenAPI type
+  (`string` / `date-time`).  `str`-typed timestamps (credentials, the session dict, RAG
+  documents, the license `expires_at`, the JSON/TXT session export) go through the same helper's
+  `iso_utc`.  `to_naive_utc` converts a client-supplied timestamp back to the naive UTC a
+  MariaDB bind expects — the message-list cursor and the admin `date_from`/`date_to` filters were
+  pinned to it.  A guard test (`tests/test_datetime_serialization.py`) fails if a Pydantic model
+  under `api/` or `models/` reintroduces a bare `datetime` field.  The bell's `timeAgo` also
+  parses an offset-less string as UTC as a defensive measure
+  (`frontend/src/shared/utils/datetime.ts`).
+
 ## [4.8.2] — 2026-12-20
 
 ### Fixed

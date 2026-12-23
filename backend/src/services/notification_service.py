@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db.orm.notifications import Notification
@@ -28,8 +29,16 @@ async def create_notification(
     body: str | None = None,
     reference_id: str | None = None,
     reference_type: str | None = None,
-) -> Notification:
-    """Create a new notification record."""
+    dedupe_key: str | None = None,
+) -> Notification | None:
+    """Create a new notification record.
+
+    With a *dedupe_key* the insert is idempotent: the unique index on
+    ``(user_id, dedupe_key)`` decides the race between two writers (Issue
+    #793), and the loser gets ``None`` instead of a second row.  The insert
+    runs inside a savepoint so a duplicate cannot poison the caller's
+    session.  Without a key the behaviour is unchanged.
+    """
     notification = Notification(
         user_id=user_id,
         tenant_id=tenant_id,
@@ -38,13 +47,33 @@ async def create_notification(
         body=body,
         reference_id=reference_id,
         reference_type=reference_type,
+        dedupe_key=dedupe_key,
     )
-    db.add(notification)
+    if dedupe_key is None:
+        db.add(notification)
+        await db.commit()
+        await db.refresh(notification)
+        logger.info(
+            "Created notification %s (type=%s) for user %s",
+            notification.id, type, user_id,
+        )
+        return notification
+
+    try:
+        async with db.begin_nested():
+            db.add(notification)
+            await db.flush()
+    except IntegrityError:
+        logger.info(
+            "Notification %s already exists for user %s — not creating a second one",
+            dedupe_key, user_id,
+        )
+        return None
     await db.commit()
     await db.refresh(notification)
     logger.info(
-        "Created notification %s (type=%s) for user %s",
-        notification.id, type, user_id,
+        "Created notification %s (type=%s, dedupe_key=%s) for user %s",
+        notification.id, type, dedupe_key, user_id,
     )
     return notification
 

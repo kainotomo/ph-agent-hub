@@ -19,6 +19,7 @@ from ..services.user_preferences import (
     update_notification_prefs,
 )
 from ..services.user_service import update_user_default_model
+from ..core.schemas import UtcDatetime
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -51,8 +52,8 @@ class UserMeResponse(BaseModel):
             **DEFAULT_NOTIFICATION_PREFS
         )
     )
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 

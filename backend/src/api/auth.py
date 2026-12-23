@@ -23,6 +23,7 @@ from ..db.orm.users import User
 from ..services.license_service import is_tenant_accessible
 from ..services.tenant_service import count_tenants, get_tenant_ordinal
 from ..services.user_service import get_user_by_email, get_user_by_id
+from ..core.schemas import UtcDatetime
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -43,7 +44,7 @@ class UserProfile(BaseModel):
     role: str
     tenant_id: str
     is_active: bool
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 

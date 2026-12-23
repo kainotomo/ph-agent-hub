@@ -80,6 +80,8 @@ interface RunsResponse {
   finished?: Array<{
     session_id: string;
     run_id: string | null;
+    /** When the run started — the notification copy and dedupe rely on it. */
+    started_at?: string | null;
     outcome?: RunStatusEvent["outcome"];
     revision?: number;
   }>;
@@ -156,6 +158,7 @@ export function useSessionStatusStream({
           run_id: finished.run_id,
           state: "finished",
           outcome: finished.outcome,
+          started_at: finished.started_at ?? null,
           revision: finished.revision,
         });
       }

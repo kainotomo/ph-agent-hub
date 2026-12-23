@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import settings
 from ..core.dependencies import get_db
+from ..core.schemas import iso_utc
 from ..core.redis import set_a2a_cancel
 from ..db.base import AsyncSessionLocal
 from ..db.orm.skills import Skill as SkillORM
@@ -312,7 +313,7 @@ async def a2a_send_message_stream(
                     "contextId": context_id,
                     "status": {
                         "state": a2a_tasks.TASK_STATE_WORKING,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "timestamp": iso_utc(datetime.now(timezone.utc)),
                     },
                 }
             }),
@@ -350,7 +351,7 @@ async def a2a_send_message_stream(
                             "status": {
                                 "state": a2a_tasks.TASK_STATE_INPUT_REQUIRED,
                                 "message": status_msg,
-                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                                "timestamp": iso_utc(datetime.now(timezone.utc)),
                             },
                         }
                     }),
@@ -400,7 +401,7 @@ async def a2a_send_message_stream(
                             "status": {
                                 "state": a2a_tasks.TASK_STATE_AUTH_REQUIRED,
                                 "message": status_msg,
-                                "timestamp": datetime.now(timezone.utc).isoformat(),
+                                "timestamp": iso_utc(datetime.now(timezone.utc)),
                             },
                         }
                     }),
@@ -437,7 +438,7 @@ async def a2a_send_message_stream(
                         "contextId": context_id,
                         "status": {
                             "state": a2a_tasks.TASK_STATE_COMPLETED,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "timestamp": iso_utc(datetime.now(timezone.utc)),
                         },
                     }
                 }),
@@ -460,7 +461,7 @@ async def a2a_send_message_stream(
                         "status": {
                             "state": a2a_tasks.TASK_STATE_FAILED,
                             "message": status_msg,
-                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "timestamp": iso_utc(datetime.now(timezone.utc)),
                         },
                     }
                 }),

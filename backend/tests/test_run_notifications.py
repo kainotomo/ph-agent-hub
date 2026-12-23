@@ -134,6 +134,167 @@ class TestRecordRunOutcome:
         assert second is None
 
 
+class TestRunIdDedupe:
+    """Issue #793 — the run id is the idempotency key for run records."""
+
+    async def test_client_record_after_server_catch_up_is_a_noop(
+        self, db_session, test_user, test_session
+    ):
+        """Server catch-up first, then the browser's POST — one record."""
+        from src.services.run_notifications import record_notified_outcome
+
+        await _set_prefs(db_session, test_user)
+        first = await record_run_outcome(
+            db_session,
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            outcome="completed",
+            duration_s=600,
+            attached=False,
+            started_at=STARTED_AT,
+            run_id="run-server-first",
+        )
+        second = await record_notified_outcome(
+            db_session,
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            outcome="completed",
+            started_at=STARTED_AT,
+            run_id="run-server-first",
+        )
+        assert first is not None
+        assert second is None
+
+    async def test_server_catch_up_after_client_record_is_a_noop(
+        self, db_session, test_user, test_session
+    ):
+        """Browser first, then the server teardown — one record."""
+        from src.services.run_notifications import record_notified_outcome
+
+        await _set_prefs(db_session, test_user)
+        first = await record_notified_outcome(
+            db_session,
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            outcome="completed",
+            started_at=STARTED_AT,
+            run_id="run-client-first",
+        )
+        second = await record_run_outcome(
+            db_session,
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            outcome="completed",
+            duration_s=600,
+            attached=False,
+            started_at=STARTED_AT,
+            run_id="run-client-first",
+        )
+        assert first is not None
+        assert second is None
+
+    async def test_dedupes_without_a_started_at(
+        self, db_session, test_user, test_session
+    ):
+        """The reported bug: the polling path sent no ``started_at``."""
+        from src.services.run_notifications import record_notified_outcome
+
+        await _set_prefs(db_session, test_user)
+        first = await record_run_outcome(
+            db_session,
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            outcome="completed",
+            duration_s=600,
+            attached=False,
+            started_at=None,
+            run_id="run-no-timestamp",
+        )
+        second = await record_notified_outcome(
+            db_session,
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            outcome="completed",
+            started_at=None,
+            run_id="run-no-timestamp",
+        )
+        assert first is not None
+        assert second is None
+
+    async def test_a_different_run_in_the_same_session_is_recorded(
+        self, db_session, test_user, test_session
+    ):
+        """A second run in the same session must still notify."""
+        await _set_prefs(db_session, test_user)
+        first = await record_run_outcome(
+            db_session,
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            outcome="completed",
+            duration_s=600,
+            attached=False,
+            started_at=STARTED_AT,
+            run_id="run-a",
+        )
+        second = await record_run_outcome(
+            db_session,
+            session_id=test_session.id,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            outcome="completed",
+            duration_s=600,
+            attached=False,
+            started_at=STARTED_AT,
+            run_id="run-b",
+        )
+        assert first is not None
+        assert second is not None
+        assert first.id != second.id
+
+    async def test_create_notification_with_a_duplicate_key_returns_none(
+        self, db_session, test_user
+    ):
+        """The unique index decides the race; the session stays usable."""
+        from src.services.notification_service import create_notification
+
+        first = await create_notification(
+            db_session,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            type=Notification.TYPE_CHAT_RUN_COMPLETED,
+            title="Response ready",
+            dedupe_key="chat_run:race",
+        )
+        second = await create_notification(
+            db_session,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            type=Notification.TYPE_CHAT_RUN_COMPLETED,
+            title="Response ready",
+            dedupe_key="chat_run:race",
+        )
+        assert first is not None
+        assert second is None
+
+        # The savepoint rollback must not poison the caller's session.
+        third = await create_notification(
+            db_session,
+            user_id=test_user.id,
+            tenant_id=test_user.tenant_id,
+            type=Notification.TYPE_CHAT_RUN_COMPLETED,
+            title="Response ready",
+            dedupe_key="chat_run:race-next",
+        )
+        assert third is not None
+
+
 class TestUserPreferences:
     async def test_disabled_master_switch_records_nothing(
         self, db_session, test_user, test_session

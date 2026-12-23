@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.dependencies import get_current_user, get_db
 from ..db.orm.users import User as UserORM
 from ..services.model_service import list_models as _svc_list_models
+from ..core.schemas import UtcDatetime
 
 router = APIRouter(prefix="/models", tags=["models"])
 
@@ -29,8 +30,8 @@ class ModelResponse(BaseModel):
     reasoning_effort: str | None = None
     follow_up_questions_enabled: bool
     context_length: int | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 

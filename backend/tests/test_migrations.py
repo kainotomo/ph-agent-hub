@@ -321,8 +321,9 @@ class TestMigrationDAG:
         # 2026-12-14: 88 files — session-scoped workspace access (Issue #711).
         # 2026-12-17: 89 files — subagent_runs (Issue #758).
         # 2026-12-18: 90 files — trusted agent shell credential flag (Issue #770).
-        assert count == 90, (
-            f"Expected 90 migration files, found {count}. "
+        # 2026-12-21: 91 files — notification dedupe key (Issue #793).
+        assert count == 91, (
+            f"Expected 91 migration files, found {count}. "
             "Update this assertion after adding/removing migrations."
         )
 

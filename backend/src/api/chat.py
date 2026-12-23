@@ -102,6 +102,7 @@ from ..services import (
     workspace_tokens,
 )
 from ..storage import s3
+from ..core.schemas import UtcDatetime, iso_utc, to_naive_utc
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
@@ -197,8 +198,8 @@ class FolderResponse(BaseModel):
     name: str
     color: str | None = None
     sort_order: int = 0
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -259,8 +260,8 @@ class SessionResponse(BaseModel):
     """Deprecated: no longer populated. Kept so existing clients that read
     the field keep a stable schema. Sidebar previews are fetched through the
     paged sidebar endpoints instead."""
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -415,8 +416,8 @@ class MessageResponse(BaseModel):
     tokens_out: int | None = None
     is_deleted: bool
     summarized: bool = False
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -472,8 +473,8 @@ class ToolResponse(BaseModel):
     capabilities: list[str] = []
     config: dict | None
     enabled: bool
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -516,7 +517,7 @@ class FeedbackResponse(BaseModel):
     user_id: str
     rating: str
     comment: str | None
-    created_at: datetime
+    created_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 
@@ -536,7 +537,7 @@ class FileUploadResponse(BaseModel):
     original_filename: str
     content_type: str
     size_bytes: int
-    created_at: datetime
+    created_at: UtcDatetime
     embedding_warning: str | None = None
     """If set, the embedding API was unavailable and TF-IDF fallback was used."""
 
@@ -737,8 +738,8 @@ def _session_to_dict(
         "workspace_path": getattr(session, "workspace_path", None),
         "workspace_max_access": session.workspace_max_access,
         "workspace_effective_access": session.workspace_effective_access,
-        "created_at": session.created_at.isoformat(),
-        "updated_at": session.updated_at.isoformat(),
+        "created_at": iso_utc(session.created_at),
+        "updated_at": iso_utc(session.updated_at),
     }
     if active_tool_ids is not None:
         result["active_tool_ids"] = active_tool_ids
@@ -1283,8 +1284,8 @@ async def create_session(
             "tool_accounts": await _valid_pending_tool_accounts(
                 db, body.tool_accounts, active_tool_ids, current_user.id
             ),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": iso_utc(datetime.now(timezone.utc)),
+            "updated_at": iso_utc(datetime.now(timezone.utc)),
         }
         await store_temp_session(session_id, data)
 
@@ -1691,7 +1692,7 @@ async def update_session(
 
         # Update Redis blob
         data.update(update_fields)
-        data["updated_at"] = datetime.now(timezone.utc).isoformat()
+        data["updated_at"] = iso_utc(datetime.now(timezone.utc))
 
         # Sync skill tools in Redis blob
         if skill_changed:
@@ -2052,18 +2053,20 @@ async def list_messages(
 
     if is_temp:
         msgs = await get_temp_messages(session_id)
-        # Sort descending by created_at
-        msgs.sort(key=lambda m: _parse_datetime(m.get("created_at")), reverse=True)
+        # Temporary messages are stored as ISO strings that may be aware
+        # (``+00:00``) or naive, so every comparison below happens on a
+        # naive-UTC value (Issue #793).
+        msgs.sort(key=_temp_created_at, reverse=True)
 
         # Apply cursor
         if before:
             cursor_ts_str, cursor_id = _parse_cursor(before)
-            cursor_ts = _parse_datetime(cursor_ts_str)
+            cursor_ts = to_naive_utc(_parse_datetime(cursor_ts_str))
             filtered = [
                 m for m in msgs
-                if _parse_datetime(m.get("created_at")) < cursor_ts
+                if _temp_created_at(m) < cursor_ts
                 or (
-                    _parse_datetime(m.get("created_at")) == cursor_ts
+                    _temp_created_at(m) == cursor_ts
                     and m.get("id", "") < cursor_id
                 )
             ]
@@ -2113,7 +2116,8 @@ async def list_messages(
         # Apply cursor for pagination (fetch messages OLDER than cursor)
         if before:
             cursor_ts_str, cursor_id = _parse_cursor(before)
-            cursor_ts = _parse_datetime(cursor_ts_str)
+            # A MariaDB DATETIME column carries no zone: bind naive UTC.
+            cursor_ts = to_naive_utc(_parse_datetime(cursor_ts_str))
             query = query.where(
                 or_(
                     Message.created_at < cursor_ts,
@@ -3529,6 +3533,7 @@ async def _run_agent_background(
                 duration_s=_duration_ms(lease.started_at) / 1000.0,
                 attached=had_subscriber,
                 started_at=_parse_iso_datetime(lease.started_at),
+                run_id=lease.run_id,
             )
 
             logger.info(
@@ -4468,6 +4473,7 @@ async def list_active_runs(
             "run_id": runtime.run_id or known_run_id or None,
             "state": "finished",
             "outcome": runtime.outcome,
+            "started_at": runtime.started_at,
             "revision": runtime.revision,
         })
 
@@ -5821,7 +5827,7 @@ async def upload_file(
         logger.info(
             "Lazy-creating temp session %s on file upload", session_id,
         )
-        now = datetime.now(timezone.utc).isoformat()
+        now = iso_utc(datetime.now(timezone.utc))
         data = {
             "id": session_id,
             "tenant_id": current_user.tenant_id,
@@ -6070,7 +6076,7 @@ def _build_export_dict(
     Designed for round-trip compatibility with a future import feature.
     Instance-specific IDs (message id, session_id) are deliberately omitted.
     """
-    now = datetime.now(timezone.utc).isoformat()
+    now = iso_utc(datetime.now(timezone.utc))
 
     return {
         "version": 1,
@@ -6113,7 +6119,7 @@ def _build_export_txt(
     lines: list[str] = [
         sep,
         f"Conversation: {session_data.get('title', 'Untitled')}",
-        f"Exported: {datetime.now(timezone.utc).isoformat()}",
+        f"Exported: {iso_utc(datetime.now(timezone.utc))}",
         sep,
         "",
     ]
@@ -6161,7 +6167,7 @@ def _fmt_dt(dt_val: Any) -> str | None:
     if dt_val is None:
         return None
     if isinstance(dt_val, datetime):
-        return dt_val.isoformat()
+        return iso_utc(dt_val)
     if isinstance(dt_val, str):
         return dt_val
     return str(dt_val)
@@ -7181,6 +7187,11 @@ def _parse_cursor(cursor: str) -> tuple[str, str]:
             "Invalid cursor format. Expected '{created_at_iso}|{message_id}'."
         )
     return parts[0], parts[1]
+
+
+def _temp_created_at(msg: dict) -> datetime:
+    """Naive-UTC ``created_at`` of a temp (Redis) message dict."""
+    return to_naive_utc(_parse_datetime(msg.get("created_at")))
 
 
 def _parse_datetime(val: Any) -> datetime:

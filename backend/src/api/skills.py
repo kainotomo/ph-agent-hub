@@ -22,6 +22,7 @@ from ..services.skill_service import (
     list_skills as _svc_list_skills,
     update_skill as _svc_update_skill,
 )
+from ..core.schemas import UtcDatetime
 
 router = APIRouter(prefix="/skills", tags=["skills"])
 
@@ -87,8 +88,8 @@ class SkillResponse(BaseModel):
     constraints: list[str] | None = None
     success_criteria: str | None = None
     agent_config: dict | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
     tool_ids: list[str] = []
 
     model_config = {"from_attributes": True}

@@ -13,6 +13,7 @@ from ..db.orm.users import User as UserORM
 from ..services.template_service import (
     list_templates as _svc_list_templates,
 )
+from ..core.schemas import UtcDatetime
 
 router = APIRouter(prefix="/templates", tags=["templates"])
 
@@ -27,8 +28,8 @@ class TemplateResponse(BaseModel):
     assigned_user_id: str | None
     # Issue #595 — per-run budget configured on the template (may be None).
     agent_config: dict | None = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     model_config = {"from_attributes": True}
 

@@ -28,6 +28,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import settings
+from ..core.schemas import iso_utc
 from ..db.orm.chat_run_approvals import ChatRunApproval
 from ..db.orm.users import User
 from . import run_record, workspace_audit
@@ -104,12 +105,8 @@ def display_payload(approval: ChatRunApproval) -> dict[str, Any]:
         "workspace": connection_snapshot(approval),
         "policy": approval.policy or [],
         "env_keys": approval.env_keys or [],
-        "created_at": (
-            _aware(approval.created_at).isoformat() if approval.created_at else None
-        ),
-        "expires_at": (
-            _aware(approval.expires_at).isoformat() if approval.expires_at else None
-        ),
+        "created_at": iso_utc(approval.created_at),
+        "expires_at": iso_utc(approval.expires_at),
         # Issue #695 — reviewed file change.  The diff is a bounded preview;
         # the exact content stays in the helper's plan file.
         "plan_id": approval.plan_id,

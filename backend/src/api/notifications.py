@@ -132,5 +132,6 @@ async def record_finished_run_notification(
         tenant_id=session.tenant_id,
         outcome=payload.outcome,
         started_at=payload.started_at,
+        run_id=payload.run_id,
     )
     return RecordRunNotificationResponse(created=notification is not None)

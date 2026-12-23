@@ -22,6 +22,7 @@ from sqlalchemy import select, delete, func as sa_func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.config import settings
+from ..core.schemas import iso_utc
 from ..core.exceptions import NotFoundError
 
 logger = logging.getLogger(__name__)
@@ -399,7 +400,7 @@ async def list_documents(
             "content_type": row.extra_metadata.get("content_type")
             if row.extra_metadata else None,
             "chunk_count": row.chunk_count,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "created_at": iso_utc(row.created_at),
         }
         for row in rows
     ]

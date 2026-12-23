@@ -163,6 +163,23 @@ describe("StreamingProvider browser notifications", () => {
       session_id: "s1",
       outcome: "completed",
       started_at: "2026-11-27T09:00:00+00:00",
+      run_id: "r1",
+    });
+  });
+
+  it("sends the run id alone when the run start time is unknown", async () => {
+    setDocumentState({ visible: false, focused: false });
+    const { result } = renderStore();
+    act(() => {
+      latestEvent().onEvent(finished);
+    });
+
+    await waitFor(() => expect(mocks.record).toHaveBeenCalledTimes(1));
+    expect(mocks.record).toHaveBeenCalledWith({
+      session_id: "s1",
+      outcome: "completed",
+      started_at: null,
+      run_id: "r1",
     });
   });
 

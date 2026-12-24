@@ -447,6 +447,38 @@ class TestMigrationRoundTrip:
         if issues:
             pytest.fail("\n".join(issues[:20]))  # Show first 20 issues
 
+    # ── Test 4: migrations must not silence existing loggers ───────────────
+
+    @pytest.mark.integration
+    async def test_upgrade_heads_does_not_disable_existing_loggers(self, db_session):
+        """Issue #794 — ``alembic upgrade`` must leave ``src.*`` loggers on.
+
+        ``logging.config.fileConfig`` defaults to
+        ``disable_existing_loggers=True``, which disables every logger that is
+        not named in ``alembic.ini`` (all of ``src.*``) for the rest of the
+        process.  The migration tests sort before the ``caplog`` assertions of
+        the rest of the suite, so those assertions captured nothing.
+        """
+        import logging
+
+        from alembic.command import upgrade
+        from alembic.config import Config
+
+        alembic_ini = str(
+            MIGRATIONS_DIR.parent.parent.parent.parent / "alembic.ini"
+        )
+        logger = logging.getLogger("src.agents.runner")
+        assert logger.disabled is False
+
+        upgrade(Config(alembic_ini), "heads")
+
+        assert logger.disabled is False, (
+            "alembic upgrade disabled the src.agents.runner logger — pass "
+            "disable_existing_loggers=False to fileConfig() in "
+            "src/db/migrations/env.py"
+        )
+        assert logger.isEnabledFor(logging.WARNING)
+
 
 def _check_orm_schema(
     sync_conn,

@@ -98,6 +98,7 @@ Administrators configure models per tenant.
 - temperature (float)
 - thinking_enabled (boolean) — supports reasoning/thinking mode (DeepSeek R1)
 - follow_up_questions_enabled (boolean) — generates follow-up question suggestions
+- supports_vision (boolean, default false) — may attached images be sent to this model (Issue #791)?  Fail-closed: the provider does not always complain (a PNG sent to `deepseek-v4-pro` answered HTTP 200 with the image dropped), so only this flag admits an image
 - context_length (int, nullable) — model's maximum context window in tokens
 - routing_priority (int)
 - created_at (timestamp)

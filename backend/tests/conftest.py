@@ -16,6 +16,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 # Disable background scheduler and other lifespan tasks during tests
 os.environ["TESTING"] = "true"
 
+# Issue #796 — run the suite against a dedicated database.
+#
+# Without this the suite writes to the same database the dev stack uses:
+# ``_cleanup_test_data`` refuses to delete anything once a real user exists, so
+# committed test rows leak permanently and every run contends with whatever the
+# application is doing.  Export ``TEST_DATABASE_URL`` and the whole suite (and
+# ``src.core.config``, which reads ``DATABASE_URL`` when it is imported below)
+# uses that database instead.  Unset → behaviour is unchanged (CI).
+_ORIGINAL_DATABASE_URL = os.environ.get("DATABASE_URL", "")
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "").strip()
+if TEST_DATABASE_URL:
+    os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+    os.environ["TEST_DATABASE_URL"] = TEST_DATABASE_URL
+
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,6 +68,54 @@ def _disable_license_gate(monkeypatch):
         return 1_000_000
 
     monkeypatch.setattr(ls, "get_effective_tenant_limit", _unlimited_limit)
+
+
+#: Per-connection lock wait cap for the test run (Issue #796).  MariaDB's
+#: server default is 50 s, so a test that leaves a transaction open used to
+#: surface as a minute-long stall that still *passed* (the second writer merely
+#: waited).  10 s turns the same mistake into a loud 1205 error.
+_TEST_LOCK_WAIT_TIMEOUT = 10
+_LOCK_TIMEOUT_INSTALLED = False
+
+
+def _install_lock_timeout_listener() -> bool:
+    """Cap ``innodb_lock_wait_timeout`` on every connection the test app opens.
+
+    A ``SET SESSION`` on connect needs no privilege (an earlier attempt used
+    ``SET GLOBAL``, which needs SUPER and is refused for the ``phagent`` user)
+    and reverts by itself when the connection closes.
+    """
+    global _LOCK_TIMEOUT_INSTALLED
+
+    from sqlalchemy import event
+
+    from src.db.base import async_engine
+
+    if _LOCK_TIMEOUT_INSTALLED:
+        return False
+
+    @event.listens_for(async_engine.sync_engine, "connect")
+    def _set_lock_timeout(dbapi_connection, connection_record):  # pragma: no cover
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute(
+                f"SET SESSION innodb_lock_wait_timeout = {_TEST_LOCK_WAIT_TIMEOUT}"
+            )
+        finally:
+            cursor.close()
+
+    _LOCK_TIMEOUT_INSTALLED = True
+    return True
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _fast_lock_timeout():
+    """Issue #796 — make an InnoDB lock conflict fail in ~10 s, not 50 s."""
+    if not os.environ.get("DATABASE_URL"):
+        yield
+        return
+    _install_lock_timeout_listener()
+    yield
 
 
 @pytest_asyncio.fixture
@@ -863,6 +925,25 @@ async def e2e_db_session():
 # =============================================================================
 
 
+def pytest_sessionstart(session):
+    """Announce which database the run is about to touch (Issue #796).
+
+    The suite used to run against the dev database silently; one banner line
+    makes "am I about to write to my dev data?" answerable from the output.
+    """
+    database = os.environ.get("DATABASE_URL", "")
+    name = database.rsplit("/", 1)[-1].split("?", 1)[0] if database else "(unknown)"
+    dedicated = bool(TEST_DATABASE_URL)
+    print(
+        f"\n  test database: {name} "
+        + (
+            "(dedicated via TEST_DATABASE_URL)"
+            if dedicated
+            else "(DATABASE_URL — set TEST_DATABASE_URL to isolate)"
+        )
+    )
+
+
 def pytest_sessionfinish(session, exitstatus):
     """After the entire test session finishes, delete test-created rows that
     were left behind (service functions called by tests often ``commit()``
@@ -889,7 +970,10 @@ def pytest_sessionfinish(session, exitstatus):
 
     import asyncio
 
-    asyncio.run(_cleanup_test_data())
+    try:
+        asyncio.run(_cleanup_test_data())
+    except Exception as exc:  # pragma: no cover - e.g. no database reachable
+        print(f"  Cleanup: SKIPPED — {exc}")
 
 
 async def _cleanup_test_data():
@@ -912,6 +996,13 @@ async def _cleanup_test_data():
         # Only run cleanup if the database contains ONLY test-pattern users.
         # This prevents accidental data loss when pytest is run against a live
         # database (e.g. via `docker compose exec backend pytest ...`).
+        # Issue #796 — the guard is lifted when the run was pointed at a
+        # database of its own through TEST_DATABASE_URL: that database exists
+        # to be thrown away, and the guard is what made every run leave its
+        # committed test rows behind.
+        dedicated = bool(TEST_DATABASE_URL) and (
+            TEST_DATABASE_URL != _ORIGINAL_DATABASE_URL
+        )
         _real_user_count = db.execute(
             text(
                 "SELECT COUNT(*) FROM users"
@@ -920,12 +1011,19 @@ async def _cleanup_test_data():
                 " AND email NOT LIKE '%@e2e.test'"
             )
         ).scalar()
-        if _real_user_count > 0:
+        if _real_user_count > 0 and not dedicated:
             print(
                 f"  Cleanup: SKIPPED — database has {_real_user_count} "
-                "non-test user(s). This cleanup only runs safely in CI."
+                "non-test user(s). This cleanup only runs safely in CI or "
+                "against a database named by TEST_DATABASE_URL."
             )
             return
+
+        if _real_user_count > 0 and dedicated:
+            print(
+                f"  Cleanup: running on the dedicated test database "
+                f"({_real_user_count} non-test user(s) present)."
+            )
 
         # Common subquery to scope child-table deletes to test sessions
         _test_session_ids = (

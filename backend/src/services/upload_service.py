@@ -13,6 +13,7 @@ import re
 import tempfile
 import unicodedata
 import uuid
+from typing import Any
 from urllib.parse import quote
 
 from sqlalchemy import delete, func, select, update
@@ -437,12 +438,7 @@ async def create_upload(
     # 8. Auto-index in RAG (background, best-effort)
     if extracted_text and not is_temp:
         try:
-            from ..services.rag_service import index_document as _rag_index
-
-            asyncio.ensure_future(_rag_index(
-                db=await _fresh_db_session(),
-                file_upload=upload,
-            ))
+            asyncio.ensure_future(_index_upload_in_background(upload))
             logger.info("Scheduled RAG indexing for file %s", file_id)
         except Exception:
             logger.warning("Failed to schedule RAG indexing for file %s", file_id, exc_info=True)
@@ -985,6 +981,39 @@ async def _fresh_db_session() -> AsyncSession:
     """
     from ..db.base import AsyncSessionLocal
     return AsyncSessionLocal()
+
+
+async def _index_upload_in_background(file_upload: Any) -> None:
+    """Index one upload in the background, owning (and closing) its session.
+
+    Issue #796 — the session used to be created by the caller and handed to a
+    fire-and-forget task that never closed it, so after every upload with
+    extracted text a pooled connection stayed checked out until garbage
+    collection (``SAWarning: The garbage collector is trying to clean up
+    non-checked-in connection``).  Mirrors ``runner._schedule_message_embedding``
+    (Issue #634), which fixed the same leak on the embedding path.
+    """
+    from ..db.base import AsyncSessionLocal
+
+    try:
+        from ..services.rag_service import index_document as _rag_index
+    except Exception:  # pragma: no cover - import-time failure
+        logger.warning(
+            "RAG indexing unavailable for upload %s",
+            getattr(file_upload, "id", "?"),
+            exc_info=True,
+        )
+        return
+
+    try:
+        async with AsyncSessionLocal() as db:
+            await _rag_index(db=db, file_upload=file_upload)
+    except Exception:
+        logger.warning(
+            "Failed to RAG-index upload %s",
+            getattr(file_upload, "id", "?"),
+            exc_info=True,
+        )
 
 
 # ---------------------------------------------------------------------------

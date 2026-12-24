@@ -36,6 +36,13 @@ class Settings(BaseSettings):
         "application/vnd.ms-powerpoint"
     )
 
+    # --- Vision: image attachments sent to the model (Issue #791) ---
+    #: Most images one turn may send to a vision-capable model.
+    VISION_MAX_IMAGES_PER_TURN: int = 8
+    #: How many earlier image-bearing turns are re-attached as context.  0
+    #: disables replay; the current turn's own images are always sent.
+    VISION_REPLAY_IMAGE_TURNS: int = 1
+
     # --- Authentication (JWT) ---
     JWT_SECRET: str
     JWT_EXPIRES_IN: int = 3600

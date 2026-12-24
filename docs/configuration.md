@@ -6,7 +6,7 @@
 
 Every environment-backed setting of PH Agent Hub is listed here.  The page is generated from `backend/src/core/settings_registry.py`, the same source that renders the **Settings → Environment** screen in `/admin/settings` and the comments in `infrastructure/env.example`, so the three can never drift apart (Issue #765).
 
-**155 settings** — 111 editable in the admin UI (16 of them need a restart) and 44 environment-only.
+**157 settings** — 113 editable in the admin UI (16 of them need a restart) and 44 environment-only.
 
 ## How a value is resolved
 
@@ -189,6 +189,8 @@ Size limit and MIME allowlist enforced by the upload service.
 |---|---|---|---|---|
 | `UPLOAD_MAX_SIZE_BYTES` | Max upload size | `104857600` | integer | Largest file size accepted by the upload service. |
 | `UPLOAD_ALLOWED_TYPES` | Allowed MIME types | `text/plain,text/csv,text/markdown,application...` | comma-separated list | Comma-separated allowlist of MIME types accepted on upload. |
+| `VISION_MAX_IMAGES_PER_TURN` | Max images per turn | `8` | integer | How many image attachments one turn may send to a vision-capable model.  Attaching more is refused before the model is called. |
+| `VISION_REPLAY_IMAGE_TURNS` | Image context turns | `1` | integer | How many earlier image-bearing turns are re-attached with their images so a follow-up question can still refer to them.  0 re-attaches nothing and sends only the current turn's images.  Each re-attached image costs at most 1024 input tokens. |
 
 ## Remote workspaces
 

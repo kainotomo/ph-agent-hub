@@ -47,6 +47,7 @@ async def route_message(
     message: str,
     tenant_id: str,
     user_id: str,
+    requires_vision: bool = False,
 ) -> str | None:
     """Select the best model for a user message in one LLM call.
 
@@ -55,6 +56,11 @@ async def route_message(
     3. Sends a prompt listing available models + the user message.
     4. The classifier LLM returns the best ``model_id``.
     5. Validates and resolves to the DB primary key.
+
+    Issue #791 — *requires_vision* restricts the candidates to models whose
+    row has ``supports_vision`` set.  A turn carrying an image must not be
+    routed to a model that cannot see it: the provider would answer 200 with
+    the image silently dropped.
 
     Returns:
         The chosen model's database ID, or None if no eligible models.
@@ -72,6 +78,9 @@ async def route_message(
         )
     )
     eligible = list(result.scalars().all())
+
+    if requires_vision:
+        eligible = [m for m in eligible if bool(getattr(m, "supports_vision", False))]
 
     if not eligible:
         logger.warning("No eligible models found for tenant %s", tenant_id)

@@ -1628,6 +1628,50 @@ class TestSendMessage:
         assert body["code"] == "image_attachment_unsupported"
 
     @patch("src.api.chat.run_agent")
+    async def test_send_message_vision_model_accepts_images(
+        self, mock_run_agent, async_client, auth_headers, test_user,
+        test_deepseek_model, db_session,
+    ):
+        """Issue #791 — a row with supports_vision admits the image."""
+        mock_run_agent.return_value = ("a red square", str(uuid.uuid4()))
+
+        from src.db.orm.file_uploads import FileUpload
+
+        # The capability is the column, not the provider string.
+        test_deepseek_model.supports_vision = True
+        db_session.add(test_deepseek_model)
+        await db_session.flush()
+
+        upload = FileUpload(
+            id=str(uuid.uuid4()),
+            tenant_id=test_user.tenant_id,
+            user_id=test_user.id,
+            session_id=None,
+            original_filename="photo.png",
+            content_type="image/png",
+            size_bytes=1024,
+            storage_key="uploads/test/photo.png",
+            bucket=f"phhub-test-{test_user.tenant_id}",
+        )
+        db_session.add(upload)
+        await db_session.flush()
+
+        headers = auth_headers(test_user)
+        payload = {"title": "Vision Chat", "selected_model_id": test_deepseek_model.id}
+        create_resp = await async_client.post("/api/chat/session", json=payload, headers=headers)
+        assert create_resp.status_code == 201
+        session_id = create_resp.json()["id"]
+
+        resp = await async_client.post(
+            f"/api/chat/session/{session_id}/message",
+            json={"content": "What colour is this?", "file_ids": [upload.id]},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        # The image stays a linked upload: the runner is the one that reads it.
+        assert mock_run_agent.call_args.kwargs["file_ids"] == [upload.id]
+
+    @patch("src.api.chat.run_agent")
     async def test_send_message_cross_tenant_forbidden(
         self, mock_run_agent, async_client, auth_headers, second_user, test_session
     ):

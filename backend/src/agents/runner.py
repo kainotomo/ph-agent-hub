@@ -63,6 +63,8 @@ from .context_budget import (
     prompt_budget_for,
 )
 from .subagent_bus import SubagentBus, register_bus, remove_bus
+from . import vision as _vision
+from .vision import VISION_IMAGE_TOKENS
 from . import workspace_gate
 from .usage_buckets import usage_buckets
 from .deepseek_patch import contains_dsml, strip_dsml_markers
@@ -906,6 +908,7 @@ def _build_history(
     *,
     history_budget_tokens: int | None = None,
     exclude_message_ids: set[str] | None = None,
+    rendered_ids_out: list[str] | None = None,
 ) -> tuple[str, int]:
     """Build the replayed history string and the number of messages replayed.
 
@@ -914,17 +917,23 @@ def _build_history(
     character string.  When no truncation is needed the output is identical to
     ``_format_conversation_history``.  A single message larger than the whole
     budget keeps its head and tail, so the newest message is never lost.
+
+    Issue #791 — *rendered_ids_out*, when given, is filled with the ids of the
+    **user** messages that actually made it into the returned string, oldest
+    first.  The vision path uses it to re-attach the images of the most recent
+    image-bearing turns that were really replayed; a message dropped by the
+    budget (or summarized away) must not cost image tokens.
     """
-    rendered_entries = [
-        entry
-        for entry in (
-            _render_history_entry(sender, text)
-            for sender, text in _iter_history_entries(
-                messages, exclude_message_ids
-            )
+    rendered_entries: list[str] = []
+    rendered_user_ids: list[str] = []
+    for msg, sender, text in _iter_history_items(messages, exclude_message_ids):
+        entry = _render_history_entry(sender, text)
+        if not entry:
+            continue
+        rendered_entries.append(entry)
+        rendered_user_ids.append(
+            str(_msg_get(msg, "id", "") or "") if sender == "user" else ""
         )
-        if entry
-    ]
     if not rendered_entries:
         return "", 0
 
@@ -940,19 +949,20 @@ def _build_history(
     used = estimate_tokens_conservative(header) + estimate_tokens_conservative(
         omission
     )
-    selected: list[str] = []
+    selected: list[tuple[str, int]] = []
 
-    for entry in reversed(rendered_entries):
+    for index in range(len(rendered_entries) - 1, -1, -1):
+        entry = rendered_entries[index]
         cost = estimate_tokens_conservative(entry) + 2  # blank-line separator
         if used + cost <= budget:
-            selected.append(entry)
+            selected.append((entry, index))
             used += cost
             continue
         if not selected:
             remaining = max(1, budget - used)
             clipped = clip_text_to_tokens(entry, remaining)
             if clipped:
-                selected.append(clipped)
+                selected.append((clipped, index))
         break
 
     if not selected:
@@ -960,7 +970,15 @@ def _build_history(
 
     omitted = len(selected) < len(rendered_entries)
     prefix = header + "\n\n" + (omission if omitted else "")
-    return prefix + "\n\n".join(reversed(selected)), len(selected)
+    ordered = list(reversed(selected))
+    if rendered_ids_out is not None:
+        rendered_ids_out.clear()
+        rendered_ids_out.extend(
+            rendered_user_ids[index]
+            for _entry, index in ordered
+            if rendered_user_ids[index]
+        )
+    return prefix + "\n\n".join(entry for entry, _index in ordered), len(selected)
 
 
 def _build_history_string(
@@ -1401,6 +1419,65 @@ async def _commit_summary(
         return False
 
 
+async def _vision_turn_uploads(
+    db: AsyncSession,
+    *,
+    model: Any,
+    tenant_id: str,
+    file_ids: list[str] | None,
+) -> list[Any]:
+    """Load this turn's image attachments and check them against *model*.
+
+    Issue #791 — the guard lives in the runner, not only at the HTTP layer,
+    so the widget, the demo and any future entry point answer the same 422.
+    The returned rows are handed to :func:`_vision_finish_turn_images` later
+    so the bytes are not queried twice.
+    """
+    uploads = await _vision.load_image_uploads(
+        db, file_ids=file_ids or [], tenant_id=tenant_id,
+    )
+    _vision.guard_image_attachments(model, uploads)
+    return uploads
+
+
+async def _vision_finish_turn_images(
+    db: AsyncSession,
+    *,
+    model: Any,
+    tenant_id: str,
+    file_ids: list[str] | None,
+    uploads: list[Any],
+    replay_message_ids: list[str] | None,
+    context_plan: dict | None = None,
+    diagnostics: list[dict] | None = None,
+) -> "_vision.TurnImages":
+    """Build the turn's image parts and fold them into the context plan.
+
+    Replay images are added to ``prompt_estimated_tokens`` here because the
+    context planner ran before they were known; the current turn's images are
+    already in that estimate (``image_count``).
+    """
+    turn_images = await _vision.build_turn_images(
+        db,
+        model=model,
+        file_ids=file_ids or [],
+        tenant_id=tenant_id,
+        replay_message_ids=replay_message_ids or (),
+        current_uploads=uploads,
+    )
+    if context_plan is not None and turn_images.replay:
+        context_plan["prompt_estimated_tokens"] = int(
+            context_plan.get("prompt_estimated_tokens") or 0
+        ) + turn_images.replay_token_estimate
+        context_plan["vision_replay_images"] = len(turn_images.replay)
+    if turn_images.skipped and diagnostics is not None:
+        diagnostics.append({
+            "code": "images_skipped",
+            **turn_images.skipped_payload(),
+        })
+    return turn_images
+
+
 async def _maybe_summarize_and_build_context(
     db: AsyncSession,
     session_data: dict,
@@ -1411,6 +1488,8 @@ async def _maybe_summarize_and_build_context(
     tool_definition_tokens: int = 0,
     exclude_message_ids: set[str] | None = None,
     plan_out: dict | None = None,
+    image_count: int = 0,
+    replay_image_ids_out: list[str] | None = None,
 ) -> tuple[str, dict | None]:
     """Check if summarization is needed and build the contextualized message.
 
@@ -1466,7 +1545,12 @@ async def _maybe_summarize_and_build_context(
 
     system_tokens = estimate_tokens_conservative(cfg.system_prompt or "")
     tool_tokens = max(0, int(tool_definition_tokens or 0))
-    user_tokens = estimate_tokens_conservative(user_message)
+    # Issue #791 — an attached image is billed to the window too (at most
+    # VISION_IMAGE_TOKENS each), so it belongs in the same estimate that
+    # decides summarization and the hard input limit.
+    user_tokens = estimate_tokens_conservative(user_message) + (
+        max(0, int(image_count or 0)) * VISION_IMAGE_TOKENS
+    )
     wrapper_tokens = estimate_tokens_conservative("\n\n---\n\nCurrent message: ")
     base_overhead = system_tokens + tool_tokens + 32
 
@@ -1674,11 +1758,16 @@ async def _maybe_summarize_and_build_context(
         # history as the in-run compaction budget would tolerate.
         history_budget = min(history_budget, budget.fallback_history_budget)
 
+    # Issue #791 — the user-message ids that survive into the replayed block.
+    # Collected by the builder so the vision path only re-attaches images of
+    # turns the model is really being shown again.
+    rendered_user_ids: list[str] = []
     history_str, replayed = _build_history(
         current_messages,
         context_length,
         history_budget_tokens=history_budget,
         exclude_message_ids=excluded_ids,
+        rendered_ids_out=rendered_user_ids,
     )
     rendered_total = sum(1 for _ in _iter_history_entries(
         current_messages, excluded_ids
@@ -1705,6 +1794,7 @@ async def _maybe_summarize_and_build_context(
                 context_length,
                 history_budget_tokens=reduced,
                 exclude_message_ids=excluded_ids,
+                rendered_ids_out=rendered_user_ids,
             )
             contextualized = (
                 f"{history_str}\n\n---\n\nCurrent message: {user_message}"
@@ -1731,6 +1821,12 @@ async def _maybe_summarize_and_build_context(
 
     stats["history_messages"] = replayed
     stats["contextualized"] = bool(history_str)
+    # Issue #791 — the user-turn ids the model is about to be shown again, so
+    # the vision path can re-attach their images.  The caller applies the
+    # VISION_REPLAY_IMAGE_TURNS window; this only reports what was replayed.
+    if replay_image_ids_out is not None:
+        replay_image_ids_out.clear()
+        replay_image_ids_out.extend(rendered_user_ids)
     plan = plan_out if plan_out is not None else {}
     plan.update({
         "context_window_tokens": budget.window if budget else None,
@@ -1860,8 +1956,21 @@ async def run_agent(
     # message or a history-prefixed string, and how much was replayed.
     # Issue #681 — the tool list is assembled first so the context planner
     # knows the real tool-definition overhead when bounding the prompt.
+    # ---- Issue #791 — image attachments --------------------------------
+    # The guard runs here as well as at the HTTP layer so no entry point can
+    # bypass it, and the workflow branch refuses an image rather than dropping
+    # it (a workflow hands the model a plain string).
+    _image_uploads = await _vision_turn_uploads(
+        db,
+        model=cfg.model,
+        tenant_id=tenant_id,
+        file_ids=file_ids,
+    )
+    _vision.refuse_images_in_mode(cfg.execution_type, _image_uploads)
+
     _context_stats: dict = {}
     _context_plan: dict = {}
+    _replayed_user_ids: list[str] = []
     contextualized_message, _ = await _maybe_summarize_and_build_context(
         db=db,
         session_data=session_data,
@@ -1872,9 +1981,26 @@ async def run_agent(
             _tools, estimate=estimate_tokens_conservative
         ),
         plan_out=_context_plan,
+        image_count=len(_image_uploads),
+        replay_image_ids_out=_replayed_user_ids,
     )
     _history_messages = int(_context_stats.get("history_messages", 0) or 0)
     _contextualized = bool(_context_stats.get("contextualized", False))
+
+    _turn_images = await _vision_finish_turn_images(
+        db,
+        model=cfg.model,
+        tenant_id=tenant_id,
+        file_ids=file_ids,
+        uploads=_image_uploads,
+        replay_message_ids=_replayed_user_ids,
+        context_plan=_context_plan,
+    )
+    if _turn_images.skipped:
+        logger.warning(
+            "Vision: skipped %d image(s) for session %s: %s",
+            len(_turn_images.skipped), session_id, _turn_images.skipped,
+        )
 
     # ---- 7. Run agent or workflow ----------------------------------------
     raw_response: str
@@ -1913,6 +2039,7 @@ async def run_agent(
                     history_messages=_history_messages,
                     contextualized=_contextualized,
                     context_plan=_context_plan,
+                    turn_images=_turn_images,
                 )
         except ContextWindowExceededError:
             # Issue #681 — a clear, actionable state instead of wrapping it in
@@ -4509,6 +4636,7 @@ async def _run_agent(
     history_messages: int = 0,
     contextualized: bool = False,
     context_plan: dict | None = None,
+    turn_images: "_vision.TurnImages | None" = None,
 ) -> tuple[str, int, int, int]:
     """Run a simple MAF Agent.
 
@@ -4559,8 +4687,16 @@ async def _run_agent(
     )
 
     _turn_start_s = time.monotonic()
+    # Issue #791 — an image-bearing turn hands the model a content list (text
+    # plus the images) instead of a plain string; a text-only turn is
+    # byte-identical to before.
+    run_input: Any = (
+        _vision.build_user_input(user_message, turn_images)
+        if turn_images is not None and turn_images.has_images
+        else user_message
+    )
     result = await agent.run(
-        user_message,
+        run_input,
         function_invocation_kwargs=function_invocation_kwargs,
     )
     _turn_end_s = time.monotonic()
@@ -5265,8 +5401,21 @@ async def run_agent_stream(
         # Issue #681 — the row persisted for this turn is the same string that
         # is appended as ``Current message: …``, so it is excluded from the
         # replayed history instead of appearing twice.
+        # Issue #791 — image attachments.  The guard runs here as well as at
+        # the HTTP layer so no entry point can bypass it, and a workflow run
+        # refuses an image instead of dropping it.
+        _image_uploads = await _vision_turn_uploads(
+            db,
+            model=cfg.model,
+            tenant_id=tenant_id,
+            file_ids=file_ids,
+        )
+        _vision.refuse_images_in_mode(cfg.execution_type, _image_uploads)
+        _vision_diagnostics: list[dict] = []
+
         _context_stats: dict = {}
         _context_plan: dict = {}
+        _replayed_user_ids: list[str] = []
         input_messages = None
         summary_info = None
         if approval_resume is not None:
@@ -5296,9 +5445,34 @@ async def run_agent_stream(
                 ),
                 exclude_message_ids={user_msg_id} if user_msg_id else None,
                 plan_out=_context_plan,
+                image_count=len(_image_uploads),
+                replay_image_ids_out=_replayed_user_ids,
             )
             _history_messages = int(_context_stats.get("history_messages", 0) or 0)
             _contextualized = bool(_context_stats.get("contextualized", False))
+
+        # Issue #791 — build the image parts now that the replayed user turns
+        # are known.  A skipped image is reported, an unusable set fails the
+        # turn before any provider call.  The approval-resume input carries no
+        # images: it is a fabricated tool-result conversation.
+        _turn_images = await _vision_finish_turn_images(
+            db,
+            model=cfg.model,
+            tenant_id=tenant_id,
+            file_ids=file_ids,
+            uploads=_image_uploads,
+            replay_message_ids=(
+                [] if approval_resume is not None else _replayed_user_ids
+            ),
+            context_plan=_context_plan,
+            diagnostics=_vision_diagnostics,
+        )
+        for _warning_event in _diagnostic_events(
+            _vision_diagnostics,
+            session_id=session_id,
+            message_id=message_id,
+        ):
+            yield _warning_event
         _stream_token_info["context_plan"] = _context_plan
         if (
             approval_resume is None
@@ -5396,6 +5570,8 @@ async def run_agent_stream(
                 # Issue #661 — the wrap-up call needs the user's actual
                 # request, not the history-prefixed agent input.
                 original_user_message=user_message,
+                # Issue #791 — the images this turn attaches to its user message.
+                turn_images=_turn_images if input_messages is None else None,
             )
         # Issue #574 — side channel for delegated sub-agent progress.  Created
         # before the stream is consumed so delegate tools can find it.
@@ -5895,6 +6071,7 @@ async def _run_agent_stream(
     contextualized: bool = False,
     original_user_message: str | None = None,
     input_messages: Any | None = None,
+    turn_images: "_vision.TurnImages | None" = None,
 ) -> AsyncIterator[dict]:
     """Run a MAF Agent in streaming mode, yielding SSE event dicts.
 
@@ -6099,7 +6276,13 @@ async def _run_agent_stream(
     # degenerate round falls back to the #579 wrap-up instead of an empty
     # answer.
     attempt = 0
-    run_inputs: Any = input_messages if input_messages is not None else user_message
+    if input_messages is not None:
+        run_inputs: Any = input_messages
+    elif turn_images is not None and turn_images.has_images:
+        # Issue #791 — a content list (text + images) instead of a string.
+        run_inputs = _vision.build_user_input(user_message, turn_images)
+    else:
+        run_inputs = user_message
     # Provider-reported reason the last model round ended (Issue #639).
     # Issue #642 — reset per round (in ``_close_round``) so a value from an
     # earlier round can never be attributed to the round that ended the turn.

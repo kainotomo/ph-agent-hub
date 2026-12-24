@@ -164,6 +164,14 @@ export function ModelList() {
         ),
     },
     {
+      title: "Vision",
+      dataIndex: "supports_vision",
+      key: "supports_vision",
+      render: (v: boolean) => (
+        <Tag color={v ? "blue" : undefined}>{v ? "Images" : "Text only"}</Tag>
+      ),
+    },
+    {
       title: "Enabled",
       dataIndex: "enabled",
       key: "enabled",

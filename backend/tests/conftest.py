@@ -459,6 +459,59 @@ async def inert_run_background(monkeypatch):
 
 
 # =============================================================================
+# Leak guard — a test leaves no pooled connection behind (Issue #796)
+# =============================================================================
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _no_leaked_resources(request):
+    """Report a test that leaves a pooled DB connection checked out.
+
+    Issue #796 — an unclosed ``AsyncSession`` keeps its connection (and its
+    open transaction) until the garbage collector runs: the next test that
+    touches the same rows then blocks on the InnoDB lock, which is how the
+    suite produced 1205/1213 failures and 50-second stalls.  The report makes
+    the offending test nameable instead of blaming the innocent one after it.
+    Pending tasks (fire-and-forget background work) are cancelled here so they
+    cannot outlive their test.
+
+    The measurement is a **delta**: the count before the test is the baseline,
+    so a connection another test's background task returned late is not blamed
+    on this one.
+
+    The default is to **report** (the suite stays green while a remaining leak
+    is hunted); ``PH_TEST_LEAK_GUARD=fail`` turns the report into a failure.
+    """
+    import asyncio
+    import os
+
+    from src.db.base import async_engine
+
+    baseline = async_engine.pool.checkedout()
+
+    yield
+
+    current = asyncio.current_task()
+    pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    leaked = async_engine.pool.checkedout() - baseline
+    if leaked <= 0:
+        return
+
+    message = (
+        f"{request.node.nodeid} left {leaked} pooled DB connection(s) "
+        "checked out — close every AsyncSession it opened (Issue #796)"
+    )
+    print(f"\n  LEAK: {message}")
+    if os.environ.get("PH_TEST_LEAK_GUARD", "").lower() == "fail":
+        assert False, message
+
+
+# =============================================================================
 # Domain Fixtures — Models, Tools, Templates, Prompts, Sessions, Credentials
 # =============================================================================
 

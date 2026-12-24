@@ -329,6 +329,74 @@ async def async_client(override_get_db: None):
 
 
 # =============================================================================
+# Background agent runs — inert stand-in for streaming tests (Issue #796)
+# =============================================================================
+
+
+@pytest_asyncio.fixture
+async def inert_run_background(monkeypatch):
+    """Replace the chat background agent task with an inert one.
+
+    Issue #796 — ``_spawn_agent_background`` runs ``_run_agent_background``,
+    which opens its **own** ``AsyncSessionLocal()`` (``api/chat.py``) to write
+    the ``chat_runs`` row and the messages.  A streaming test's ``db_session``
+    fixture still holds an open transaction with row locks on the session and
+    user rows it flushed, so that second connection blocks until
+    ``innodb_lock_wait_timeout`` (50 s) — twice, which is where the ~96 s of
+    ``test_send_message_streaming`` came from, and the second writer's locks
+    are what produced the 1213 deadlocks seen on a full-suite run.
+
+    The stand-in keeps the request-scoped contract the endpoint relies on
+    (bridge registered, lease handed off, run id in ``X-Run-Id``) and does the
+    teardown without touching the database: close the bridge, drop it from the
+    registry, stop the heartbeat and release the lease.  Request it in a test
+    that sends a message with ``Accept: text/event-stream`` and does not want
+    the agent to actually run.
+    """
+    import asyncio
+
+    from src.agents.stream_bridge import remove_bridge
+    from src.api import chat as chat_api
+    from src.services.run_heartbeat import stop_run_heartbeat
+    from src.services.run_registry import release_run
+
+    tasks: list[asyncio.Task] = []
+
+    def _spawn(
+        session_id,
+        data,
+        user_message,
+        current_user,
+        message_id,
+        bridge,
+        lease,
+        file_ids=None,
+        approval_resume=None,
+    ):
+        async def _finish():
+            await bridge.close()
+            remove_bridge(session_id, run_id=lease.run_id)
+            try:
+                await stop_run_heartbeat(lease.run_id)
+            except Exception:  # pragma: no cover - teardown must not raise
+                pass
+            try:
+                await release_run(lease, outcome="completed")
+            except Exception:  # pragma: no cover
+                pass
+
+        task = asyncio.create_task(_finish())
+        lease.handed_off = True
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(chat_api, "_spawn_agent_background", _spawn)
+    yield
+    for task in tasks:
+        await asyncio.gather(task, return_exceptions=True)
+
+
+# =============================================================================
 # Domain Fixtures — Models, Tools, Templates, Prompts, Sessions, Credentials
 # =============================================================================
 

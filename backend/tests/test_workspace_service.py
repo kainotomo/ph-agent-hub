@@ -153,6 +153,9 @@ class TestCredentials:
             "fingerprint",
             "public_key",
             "has_passphrase",
+            # Issue #770 added this key; the set stays exact so a leaked
+            # private field still fails the test (Issue #794).
+            "trusted_agent_shell",
         }
         assert result["key_type"].startswith("ssh-")
         assert result["fingerprint"].startswith("SHA256:")

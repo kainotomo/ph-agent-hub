@@ -1518,11 +1518,16 @@ class TestSECFilingsEdgeCases:
         assert result["source"] == "SEC EDGAR"
 
     async def test_filing_text_http_timeout(self, text_tool):
-        """Both edgartools and HTTP time out → error."""
+        """Both edgartools and HTTP time out → error.
+
+        Issue #796 — the edgartools timeout is simulated by raising
+        ``TimeoutError`` (which is what ``asyncio.wait_for`` raises around the
+        ``to_thread`` call) instead of sleeping 31 s, which used to make this
+        single test a third of the whole suite's runtime.
+        """
+
         def slow_company(cik):
-            import time
-            time.sleep(31)
-            return Mock()
+            raise TimeoutError("edgartools lookup timed out")
 
         url = "https://www.sec.gov/Archives/edgar/data/320193/0000320193-25-000001-index.html"
 

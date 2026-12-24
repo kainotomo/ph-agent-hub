@@ -1424,9 +1424,15 @@ class TestSendMessage:
 
     @patch("src.api.chat.run_agent_stream")
     async def test_send_message_streaming(
-        self, mock_stream, async_client, auth_headers, test_user, test_session
+        self, mock_stream, async_client, auth_headers, test_user, test_session,
+        inert_run_background,
     ):
-        """Verify sending a message with SSE streaming works."""
+        """Verify sending a message with SSE streaming works.
+
+        ``inert_run_background`` (Issue #796) keeps the agent's background task
+        from opening a second DB session that would block on this test's open
+        transaction.
+        """
         async def _gen():
             yield {"event": "chunk", "data": "Hello"}
             yield {"event": "message_complete", "data": "{}"}
@@ -1445,7 +1451,8 @@ class TestSendMessage:
 
     @patch("src.api.chat.run_agent_stream")
     async def test_send_message_streaming_with_file_ids(
-        self, mock_stream, async_client, auth_headers, test_user, test_session
+        self, mock_stream, async_client, auth_headers, test_user, test_session,
+        inert_run_background,
     ):
         """Verify streaming with file_ids works."""
         async def _gen():
@@ -1464,7 +1471,8 @@ class TestSendMessage:
 
     @patch("src.api.chat.run_agent_stream")
     async def test_send_message_streaming_with_temperature(
-        self, mock_stream, async_client, auth_headers, test_user, test_session
+        self, mock_stream, async_client, auth_headers, test_user, test_session,
+        inert_run_background,
     ):
         """Verify streaming with temperature override works."""
         async def _gen():
@@ -1998,7 +2006,7 @@ class TestEditUserMessage:
 
     @patch("src.api.chat.run_agent_stream")
     async def test_edit_user_message_streaming(
-        self, mock_stream, async_client, auth_headers, test_user, test_session, test_model, db_session
+        self, mock_stream, async_client, auth_headers, test_user, test_session, test_model, db_session, inert_run_background
     ):
         """Verify editing a user message with SSE streaming works."""
         from src.db.orm.messages import Message
@@ -2459,7 +2467,7 @@ class TestRegenerateMessage:
 
     @patch("src.api.chat.run_agent_stream")
     async def test_regenerate_streaming(
-        self, mock_stream, async_client, auth_headers, test_user, test_session, test_model, db_session
+        self, mock_stream, async_client, auth_headers, test_user, test_session, test_model, db_session, inert_run_background
     ):
         """Verify regenerating with SSE streaming works."""
         async def _gen():

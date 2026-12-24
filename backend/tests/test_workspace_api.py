@@ -376,7 +376,14 @@ class TestConnectionApi:
         )
         rows = result.scalars().all()
         assert len(rows) == 2
-        assert [row.payload["trusted_agent_shell"] for row in rows] == [True, False]
+        # Issue #794 — the query has no ORDER BY and ``audit_logs.id`` is a
+        # random UUID, so the two rows come back in arbitrary order (and
+        # ``created_at`` has one-second resolution, so it cannot break the
+        # tie).  Compare the multiset instead of the sequence: what is being
+        # pinned is that both toggles were audited with the right value.
+        assert sorted(
+            row.payload["trusted_agent_shell"] for row in rows
+        ) == [False, True]
 
     async def test_trusted_shell_requires_a_stored_key(
         self, async_client, auth_headers, test_user

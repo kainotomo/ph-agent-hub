@@ -16,9 +16,13 @@ from sqlalchemy import create_engine
 # Alembic Config object
 config = context.config
 
-# Set up Python logging from alembic.ini
+# Set up Python logging from alembic.ini.
+# Issue #794 — ``fileConfig`` defaults to ``disable_existing_loggers=True``,
+# which sets every logger not named in alembic.ini (i.e. all of ``src.*``) to
+# disabled for the rest of the process.  The test suite runs the migration
+# tests before its caplog assertions, so those assertions captured nothing.
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Import all ORM models so Alembic can autogenerate migrations
 from src.db.base import Base

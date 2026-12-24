@@ -15,9 +15,13 @@ from pathlib import Path
 
 import pytest
 
+from _repo_paths import repo_root
+
 pytestmark = [pytest.mark.unit]
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+# Issue #794 — walk up to the repository root and skip the module loudly when
+# the checkout is not mounted (a backend-only container has no .github/).
+REPO_ROOT = repo_root(__file__)
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "remote-release.yml"
 DOCKERFILE = REPO_ROOT / "backend" / "Dockerfile"
 BUILD_SCRIPT = REPO_ROOT / "infrastructure" / "build.sh"

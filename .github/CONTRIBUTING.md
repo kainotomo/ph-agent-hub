@@ -204,6 +204,45 @@ Or, if you run inside the Docker backend container (no env var hassle):
 docker compose exec backend pytest /app/tests/ -m "not e2e"
 ```
 
+#### Dedicated test database (recommended)
+
+Without it the suite runs against `phagent_hub` — your development data.
+Its session-end cleanup refuses to delete anything once a real (non-test) user
+exists, so committed test rows leak permanently and a run contends with
+whatever the application is doing. Create a second database once:
+
+```bash
+docker compose exec mariadb sh -c \
+  'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "CREATE DATABASE IF NOT EXISTS phagent_hub_test CHARACTER SET utf8mb4"'
+
+# migrate it once (and again after pulling migrations)
+docker compose exec backend sh -c \
+  'DATABASE_URL=$(echo "$DATABASE_URL" | sed "s#/phagent_hub?#/phagent_hub_test?#") \
+   alembic upgrade heads'
+```
+
+Then point each run at it. `tests/conftest.py` copies `TEST_DATABASE_URL` over
+`DATABASE_URL` before the app imports, prints the database it is using at
+startup, and lets the session-end cleanup run:
+
+```bash
+docker compose exec -e \
+  TEST_DATABASE_URL='mysql+aiomysql://phagent:<password>@mariadb:3306/phagent_hub_test?charset=utf8mb4' \
+  backend pytest /app/tests/ -m "not e2e and not slow"
+```
+
+A lock conflict during a run is capped at 10 s (`innodb_lock_wait_timeout`
+lowered per session) so a leaked open transaction fails loudly instead of
+stalling for a minute.
+
+#### Fast loop
+
+Iterate on one file, run the whole suite before you commit:
+
+```bash
+docker compose exec backend pytest /app/tests/test_agent_runner.py -q
+```
+
 Run a subset by marker:
 
 ```bash

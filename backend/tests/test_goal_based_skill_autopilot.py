@@ -170,7 +170,9 @@ class TestGoalSkillPromptTail:
         from src.agents.runner import _goal_skill_tail
 
         text = _goal_skill_tail(plan_mode=plan_mode, autopilot=autopilot)
-        assert "task_complete" not in text
+        # Issue #794: the contract is that the tool is not ADVERTISED, not that
+        # the word never appears — plan mode explicitly forbids calling it.
+        assert "task_complete(summary=" not in text
 
     @pytest.mark.unit
     def test_plan_mode_tail_stops_the_work(self):

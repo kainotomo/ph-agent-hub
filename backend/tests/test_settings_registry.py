@@ -41,6 +41,8 @@ from src.core.settings_registry import (
 )
 from src.services import settings_runtime
 
+from _repo_paths import repo_root_or_skip
+
 # ---------------------------------------------------------------------------
 # Inventory guards
 # ---------------------------------------------------------------------------
@@ -370,25 +372,24 @@ _ENV_KEY_RE = re.compile(r"^\s*#?\s*([A-Z][A-Z0-9_]*)\s*=", re.MULTILINE)
 
 
 def test_configuration_md_is_generated_and_current():
-    from scripts.generate_config_docs import DOC_PATH, render_configuration_md
+    from scripts.generate_config_docs import render_configuration_md
 
-    assert DOC_PATH.exists(), (
+    doc_path = repo_root_or_skip(__file__) / "docs" / "configuration.md"
+    assert doc_path.exists(), (
         "docs/configuration.md is missing — run "
         "`cd backend && python scripts/generate_config_docs.py`"
     )
-    assert DOC_PATH.read_text(encoding="utf-8") == render_configuration_md(), (
+    assert doc_path.read_text(encoding="utf-8") == render_configuration_md(), (
         "docs/configuration.md is stale — run "
         "`cd backend && python scripts/generate_config_docs.py`"
     )
 
 
 def test_env_example_documents_every_setting():
-    from scripts.generate_config_docs import (
-        ENV_EXAMPLE_PATH,
-        render_env_example,
-    )
+    from scripts.generate_config_docs import render_env_example
 
-    text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+    env_example = repo_root_or_skip(__file__) / "infrastructure" / "env.example"
+    text = env_example.read_text(encoding="utf-8")
     documented = set(_ENV_KEY_RE.findall(text))
     missing = sorted(set(SPECS) - documented)
     assert not missing, (

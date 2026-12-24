@@ -9,6 +9,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.8.4] — 2026-12-24
+
+Test-suite health release: the 22 pre-existing failures (Issue #794) and the slow,
+lock-contended full run (Issue #796). No schema change — the alembic head stays
+`i4j5k6l7m8n9`.
+
+### Fixed
+
+- **22 backend tests were red on a clean tree (Issue #794)** — three unrelated causes.
+  `TestCredentials::test_public_metadata_only` still asserted a four-key set after
+  `workspace_service.set_credential()` gained `trusted_agent_shell` (#770); the set stays
+  **exact**, so an accidentally exposed private field still fails. `TestGoalSkillPromptTail`
+  asserted the word `task_complete` never appears, while plan mode's own sentence says *"do not
+  call `task_complete`"* — the contract is that the call form is not **advertised**
+  (`task_complete(summary=` absent). The two log assertions (reasoning-only round, SEC
+  User-Agent warning) failed only in a full run: `src/db/migrations/env.py` called
+  `logging.config.fileConfig(...)`, whose default `disable_existing_loggers=True` set every
+  `src.*` logger to disabled, and `tests/test_migrations.py` sorts before both. `env.py` now
+  passes `disable_existing_loggers=False`, and a new migration test pins it. Finally
+  `tests/test_release_path.py` and `tests/test_settings_registry.py` failed whenever the
+  repository root was not mounted (the dev container binds `backend/` alone, so `parents[2]`
+  resolved to `/`): they now walk up to the directory holding `.github` and `infrastructure`
+  (`tests/_repo_paths.py`) and **skip explicitly**, naming the missing mount.
+- `test_workspace_api::test_trusted_shell_toggle_is_persisted_and_audited` compared the two
+  audit rows in insertion order, but the query has no `ORDER BY` and `audit_logs.id` is a
+  random UUID; it now compares the multiset.
+- `upload_service.create_upload` handed a freshly created `AsyncSession` to a fire-and-forget
+  RAG indexing task that never closed it, leaking one pooled connection per upload with
+  extracted text (`SAWarning: ... non-checked-in connection`).
+  `_index_upload_in_background` owns and closes its own session, mirroring
+  `runner._schedule_message_embedding` (#634).
+
+### Changed
+
+- **The full backend suite no longer stalls on InnoDB locks (Issue #796)** —
+  `tests/test_tools_finance.py::test_filing_text_http_timeout` slept a literal 31 s to simulate
+  an edgartools timeout and now raises `TimeoutError` immediately. The five streaming tests in
+  `tests/test_chat_api.py` let the endpoint spawn `_run_agent_background`, which opens its own
+  `AsyncSessionLocal()` and blocked on the `db_session` fixture's open transaction until
+  `innodb_lock_wait_timeout` (50 s, twice — the ~96 s `test_send_message_streaming`); they now
+  use the new `inert_run_background` fixture, which keeps the request contract and does the
+  teardown without touching the database.
+- **The suite can run against a dedicated database.** Export `TEST_DATABASE_URL` and
+  `tests/conftest.py` points `DATABASE_URL` at it before the app imports, prints the database
+  in use at session start, and lets the session-end cleanup run (it was always skipped on the
+  dev database, so committed test rows leaked permanently). Unset: behaviour unchanged (CI).
+- `innodb_lock_wait_timeout` is capped at **10 s** (`SET SESSION`, no privilege needed) on
+  every connection the test app opens, so a leaked open transaction fails loudly instead of
+  stalling for a minute.
+- A new autouse fixture reports any test that leaves a pooled DB connection checked out
+  (`PH_TEST_LEAK_GUARD=fail` asserts instead of reporting) and cancels pending background
+  tasks at teardown.
+- `.github/CONTRIBUTING.md` documents the dedicated test database and the fast loop.
+
 ## [4.8.3] — 2026-12-23
 
 ### Fixed

@@ -1280,6 +1280,17 @@ to next message → Backend links message_id after message is persisted
 |---|---|---|
 | Max file size | 100 MB | `UPLOAD_MAX_SIZE_BYTES` |
 | Allowed MIME types | `text/plain`, `text/csv`, `text/markdown`, `application/pdf`, `application/json`, `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/svg+xml`, `image/bmp`, `image/tiff`, `image/avif`, Office formats | `UPLOAD_ALLOWED_TYPES` |
+| Max images per turn | 8 (sent to a `supports_vision` model) | `VISION_MAX_IMAGES_PER_TURN` |
+| Image context turns | 1 (earlier image turns re-attached) | `VISION_REPLAY_IMAGE_TURNS` |
+
+Image attachments are stored like any other upload and are **not** text-extracted
+(`_IMAGE_MIME_TYPES`); they reach the model only when the session's model row has
+`supports_vision` set (Issue #791).  `src/agents/vision.py` owns the guard, the
+per-image (16 MiB) and per-request (24 MiB) byte caps, and the `Content` parts —
+the image is attached to the current user message as
+`{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}`, and
+images of the last `VISION_REPLAY_IMAGE_TURNS` replayed user turns are re-attached.
+Autopilot and workflow runs answer `422 image_attachment_not_supported_in_mode`.
 
 ### 10.6 Authorization Model
 

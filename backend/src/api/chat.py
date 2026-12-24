@@ -1075,16 +1075,23 @@ async def _inject_file_content(
     user_message: str,
     session_data: dict,
     current_user: UserORM,
-) -> tuple[str, list[str]]:
-    """Validate file attachments and return (user_message, valid_file_ids).
+) -> tuple[str, list[str], list[str]]:
+    """Validate file attachments.
 
-    - Validates DeepSeek + image → 422
+    Returns ``(user_message, valid_file_ids, image_file_ids)``.
+
+    - Issue #791 — an image attachment is admitted only when the session's
+      model has ``supports_vision``; the decision and its 422 live in
+      :func:`src.agents.vision.guard_image_attachments`, so the widget, the
+      demo and the runner answer exactly the same way.
     - Returns the user message UNCHANGED (no text injection — file
       discovery is handled by the built-in ``list_uploaded_files`` tool)
-    - Returns valid_file_ids for persistence / ERPNext upload_file tool
+    - Returns valid_file_ids for persistence / ERPNext upload_file tool, and
+      image_file_ids for the modes that cannot carry an image and for
+      auto-routing over vision-capable models.
     """
     if not file_ids:
-        return user_message, []
+        return user_message, [], []
 
     # Load FileUpload rows
     from ..db.orm.file_uploads import FileUpload as FileUploadORM
@@ -1098,9 +1105,9 @@ async def _inject_file_content(
     uploads = list(result.scalars().all())
 
     if not uploads:
-        return user_message, []
+        return user_message, [], []
 
-    # Resolve model for provider check
+    # Resolve the model for the capability check
     model_id = session_data.get("selected_model_id")
     model_orm = None
     if model_id:
@@ -1111,31 +1118,21 @@ async def _inject_file_content(
         )
         model_orm = model_result.scalar_one_or_none()
 
-    provider = getattr(model_orm, "provider", "") if model_orm else ""
+    from ..agents import vision as _vision
 
-    IMAGE_TYPES = frozenset({
-        "image/png", "image/jpeg", "image/gif", "image/webp",
-    })
+    # Issue #788/#791 — the chat UI shows this `detail` verbatim, so it says
+    # what the user can do; `code` lets a client react without parsing prose.
+    _vision.guard_image_attachments(model_orm, uploads)
 
-    valid_ids: list[str] = []
-    for upload in uploads:
-        is_image = upload.content_type in IMAGE_TYPES
-
-        if is_image and provider == "deepseek":
-            # Issue #788 — the chat UI now shows this `detail` verbatim, so it
-            # says what the user can do; `code` lets a client react without
-            # parsing prose.
-            raise ValidationError(
-                "This model cannot accept an image attachment. Remove the "
-                "image, or attach a PDF or text file instead.",
-                extra={"code": "image_attachment_unsupported"},
-            )
-
-        valid_ids.append(upload.id)
+    valid_ids = [upload.id for upload in uploads]
+    image_ids = [
+        upload.id for upload in uploads
+        if _vision.is_image_content_type(upload.content_type)
+    ]
 
     # Return the user message unchanged — file metadata is available
     # to the agent via the built-in list_uploaded_files tool.
-    return user_message, valid_ids
+    return user_message, valid_ids, image_ids
 
 
 # =============================================================================
@@ -2479,12 +2476,22 @@ async def send_message(
         if data.get("auto_route_enabled") and not data.get("selected_model_id"):
             from ..services.router_service import route_message
             from ..db.orm.models import Model as ModelORM
+            from ..agents import vision as _vision
 
             tenant_id = data.get("tenant_id", current_user.tenant_id)
             user_id = data.get("user_id", current_user.id)
 
+            # Issue #791 — a turn carrying an image may only be routed to a
+            # vision-capable model, so the candidates are filtered up front.
+            turn_has_image = await _vision.any_image_attachment(
+                db, file_ids=body.file_ids or [], tenant_id=tenant_id,
+            )
+
             # 1. Route the message: classifier LLM picks the best model_id
-            selected_id = await route_message(db, body.content, tenant_id, user_id)
+            selected_id = await route_message(
+                db, body.content, tenant_id, user_id,
+                requires_vision=turn_has_image,
+            )
 
             # 2. Fallback if router returned nothing
             if selected_id is None:
@@ -2501,6 +2508,37 @@ async def send_message(
                     enabled = [m for m in models if m.enabled]
                     if enabled:
                         selected_id = enabled[0].id
+
+            if turn_has_image and selected_id:
+                # The router picked a model, but an image turn may not go to a
+                # text-only one — swap to the first enabled vision model, or
+                # leave the session unrouted so the guard answers the 422.
+                _picked = await db.execute(
+                    select(ModelORM).where(ModelORM.id == selected_id)
+                )
+                _picked_row = _picked.scalar_one_or_none()
+                if _picked_row is None or not bool(
+                    getattr(_picked_row, "supports_vision", False)
+                ):
+                    _candidates = await db.execute(
+                        select(ModelORM)
+                        .where(
+                            ModelORM.tenant_id == tenant_id,
+                            ModelORM.enabled == True,  # noqa: E712
+                            ModelORM.supports_vision == True,  # noqa: E712
+                        )
+                        .order_by(ModelORM.name)
+                    )
+                    _vision_rows = list(_candidates.scalars().all())
+                    if _vision_rows:
+                        selected_id = _vision_rows[0].id
+                    else:
+                        logger.info(
+                            "Auto-route: session %s carries an image but the "
+                            "tenant has no vision-capable model (Issue #791)",
+                            session_id,
+                        )
+                        selected_id = None
 
             # 3. Lock in the model on the session
             if selected_id:
@@ -2557,13 +2595,21 @@ async def send_message(
 
         # ---- Inject file content into user message --------------------------
         file_ids = body.file_ids or []
-        modified_message, valid_file_ids = await _inject_file_content(
+        modified_message, valid_file_ids, image_file_ids = await _inject_file_content(
             db=db,
             file_ids=file_ids,
             user_message=body.content,
             session_data=data,
             current_user=current_user,
         )
+
+        # Issue #791 — autopilot/background turns receive a synthetic goal
+        # message, so an attached image would be dropped unheard.  Refuse it
+        # here, before any turn is persisted or spawned.
+        if body.autopilot and image_file_ids:
+            from ..agents import vision as _vision
+
+            _vision.refuse_images_for_autopilot(image_file_ids)
 
         if is_streaming:
             # Inject per-message temperature override into session_data

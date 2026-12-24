@@ -323,6 +323,14 @@ async def send_demo_message(
     if session is None:
         raise NotFoundError("Session not found or expired")
 
+    # Issue #791 — refuse an image the session's model cannot see before the
+    # run starts.
+    from ..agents import vision as _vision
+
+    await _vision.guard_session_images(
+        db, session_data=session, file_ids=body.file_ids,
+    )
+
     accept = request.headers.get("accept", "")
     # Don't use SSE for demo — return a regular JSON response instead.
     # The frontend handles token-by-token display for authenticated chat,

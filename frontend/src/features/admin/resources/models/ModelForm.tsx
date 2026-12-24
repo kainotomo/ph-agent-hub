@@ -108,6 +108,7 @@ export function ModelForm({ open, model, duplicateFrom, onClose }: ModelFormProp
           reasoning_effort: duplicateFrom.reasoning_effort,
           follow_up_questions_enabled: duplicateFrom.follow_up_questions_enabled,
           auto_route_eligible: duplicateFrom.auto_route_eligible,
+          supports_vision: duplicateFrom.supports_vision,
           context_length: duplicateFrom.context_length,
           input_price_per_1m: duplicateFrom.input_price_per_1m,
           output_price_per_1m: duplicateFrom.output_price_per_1m,
@@ -132,6 +133,7 @@ export function ModelForm({ open, model, duplicateFrom, onClose }: ModelFormProp
           reasoning_effort: model.reasoning_effort,
           follow_up_questions_enabled: model.follow_up_questions_enabled,
           auto_route_eligible: model.auto_route_eligible,
+          supports_vision: model.supports_vision,
           context_length: model.context_length,
           input_price_per_1m: model.input_price_per_1m,
           output_price_per_1m: model.output_price_per_1m,
@@ -150,6 +152,7 @@ export function ModelForm({ open, model, duplicateFrom, onClose }: ModelFormProp
           reasoning_effort: "high",
           follow_up_questions_enabled: false,
           auto_route_eligible: true,
+          supports_vision: false,
           context_length: undefined,
           input_price_per_1m: undefined,
           output_price_per_1m: undefined,
@@ -376,6 +379,14 @@ export function ModelForm({ open, model, duplicateFrom, onClose }: ModelFormProp
           label="Auto-Route Eligible"
           valuePropName="checked"
           tooltip="When enabled, the intelligent router may automatically select this model based on the task category"
+        >
+          <Switch />
+        </Form.Item>
+        <Form.Item
+          name="supports_vision"
+          label="Accepts images (vision)"
+          valuePropName="checked"
+          tooltip="Send attached images to this model as image content. Enable only for models whose API accepts image input (e.g. deepseek-flash). With this off, attaching an image is refused."
         >
           <Switch />
         </Form.Item>

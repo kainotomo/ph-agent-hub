@@ -320,6 +320,8 @@ class ModelCreate(BaseModel):
     follow_up_questions_enabled: bool = False
     context_length: int | None = None
     auto_route_eligible: bool = True
+    # Issue #791 — may attached images be sent to this model?
+    supports_vision: bool = False
     input_price_per_1m: float | None = None
     output_price_per_1m: float | None = None
     cache_hit_price_per_1m: float | None = None
@@ -361,6 +363,8 @@ class ModelUpdate(BaseModel):
     follow_up_questions_enabled: bool | None = None
     context_length: int | None = None
     auto_route_eligible: bool | None = None
+    # Issue #791 — capability flag; ``None`` leaves the stored value alone.
+    supports_vision: bool | None = None
     input_price_per_1m: float | None = None
     output_price_per_1m: float | None = None
     cache_hit_price_per_1m: float | None = None
@@ -406,6 +410,7 @@ class ModelResponse(BaseModel):
     follow_up_questions_enabled: bool = False
     context_length: int | None = None
     auto_route_eligible: bool = True
+    supports_vision: bool = False
     input_price_per_1m: float | None = None
     output_price_per_1m: float | None = None
     cache_hit_price_per_1m: float | None = None
@@ -1228,6 +1233,7 @@ async def create_model(
         thinking_enabled=body.thinking_enabled,
         follow_up_questions_enabled=body.follow_up_questions_enabled,
         auto_route_eligible=body.auto_route_eligible,
+        supports_vision=body.supports_vision,
         context_length=body.context_length,
         input_price_per_1m=body.input_price_per_1m,
         output_price_per_1m=body.output_price_per_1m,
@@ -1288,6 +1294,8 @@ async def update_model(
         update_kwargs["follow_up_questions_enabled"] = body.follow_up_questions_enabled
     if body.auto_route_eligible is not None:
         update_kwargs["auto_route_eligible"] = body.auto_route_eligible
+    if body.supports_vision is not None:
+        update_kwargs["supports_vision"] = body.supports_vision
     if body.context_length is not None:
         update_kwargs["context_length"] = body.context_length
     if body.input_price_per_1m is not None:

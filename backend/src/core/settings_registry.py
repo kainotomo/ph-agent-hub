@@ -1029,6 +1029,32 @@ _SPECS: list[SettingSpec] = [
         TYPE_CSV,
         _DEFAULT_UPLOAD_TYPES,
     ),
+    ui(
+        "VISION_MAX_IMAGES_PER_TURN",
+        "uploads",
+        "Max images per turn",
+        "How many image attachments one turn may send to a vision-capable "
+        "model.  Attaching more is refused before the model is called.",
+        TYPE_INT,
+        8,
+        minimum=1,
+        maximum=100,
+        unit="images",
+    ),
+    ui(
+        "VISION_REPLAY_IMAGE_TURNS",
+        "uploads",
+        "Image context turns",
+        "How many earlier image-bearing turns are re-attached with their "
+        "images so a follow-up question can still refer to them.  0 re-attaches "
+        "nothing and sends only the current turn's images.  Each re-attached "
+        "image costs at most 1024 input tokens.",
+        TYPE_INT,
+        1,
+        minimum=0,
+        maximum=5,
+        unit="turns",
+    ),
     # =====================================================================
     # Remote workspaces
     # =====================================================================

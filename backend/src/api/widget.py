@@ -250,6 +250,15 @@ async def send_widget_message(
     if session is None:
         raise NotFoundError("Session not found or expired")
 
+    # Issue #791 — refuse an image the session's model cannot see before the
+    # SSE response starts, so the guest gets the 422 sentence, not a broken
+    # stream.
+    from ..agents import vision as _vision
+
+    await _vision.guard_session_images(
+        db, session_data=session, file_ids=body.file_ids,
+    )
+
     # Check if the request wants SSE streaming
     accept = request.headers.get("accept", "")
     if "text/event-stream" in accept:

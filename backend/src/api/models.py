@@ -30,6 +30,7 @@ class ModelResponse(BaseModel):
     reasoning_effort: str | None = None
     follow_up_questions_enabled: bool
     context_length: int | None = None
+    supports_vision: bool = False
     created_at: UtcDatetime
     updated_at: UtcDatetime
 

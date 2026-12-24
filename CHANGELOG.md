@@ -9,6 +9,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.9.0] — 2026-12-24
+
+Image input for vision-capable models (Issue #791).
+
+### Added
+
+- **An attached image now reaches the model (Issue #791)** — a chat turn can send
+  JPEG/PNG/GIF/WebP attachments to a model that can actually see them.  The new
+  `src/agents/vision.py` owns the decision and the wire format: the image rides the
+  current user message as a `Content` data part, which the OpenAI-compatible client
+  turns into `{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}`
+  — the exact body the live DeepSeek endpoint accepted while answering "Red" for a
+  red PNG and "Green" for a green one.  Images of the last
+  `VISION_REPLAY_IMAGE_TURNS` (default 1) replayed user turns are re-attached, so a
+  follow-up question can still refer to the picture.
+- **`models.supports_vision`** (boolean, default false) — the capability is a column,
+  not a provider string, and the gate is fail-closed.  Migration
+  `f5b6c7d8e9a1` adds it and backfills the DeepSeek vision names
+  (`deepseek-flash`, `deepseek-v4-flash`, `deepseek-v4-flash-vision-exp`); every other
+  row stays text-only until an administrator ticks **Accepts images (vision)** in the
+  model form (also shown as a **Vision** column in the model list and exposed on the
+  admin and user model APIs).
+- **Two settings** (category *File uploads*): `VISION_MAX_IMAGES_PER_TURN` (8) and
+  `VISION_REPLAY_IMAGE_TURNS` (1).
+
+### Changed
+
+- **The image refusal is now a capability check** — `_inject_file_content` no longer
+  refuses images because `provider == "deepseek"`; it asks
+  `vision.guard_image_attachments()`, which the runner, the widget and the demo also
+  call, so no entry point can bypass it.  The user-facing sentence and the
+  `code: image_attachment_unsupported` are unchanged, and a model whose row is
+  missing still refuses (a PNG sent to `deepseek-v4-pro` answered HTTP 200 with the
+  image silently dropped — 22 prompt tokens against 201 on Flash — so only the flag
+  admits an image).
+- **New 422 codes**: `image_format_unsupported` (SVG/BMP/TIFF/AVIF),
+  `image_limit_exceeded`, `image_unavailable` (no attachment could be read),
+  `image_attachment_not_supported_in_mode` (Autopilot, background tasks and workflow
+  skills receive a synthetic string, so the image would be dropped).  An image that
+  is too large (>16 MiB each, >24 MiB per request) or unreadable is skipped with a
+  `warning` SSE event instead of failing the turn.
+- **Auto-routing keeps a vision turn on a vision model** — candidates are filtered to
+  `supports_vision` when the message carries an image; with no such model the turn
+  answers the normal 422 instead of routing to a text-only one.
+- **The prompt estimate counts the images** — each attached image adds its documented
+  ceiling of 1024 input tokens to the context planner's estimate (current turn and
+  replayed turns), so summarization and the hard input limit see them.
+
+### Known gap
+
+- The chat transcript still does not render an attached image in the message bubble
+  (the frontend has no image content part); the attachment is visible in the composer
+  and in the session Files tab.  Images are still not OCR'd or indexed for RAG.
+
 ## [4.8.4] — 2026-12-24
 
 Test-suite health release: the 22 pre-existing failures (Issue #794) and the slow,

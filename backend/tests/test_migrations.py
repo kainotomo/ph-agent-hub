@@ -322,8 +322,9 @@ class TestMigrationDAG:
         # 2026-12-17: 89 files — subagent_runs (Issue #758).
         # 2026-12-18: 90 files — trusted agent shell credential flag (Issue #770).
         # 2026-12-21: 91 files — notification dedupe key (Issue #793).
-        assert count == 91, (
-            f"Expected 91 migration files, found {count}. "
+        # 2026-12-24: 92 files — models.supports_vision (Issue #791).
+        assert count == 92, (
+            f"Expected 92 migration files, found {count}. "
             "Update this assertion after adding/removing migrations."
         )
 

@@ -169,7 +169,7 @@ describe("StreamingProvider browser notifications", () => {
 
   it("sends the run id alone when the run start time is unknown", async () => {
     setDocumentState({ visible: false, focused: false });
-    const { result } = renderStore();
+    renderStore();
     act(() => {
       latestEvent().onEvent(finished);
     });

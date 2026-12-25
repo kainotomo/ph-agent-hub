@@ -46,7 +46,8 @@ const DEFAULT_CODE_TEMPLATE = `async def execute(**kwargs) -> dict:
 
 // Issue #783 — the browser tool's structured config fields.  `mode` selects
 // the read-only verb set (the default) or the interactive, session-scoped one.
-function browserConfigFields(config?: Record<string, unknown>) {
+// `config` is nullable because `ToolData.config` is `Record<string, unknown> | null`.
+function browserConfigFields(config?: Record<string, unknown> | null) {
   const cfg = (config || {}) as Record<string, unknown>;
   return {
     browser_mode: (cfg.mode as string) || "read_only",

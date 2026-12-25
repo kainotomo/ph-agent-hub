@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.10.2] — 2026-12-25
+
+### Fixed
+
+- **The frontend image builds again (Issue #783).**  4.10.1 shipped a
+  `ToolForm.tsx` that `tsc` rejects: `browserConfigFields()` declared its
+  parameter as `Record<string, unknown> | undefined` while `ToolData.config` is
+  `Record<string, unknown> | null`, so both call sites (the edit path and the
+  duplicate path) failed with `error TS2345: Argument of type
+  'Record<string, unknown> | null' is not assignable to parameter of type
+  'Record<string, unknown> | undefined'` and `frontend/Dockerfile.prod`'s
+  `npm run build` (`tsc && vite build`) aborted the frontend image build.  The
+  parameter now accepts `null` as well — the body already coalesced it with
+  `(config || {})`.  Verified with the real toolchain: `tsc --noEmit` reproduced
+  the error before the fix and is clean after, `npm run build` completes, and
+  `vitest run` reports 974 passed with the same three pre-existing, unrelated
+  failures as on 4.10.1.
+
 ## [4.10.1] — 2026-12-25
 
 Deployment follow-up for the interactive browser tool (Issue #783).

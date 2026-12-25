@@ -160,7 +160,7 @@ docker build ${NO_CACHE} \
   -f "${PROJECT_DIR}/frontend/Dockerfile.prod" \
   "${PROJECT_DIR}/frontend"
 
-# ── Build browser worker (Issue #783) ───────────────────────────────
+# ── Build browser worker (Issue #783) ──────────────────────────────────────
 echo ""
 echo "========================================"
 echo " Building browser worker: ${BROWSER_WORKER_IMAGE}:${TAG}"

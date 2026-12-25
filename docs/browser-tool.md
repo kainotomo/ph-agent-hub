@@ -135,8 +135,19 @@ model → browser_* callable (backend/src/tools/browser.py)
 ```
 
 Mutating verbs (`navigate`, `click`, `type`, `select`, `press`) write one audit
-row each (`browser.<verb>`, target `browser_session`) when the runner's DB
-session and actor are available.
+row each: `browser.<verb>`, `target_type = "browser_session"`.
+
+The row is written on **its own short-lived session** (`AsyncSessionLocal`) and
+never on the chat turn's session, and `target_id` is the **chat session id**
+(36 characters — `audit_logs.target_id` is `CHAR(36)`); the tenant and the full
+session id travel in the payload.  Both rules exist because of a real failure:
+the first version wrote `target_id = "{tenant_id}:{session_id}"` (73 chars) on
+the turn's own session, MySQL refused the insert with `DataError (1406)`, and
+the failed flush left the whole turn needing `Session.rollback()` — every
+browser action ended in
+`This Session's transaction has been rolled back …`.
+`audit_service.write_audit_log()` commits on the session it is given, so it is
+never handed the runner's session by a best-effort writer.
 
 ## Deployment
 

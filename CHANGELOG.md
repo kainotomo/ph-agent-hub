@@ -73,6 +73,17 @@ Interactive browser tool (Issue #783).
   structured 503 `browser_crashed` (the hub keeps that code instead of
   flattening it into `browser_worker_unavailable`), and a rejected request body
   (HTTP 422) is reported as `invalid_request`.
+- **An interactive browser action no longer breaks the chat turn's
+  transaction (Issue #783).**  The audit row was written on the turn's own DB
+  session with `target_id = "{tenant_id}:{session_id}"` — 73 characters against
+  an `audit_logs.target_id CHAR(36)` column.  MySQL rejected the insert with
+  `DataError (1406, "Data too long for column 'target_id'")`, and because
+  `write_audit_log()` commits the session it is handed, the failed flush left
+  the whole turn needing `Session.rollback()`: every `browser_navigate` died
+  with *"This Session's transaction has been rolled back due to a previous
+  exception during flush"*.  The row now goes through its own short-lived
+  session (like the workspace audit writer) and `target_id` is the 36-character
+  chat session id, with the tenant and session id carried in the payload.
 
 ## [4.9.0] — 2026-12-24
 

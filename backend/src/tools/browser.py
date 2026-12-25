@@ -53,6 +53,29 @@ def _is_safe_url(url: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Audit target id
+# ---------------------------------------------------------------------------
+
+#: ``audit_logs.target_id`` is a CHAR(36) (see db/orm/audit_logs.py).  A
+#: composed "{tenant_id}:{chat_session_id}" id is 73 characters for two UUIDs,
+#: which MySQL rejects with DataError 1406 — and, because that insert used to
+#: run on the chat turn's own session, the failed flush left the whole turn
+#: needing a rollback.  The chat session id is the target; the tenant is
+#: already a column of its own on the audit row.
+AUDIT_TARGET_MAX_CHARS = 36
+
+
+def audit_target_id(session_id: str) -> str:
+    """Return the audit ``target_id`` for a chat session (fits CHAR(36))."""
+    value = str(session_id or "").strip()
+    if len(value) <= AUDIT_TARGET_MAX_CHARS:
+        return value
+    # A chat session id is a UUID (36 chars) so this branch is not reached in
+    # practice; it keeps the insert valid instead of failing a tool call.
+    return value[:AUDIT_TARGET_MAX_CHARS]
+
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
@@ -115,8 +138,10 @@ def build_browser_tools(
               expires (default 300)
             - ``snapshot_max_chars`` (int): cap on one snapshot's text
         tenant_id: The tenant ID for MinIO bucket resolution.
-        db: The runner's async session, used to write the interactive audit
-            rows.  ``None`` disables auditing.
+        db: The runner's async session.  Accepted for signature compatibility
+            and intentionally unused: interactive audit rows go through their
+            own short-lived session so a failed insert can never break the
+            chat turn's transaction (see docs/browser-tool.md).
         session_id: The chat session; keys the browser session.
         user_id: The acting user (audit actor).
         is_temporary: Temporary sessions cannot use the interactive verbs.
@@ -564,27 +589,40 @@ def build_browser_tools(
         return False
 
     async def _audit(ctx, action: str, details: dict) -> None:
-        """Write one audit row for a mutating interactive verb (best effort)."""
-        if db is None:
-            return
+        """Write one audit row for a mutating interactive verb (best effort).
+
+        The row is written on its own short-lived session, like the workspace
+        audit writer: a failed insert must not leave the chat turn's session
+        needing a rollback (which is exactly how the CHAR(36) overflow in
+        ``target_id`` used to break the turn).  The runner's ``db`` is
+        deliberately not used here.
+        """
         try:
+            from ..db.base import AsyncSessionLocal
             from ..services.audit_service import (
                 resolve_audit_actor,
                 write_audit_log,
             )
 
-            actor = await resolve_audit_actor(db, user_id or ctx.user_id)
-            if actor is None:
-                return
-            await write_audit_log(
-                db,
-                actor=actor,
-                action=f"browser.{action}",
-                target_type="browser_session",
-                target_id=f"{tenant_id}:{session_id}",
-                payload=details or None,
-                tenant_id=tenant_id,
-            )
+            actor_user_id = user_id or getattr(ctx, "user_id", None)
+            payload = {
+                "tenant_id": tenant_id,
+                "session_id": session_id,
+                **(details or {}),
+            }
+            async with AsyncSessionLocal() as audit_db:
+                actor = await resolve_audit_actor(audit_db, actor_user_id)
+                if actor is None:
+                    return
+                await write_audit_log(
+                    audit_db,
+                    actor=actor,
+                    action=f"browser.{action}",
+                    target_type="browser_session",
+                    target_id=audit_target_id(session_id),
+                    payload=payload,
+                    tenant_id=tenant_id,
+                )
         except Exception:
             logger.debug("browser audit write failed", exc_info=True)
 

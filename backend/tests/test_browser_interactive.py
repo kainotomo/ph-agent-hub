@@ -568,44 +568,150 @@ async def test_screenshot_uploads_the_png_and_returns_a_download_url(
     assert monkeypatch_target  # documented in the assertion above
 
 
-async def test_a_mutating_verb_writes_an_audit_row(live_run, kv, worker):
-    written: list[dict] = []
+# ---------------------------------------------------------------------------
+# Interactive audit rows
+# ---------------------------------------------------------------------------
+# The row is written on its own short-lived session (AsyncSessionLocal), never
+# on the chat turn's session: a failed insert must not leave the turn needing a
+# rollback.  And the target_id must fit audit_logs.target_id CHAR(36) — the
+# composed "{tenant_id}:{session_id}" was 73 characters, which is the MySQL
+# 1406 that broke the turn.
 
-    class FakeDB:
-        pass
+TENANT_UUID = "30da9c8d-0bcb-411e-8fdc-9ca549cf15aa"
+SESSION_UUID = "0dd37299-77f6-4537-b056-f965da3378ae"
+
+
+class _FakeSession:
+    """Async-context-manager stand-in for ``AsyncSessionLocal()``."""
+
+    def __init__(self, events: list):
+        self.events = events
+
+    async def __aenter__(self):
+        self.events.append("enter")
+        return self
+
+    async def __aexit__(self, *exc):
+        self.events.append("exit")
+        return False
+
+
+class _RecordingDB:
+    """A runner session that records (and refuses) any attribute access."""
+
+    def __init__(self):
+        self.touched: list[str] = []
+
+    def __getattr__(self, name):
+        self.touched.append(name)
+        raise RuntimeError("the browser tool must not audit on the runner session")
+
+
+def _patch_audit(monkeypatch, written: list, events: list, *, write=None):
+    """Point the browser audit path at an in-memory audit service."""
+    from src.services import audit_service
+
+    def _sessionmaker():
+        return _FakeSession(events)
+
+    monkeypatch.setattr("src.db.base.AsyncSessionLocal", _sessionmaker)
 
     async def _resolve(db, user_id):
         return SimpleNamespace(id=user_id)
 
-    async def _write(db, **kwargs):
+    async def _default_write(db, **kwargs):
         written.append(kwargs)
         return None
 
+    monkeypatch.setattr(audit_service, "resolve_audit_actor", _resolve)
+    monkeypatch.setattr(audit_service, "write_audit_log", write or _default_write)
+
+
+async def test_a_mutating_verb_writes_an_audit_row(monkeypatch, live_run, kv, worker):
+    written: list[dict] = []
+    events: list[str] = []
+    _patch_audit(monkeypatch, written, events)
+    runner_db = _RecordingDB()
+
+    from src.tools.browser import build_browser_tools
+
+    tools = build_browser_tools(
+        {"mode": "interactive"},
+        tenant_id=TENANT_UUID,
+        db=runner_db,
+        session_id=SESSION_UUID,
+        user_id="user-1",
+    )
+    result = await _by_name(tools)["browser_navigate"](url="https://example.com/")
+
+    assert "error" not in result, result
+    assert written, "expected one audit row for browser_navigate"
+    row = written[0]
+    assert row["action"] == "browser.navigate"
+    assert row["target_type"] == "browser_session"
+    assert row["tenant_id"] == TENANT_UUID
+    # CHAR(36): the chat session id itself, never "tenant:session" (73 chars).
+    assert row["target_id"] == SESSION_UUID
+    assert len(row["target_id"]) <= 36
+    # The tenant and the session stay discoverable — in the payload.
+    assert row["payload"]["tenant_id"] == TENANT_UUID
+    assert row["payload"]["session_id"] == SESSION_UUID
+    assert row["payload"]["url"] == "https://example.com/"
+    # Its own session, opened and closed; the runner's never touched.
+    assert events == ["enter", "exit"]
+    assert runner_db.touched == []
+
+
+def test_audit_target_id_fits_char_36():
+    from src.tools.browser import audit_target_id
+
+    assert audit_target_id(SESSION_UUID) == SESSION_UUID
+    assert audit_target_id("") == ""
+    assert audit_target_id(None) == ""
+    # Defensive: an over-long id is truncated rather than failing the insert.
+    assert len(audit_target_id(f"{TENANT_UUID}:{SESSION_UUID}")) == 36
+
+
+async def test_a_failing_audit_write_does_not_break_the_verb(
+    monkeypatch, live_run, kv, worker
+):
+    events: list[str] = []
+
+    async def _boom(db, **kwargs):
+        raise RuntimeError(
+            '(1406, "Data too long for column \'target_id\' at row 1")'
+        )
+
+    _patch_audit(monkeypatch, [], events, write=_boom)
+
+    navigate = _by_name(_tools(mode="interactive"))["browser_navigate"]
+    result = await navigate(url="https://example.com/")
+
+    assert "error" not in result, result
+    assert result["page_url"] == "https://example.com/"
+    assert events == ["enter", "exit"]
+
+
+async def test_a_missing_actor_skips_the_row_without_failing(
+    monkeypatch, live_run, kv, worker
+):
+    written: list[dict] = []
+    events: list[str] = []
+    _patch_audit(monkeypatch, written, events)
+
     from src.services import audit_service
 
-    original_resolve = audit_service.resolve_audit_actor
-    original_write = audit_service.write_audit_log
-    audit_service.resolve_audit_actor = _resolve
-    audit_service.write_audit_log = _write
-    try:
-        from src.tools.browser import build_browser_tools
+    async def _no_actor(db, user_id):
+        return None
 
-        tools = build_browser_tools(
-            {"mode": "interactive"},
-            tenant_id="tenant-1",
-            db=FakeDB(),
-            session_id="sess-1",
-            user_id="user-1",
-        )
-        await _by_name(tools)["browser_navigate"](url="https://example.com/")
-    finally:
-        audit_service.resolve_audit_actor = original_resolve
-        audit_service.write_audit_log = original_write
+    monkeypatch.setattr(audit_service, "resolve_audit_actor", _no_actor)
 
-    assert written, "expected one audit row for browser_navigate"
-    assert written[0]["action"] == "browser.navigate"
-    assert written[0]["target_id"] == "tenant-1:sess-1"
-    assert written[0]["tenant_id"] == "tenant-1"
+    navigate = _by_name(_tools(mode="interactive"))["browser_navigate"]
+    result = await navigate(url="https://example.com/")
+
+    assert "error" not in result, result
+    assert written == []
+    assert events == ["enter", "exit"]
 
 
 # ---------------------------------------------------------------------------

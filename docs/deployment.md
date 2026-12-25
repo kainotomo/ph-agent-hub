@@ -166,6 +166,46 @@ docker compose -f docker-compose.prod.yml up -d
 | Frontend   | `APP_DOMAIN`       | `app.phagent.example.com`        |
 | phpMyAdmin | `PMA_DOMAIN`       | `pma.phagent.example.com`        |
 
+### Browser worker (Issue #783)
+
+The interactive browser tool runs headless Chromium in its own container.
+`docker-compose.prod.yml` already defines it:
+
+| Item | Value |
+|---|---|
+| Service | `browser-worker` (image `${BROWSER_WORKER_IMAGE:-phalouvas/ph-agent-hub-browser-worker}:${IMAGE_TAG:-latest}`) |
+| Network | `phagent-browser-net` only — a **non-external** network compose creates itself; the worker is deliberately **not** on `phagent-network`, so a page it renders has no route to mariadb / redis / minio |
+| Ports | none published, no Traefik router; the backend reaches it at `http://browser-worker:8100` |
+| Hardening | `read_only: true` + tmpfs on `/tmp` and `/root/.cache`, `mem_limit: 1500m`, `shm_size: 512m` |
+| Image | built by `infrastructure/build.sh` (adds `phalouvas/ph-agent-hub-browser-worker`), Chromium at `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` |
+
+The backend joins `browser-net` purely to reach the worker — it is the only
+service that does. Two settings must be present in the `env` file (both
+services read it):
+
+```bash
+BROWSER_WORKER_URL=http://browser-worker:8100
+BROWSER_WORKER_TOKEN=<openssl rand -hex 32>   # secret, env-only, never from /admin/settings
+```
+
+`BROWSER_WORKER_TOKEN` must be identical in the backend and the worker: the
+worker refuses every request without it (503 `worker_misconfigured`), and the
+hub reports `browser_worker_unavailable`. Leaving `BROWSER_WORKER_URL` empty
+is a supported state too — the interactive verbs are then disabled and the
+three read-only browser verbs keep working.
+
+After deploying, verify:
+
+```bash
+docker compose -f docker-compose.prod.yml ps browser-worker   # healthy
+docker compose -f docker-compose.prod.yml exec browser-worker \
+    curl -fsS http://localhost:8100/healthz                    # {"status":"ok",...}
+```
+
+If `docker-compose.prod.yml` was deployed before Issue #783, the new
+`phagent-browser-net` network is created by compose on the next `up -d`; no
+manual `docker network create` is needed.
+
 ## 4.3 MinIO image source and migration (Issue #699)
 
 ### Pinned image

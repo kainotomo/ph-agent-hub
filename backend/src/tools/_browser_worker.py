@@ -147,15 +147,23 @@ async def _request(
             "the browser worker rejected the shared token "
             "(check BROWSER_WORKER_TOKEN on both services)",
         )
-    if response.status_code == 503 and isinstance(body, dict) and body.get("error"):
-        raise BrowserWorkerError(
-            "browser_worker_unavailable",
-            str(body.get("message") or "the browser worker is misconfigured"),
-        )
+    # Only a misconfigured worker (no shared token) is an "unavailable" case.
+    # Any other structured error — e.g. 503 browser_crashed — keeps its own
+    # code so the model is told to retry browser_navigate instead of hunting
+    # for a network problem.
     if isinstance(body, dict) and body.get("error"):
+        code = str(body["error"])
+        message = str(body.get("message") or code)
+        if code == "worker_misconfigured":
+            raise BrowserWorkerError("browser_worker_unavailable", message)
+        raise BrowserWorkerError(code, message)
+    if response.status_code == 422:
+        # FastAPI's own validation error has no ``error`` key: the hub sent a
+        # body the worker's pydantic model refused.
         raise BrowserWorkerError(
-            str(body["error"]),
-            str(body.get("message") or body["error"]),
+            "invalid_request",
+            "the browser worker rejected the request body (HTTP 422); check "
+            "the verb's arguments.",
         )
     if response.status_code >= 400:
         raise BrowserWorkerError(

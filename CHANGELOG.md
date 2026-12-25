@@ -57,6 +57,23 @@ Interactive browser tool (Issue #783).
 - **No real-Chrome / browser-extension bridge** — that is a deliberate non-goal;
   authenticated content stays with the connected-account tools.
 
+### Fixed
+
+- **The browser worker survives a Chromium crash (Issue #783).**  Verified on a
+  live dev stack: the worker image installed Chromium but no `fontconfig` and no
+  fonts, so the renderer died the moment it first laid out a page and
+  `POST /sessions` answered an unhandled HTTP 500 (`TargetClosedError:
+  Browser.new_context: Target page, context or browser has been closed`) — for
+  the rest of the process's life, because the dead `self._browser` was cached.
+  The image now installs `fontconfig`, `fonts-liberation` and
+  `fonts-dejavu-core` and puts Chromium at `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`
+  (outside the production container's read-only tmpfs).  Independently, the
+  worker now checks `browser.is_connected()`: a dead browser is dropped together
+  with its sessions and relaunched on the next call, a crash mid-verb becomes a
+  structured 503 `browser_crashed` (the hub keeps that code instead of
+  flattening it into `browser_worker_unavailable`), and a rejected request body
+  (HTTP 422) is reported as `invalid_request`.
+
 ## [4.9.0] — 2026-12-24
 
 Image input for vision-capable models (Issue #791).

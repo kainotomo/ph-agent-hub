@@ -119,6 +119,7 @@ If a deployment still finds it expensive, lower `max_actions_per_run` to 12.
 | `domain_not_allowed` | host not in `allowed_domains` |
 | `stale_ref` | ref unknown or expired — snapshot again |
 | `navigation_timeout` | page did not finish loading in `timeout` ms |
+| `browser_crashed` | the worker's Chromium died mid-action (OOM kill, crashed renderer); the session and its refs are gone — call `browser_navigate` to start a new one |
 | `downloads_not_supported` | the page tried to download a file |
 
 ## Data flow
@@ -149,6 +150,13 @@ Environment (`settings_registry.py` → `/admin/settings`, `docs/configuration.m
 | `BROWSER_MAX_SESSIONS_PER_TENANT` | `3` | |
 | `BROWSER_MAX_ACTIONS_PER_RUN` | `30` | |
 | `BROWSER_SNAPSHOT_MAX_CHARS` | `8000` | |
+
+The worker image must carry `fontconfig`, `fonts-liberation` and
+`fonts-dejavu-core`: without a font at all, Chromium's renderer dies the first
+time it lays out a page and `POST /sessions` answered an unhandled HTTP 500
+(`TargetClosedError`).  Chromium is installed under
+`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` so the production compose's
+`read_only: true` + tmpfs on `/root/.cache` cannot hide it.
 
 Both compose files define the `browser-worker` service and the `browser-net`
 network. `infrastructure/build.sh` also builds and pushes

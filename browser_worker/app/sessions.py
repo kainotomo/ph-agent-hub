@@ -103,6 +103,14 @@ def _is_timeout(exc: BaseException) -> bool:
     return "timeout" in type(exc).__name__.lower()
 
 
+def _is_target_closed(exc: BaseException) -> bool:
+    """True when Playwright reports that the browser/context/page is gone."""
+    name = type(exc).__name__.lower()
+    if "targetclosed" in name or "browserclosed" in name:
+        return True
+    return "has been closed" in str(exc).lower()
+
+
 class BrowserSession:
     """One live Chromium context and the state the verbs need."""
 
@@ -154,11 +162,65 @@ class SessionManager:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def browser_alive(self) -> bool:
+        """True when the Chromium process this manager launched is still up."""
+        browser = self._browser
+        if browser is None:
+            return False
+        try:
+            return bool(browser.is_connected())
+        except Exception:
+            return False
+
+    async def discard_browser(self) -> None:
+        """Forget a dead browser and every session that lived in it.
+
+        A crashed Chromium takes all of its contexts with it, so the session
+        map is cleared as well: the next verb answers ``session_not_found``
+        (the hub maps that to ``session_lost``) instead of failing with a
+        Playwright traceback.
+        """
+        browser, self._browser = self._browser, None
+        playwright, self._playwright = self._playwright, None
+        if self._sessions:
+            self._sessions.clear()
+            logger.info("dropped every browser session after a browser crash")
+        if browser is not None:
+            try:
+                await browser.close()
+            except Exception:
+                logger.debug("closing a dead browser failed", exc_info=True)
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except Exception:
+                logger.debug("stopping a dead playwright failed", exc_info=True)
+
+    async def _crash_error(self, exc: BaseException) -> WorkerError:
+        """Drop a dead browser and build the structured error for it.
+
+        Returned (not raised) so a verb can ``raise await self._crash_error``.
+        """
+        logger.warning("browser worker %s: chromium died (%s)", self.instance_id, exc)
+        await self.discard_browser()
+        return WorkerError(
+            "browser_crashed",
+            "the browser process died, so the page and its refs are gone; "
+            "call browser_navigate to start a new session.",
+            503,
+        )
+
     async def ensure_browser(self) -> Any:
-        """Launch Chromium on first use and reuse it for every session."""
+        """Launch Chromium on first use and reuse it while it stays alive."""
         async with self._browser_lock:
-            if self._browser is not None:
+            if self._browser is not None and self.browser_alive():
                 return self._browser
+            if self._browser is not None:
+                logger.warning(
+                    "browser worker %s: chromium is gone, relaunching",
+                    self.instance_id,
+                )
+                await self.discard_browser()
             from playwright.async_api import async_playwright
 
             self._playwright = await async_playwright().start()
@@ -235,12 +297,30 @@ class SessionManager:
                 429,
             )
         browser = await self.ensure_browser()
-        context = await browser.new_context(
-            viewport={"width": DEFAULT_VIEWPORT_WIDTH, "height": DEFAULT_VIEWPORT_HEIGHT},
-            user_agent=DEFAULT_USER_AGENT,
-            accept_downloads=False,
-            ignore_https_errors=False,
-        )
+        try:
+            context = await browser.new_context(
+                viewport={
+                    "width": DEFAULT_VIEWPORT_WIDTH,
+                    "height": DEFAULT_VIEWPORT_HEIGHT,
+                },
+                user_agent=DEFAULT_USER_AGENT,
+                accept_downloads=False,
+                ignore_https_errors=False,
+            )
+        except Exception as exc:
+            if _is_target_closed(exc):
+                # Chromium died between the health check and new_context (a
+                # missing font, an OOM kill, a crashed renderer).  Drop the
+                # dead process so the next call relaunches, and report a
+                # structured error instead of an unhandled 500.
+                await self.discard_browser()
+                raise WorkerError(
+                    "browser_crashed",
+                    "the browser process died while opening a page; nothing "
+                    "was created — retry browser_navigate",
+                    503,
+                ) from exc
+            raise
         sid = uuid.uuid4().hex
         page = await context.new_page()
         sess = BrowserSession(sid, context, page, self.ttl_seconds)
@@ -281,6 +361,12 @@ class SessionManager:
 
     def get(self, session_id: str) -> BrowserSession:
         sess = self._sessions.get(session_id)
+        if sess is not None and not self.browser_alive():
+            # Chromium died under this session (crash, OOM kill).  Its
+            # contexts are gone too, so report the same 404 the reaper would
+            # give instead of a Playwright traceback on every later verb.
+            self._sessions.clear()
+            sess = None
         if sess is None:
             raise WorkerError(
                 "session_not_found",
@@ -388,6 +474,8 @@ class SessionManager:
         try:
             await sess.page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
         except Exception as exc:
+            if _is_target_closed(exc):
+                raise await self._crash_error(exc) from exc
             if _is_timeout(exc):
                 raise WorkerError(
                     "navigation_timeout",

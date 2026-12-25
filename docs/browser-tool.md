@@ -156,11 +156,19 @@ Environment (`settings_registry.py` → `/admin/settings`, `docs/configuration.m
 | Variable | Default | Notes |
 |---|---|---|
 | `BROWSER_WORKER_URL` | *(empty)* | e.g. `http://browser-worker:8100`. Empty disables interactive mode |
-| `BROWSER_WORKER_TOKEN` | *(empty)* | shared bearer secret; must match on both services |
-| `BROWSER_SESSION_TTL_SECONDS` | `300` | |
-| `BROWSER_MAX_SESSIONS_PER_TENANT` | `3` | |
-| `BROWSER_MAX_ACTIONS_PER_RUN` | `30` | |
-| `BROWSER_SNAPSHOT_MAX_CHARS` | `8000` | |
+| `BROWSER_WORKER_TOKEN` | *(empty)* | shared bearer secret; **environment only** (never settable from `/admin/settings`); must be identical on the backend and the worker |
+| `BROWSER_SESSION_TTL_SECONDS` | `300` | also passed to the worker as `SESSION_TTL_SECONDS` |
+| `BROWSER_MAX_SESSIONS_PER_TENANT` | `3` | enforced by the hub |
+| `BROWSER_MAX_ACTIONS_PER_RUN` | `30` | enforced by the hub (Redis counter) |
+| `BROWSER_SNAPSHOT_MAX_CHARS` | `8000` | also passed to the worker as `SNAPSHOT_MAX_CHARS` |
+
+The hub-side limits (`BROWSER_MAX_SESSIONS_PER_TENANT`,
+`BROWSER_MAX_ACTIONS_PER_RUN`) can be changed live from `/admin/settings`.  The
+worker's own `SESSION_TTL_SECONDS` / `SNAPSHOT_MAX_CHARS` come from the compose
+`environment` block interpolating the two `BROWSER_*` names, so they follow the
+**env file** only — a value saved in `/admin/settings` lives in the database and
+cannot reach the worker container.  Set them in `env` (or leave the defaults)
+when you need the worker side changed.
 
 The worker image must carry `fontconfig`, `fonts-liberation` and
 `fonts-dejavu-core`: without a font at all, Chromium's renderer dies the first
@@ -176,10 +184,13 @@ network. `infrastructure/build.sh` also builds and pushes
 ## Smoke test
 
 ```bash
-cd infrastructure && docker compose up --build -d
-# in /admin/settings: BROWSER_WORKER_URL=http://browser-worker:8100,
-#                     BROWSER_WORKER_TOKEN=<same value as the worker env>
-# in /admin/tools: edit "Browser" → Mode = Interactive, save
+# 1. token + URL go in the ENV FILE (the token is env-only, never from the UI)
+cd infrastructure
+printf '\nBROWSER_WORKER_URL=http://browser-worker:8100\nBROWSER_WORKER_TOKEN=%s\n' \
+    "$(openssl rand -hex 32)" >> env
+# dev:  docker compose up --build -d
+# prod: docker compose -f docker-compose.prod.yml up -d
+# 2. in /admin/tools: edit "Browser" → Mode = Interactive, save
 ```
 
 Then in a saved chat session: *"Open example.com, list the links, then take a

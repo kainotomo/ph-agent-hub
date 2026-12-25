@@ -84,6 +84,18 @@ Interactive browser tool (Issue #783).
   exception during flush"*.  The row now goes through its own short-lived
   session (like the workspace audit writer) and `target_id` is the 36-character
   chat session id, with the tenant and session id carried in the payload.
+- **The production stack carries the browser worker (Issue #783).**
+  `infrastructure/docker-compose.prod.yml` ships the `browser-worker` service
+  (image `${BROWSER_WORKER_IMAGE:-phalouvas/ph-agent-hub-browser-worker}`,
+  attached only to a compose-created `phagent-browser-net`, no published port,
+  `read_only` + tmpfs, `shm_size: 512m`), and the backend joins that network to
+  reach it.  The worker's `SESSION_TTL_SECONDS` / `SNAPSHOT_MAX_CHARS` now
+  interpolate `BROWSER_SESSION_TTL_SECONDS` / `BROWSER_SNAPSHOT_MAX_CHARS`, so
+  one env value drives both services; `MAX_SESSIONS` stays the worker's own
+  per-instance cap.  `docs/deployment.md` §4.2 documents the two required env
+  keys (`BROWSER_WORKER_URL`, `BROWSER_WORKER_TOKEN`) and the post-deploy
+  health check, and `infrastructure/env.example` lists `BROWSER_WORKER_IMAGE`.
+  `infrastructure/build.sh` keeps its executable bit.
 
 ## [4.9.0] — 2026-12-24
 

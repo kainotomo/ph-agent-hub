@@ -1,0 +1,12 @@
+[project]
+name = "ph-browser-worker"
+version = "1.0.0"
+description = "PH Agent Hub browser worker (Issue #783)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-q"
+asyncio_default_fixture_loop_scope = "function"

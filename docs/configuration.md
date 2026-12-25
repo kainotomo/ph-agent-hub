@@ -6,7 +6,7 @@
 
 Every environment-backed setting of PH Agent Hub is listed here.  The page is generated from `backend/src/core/settings_registry.py`, the same source that renders the **Settings → Environment** screen in `/admin/settings` and the comments in `infrastructure/env.example`, so the three can never drift apart (Issue #765).
 
-**157 settings** — 113 editable in the admin UI (16 of them need a restart) and 44 environment-only.
+**163 settings** — 118 editable in the admin UI (16 of them need a restart) and 45 environment-only.
 
 ## How a value is resolved
 
@@ -32,6 +32,7 @@ Restart-only rows (`⟳`) are captured when the backend process starts — rate 
 - [Background loops & scheduler](#background-loops--scheduler)
 - [Rate limits](#rate-limits)
 - [File uploads](#file-uploads)
+- [Interactive browser](#interactive-browser)
 - [Remote workspaces](#remote-workspaces)
 - [Workspace terminal](#workspace-terminal)
 - [A2A protocol](#a2a-protocol)
@@ -191,6 +192,26 @@ Size limit and MIME allowlist enforced by the upload service.
 | `UPLOAD_ALLOWED_TYPES` | Allowed MIME types | `text/plain,text/csv,text/markdown,application...` | comma-separated list | Comma-separated allowlist of MIME types accepted on upload. |
 | `VISION_MAX_IMAGES_PER_TURN` | Max images per turn | `8` | integer | How many image attachments one turn may send to a vision-capable model.  Attaching more is refused before the model is called. |
 | `VISION_REPLAY_IMAGE_TURNS` | Image context turns | `1` | integer | How many earlier image-bearing turns are re-attached with their images so a follow-up question can still refer to them.  0 re-attaches nothing and sends only the current turn's images.  Each re-attached image costs at most 1024 input tokens. |
+
+## Interactive browser
+
+Endpoint, session lifetime and action budget of the interactive browser worker (Issue #783).  An empty worker URL disables the interactive verbs and leaves the read-only browser tools working.
+
+### Editable in `/admin/settings`
+
+| Variable | Label | Default | Type | Description |
+|---|---|---|---|---|
+| `BROWSER_WORKER_URL` | Browser worker URL | *(empty)* | text | Base URL of the browser worker service (for example http://browser-worker:8100).  Empty disables the interactive browser verbs; the read-only browser tools keep working. |
+| `BROWSER_SESSION_TTL_SECONDS` | Browser session TTL | `300` | integer | How long a browser session survives without an action before the worker closes its Chromium context. |
+| `BROWSER_MAX_SESSIONS_PER_TENANT` | Max browser sessions per tenant | `3` | integer | Maximum live interactive browser sessions one tenant may hold at once. |
+| `BROWSER_MAX_ACTIONS_PER_RUN` | Max browser actions per run | `30` | integer | Maximum interactive browser actions one agent run may perform before further actions are refused. |
+| `BROWSER_SNAPSHOT_MAX_CHARS` | Snapshot character cap | `8000` | integer | Character cap on a returned DOM snapshot.  Snapshots are the biggest token sink of a browser loop, so keep it small. |
+
+### Environment only
+
+| Variable | Label | Default | Type | Why it is not editable |
+|---|---|---|---|---|
+| `BROWSER_WORKER_TOKEN` 🔒 | Browser worker token | *(empty)* | text | Secret — must stay in the environment; it is never stored in the database nor returned by the settings API. |
 
 ## Remote workspaces
 

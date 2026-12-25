@@ -4098,7 +4098,14 @@ async def _build_tool_callables(
     elif tool.type == "browser":
         from ..tools.browser import build_browser_tools
         return build_browser_tools(
-            tool.config or {}, tenant_id=tenant_id
+            tool.config or {},
+            tenant_id=tenant_id,
+            # Issue #783 — the interactive verbs need the chat session (to key
+            # the browser session), the acting user (audit) and the DB session.
+            db=db,
+            session_id=session_id,
+            user_id=user_id,
+            is_temporary=is_temporary,
         )
     elif tool.type == "pdf_extractor":
         from ..tools.pdf_extractor import build_pdf_extractor_tools

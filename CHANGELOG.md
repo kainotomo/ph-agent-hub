@@ -9,6 +9,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.10.0] — 2026-12-25
+
+Interactive browser tool (Issue #783).
+
+### Added
+
+- **The browser tool can now interact with a page, not just read it (Issue #783).**
+  `config.mode = "interactive"` adds 13 session-scoped verbs to the existing
+  `browser` tool type — `browser_navigate`, `browser_snapshot`, `browser_click`,
+  `browser_type`, `browser_select`, `browser_press`, `browser_scroll`,
+  `browser_wait_for`, `browser_back`, `browser_screenshot`, `browser_tabs_list`,
+  `browser_tab_select`, `browser_close`.  `browser_snapshot` hands the model
+  stable element refs (`e1…eN`) instead of asking it to invent CSS selectors, and
+  the page state survives across the turns of one chat session (idle TTL, default
+  300 s).  The default mode, `read_only`, is byte-for-byte the previous tool: the
+  three original verbs, unchanged, first in the returned list.
+- **New `browser_worker/` service** — FastAPI + Playwright, owning the stateful
+  headless-Chromium contexts.  It is attached only to its own `browser-net`
+  Docker network (no route to mariadb, redis or minio) and protected by a shared
+  bearer token.  Added to both compose files and to `infrastructure/build.sh`
+  (`phalouvas/ph-agent-hub-browser-worker`).
+- **New settings** — `BROWSER_WORKER_URL`, `BROWSER_WORKER_TOKEN` (secret),
+  `BROWSER_SESSION_TTL_SECONDS`, `BROWSER_MAX_SESSIONS_PER_TENANT`,
+  `BROWSER_MAX_ACTIONS_PER_RUN`, `BROWSER_SNAPSHOT_MAX_CHARS`, all registered in
+  the settings registry (so they appear in `/admin/settings`,
+  `docs/configuration.md` and `infrastructure/env.example`).
+- **Structured browser config in the admin tool form** — mode, allowed domains,
+  action budget, session TTL and snapshot cap, plus `docs/browser-tool.md`
+  describing the verbs, the config and the security model.
+
+### Security
+
+- **The URL guard now resolves DNS and checks every address (Issue #783).**
+  `backend/src/tools/_url_safety.py` replaces the old string-prefix host check:
+  it rejects any resolved address that is private, loopback, link-local,
+  reserved, multicast, unspecified or non-global — which closes DNS rebinding and
+  `nip.io`-style names, and covers IPv6-mapped IPv4.  The browser worker mirrors
+  the rule in its `context.route` handler, so redirects, subresources and
+  `fetch()` from page JS are blocked too, not only the first URL.
+- **The interactive verbs only run in a live chat turn.**  Every one of them
+  refuses with `interactive_unavailable` in a temporary session, a delegated
+  child, an unattended run (autopilot, scheduled task, embed widget, demo) or a
+  read-only / plan run — the same condition the workspace approval gate uses.
+  Each run also has an action budget (`max_actions_per_run`, default 30), and
+  mutating verbs write an audit row.
+- **No real-Chrome / browser-extension bridge** — that is a deliberate non-goal;
+  authenticated content stays with the connected-account tools.
+
+### Fixed
+
+- **The browser worker survives a Chromium crash (Issue #783).**  Verified on a
+  live dev stack: the worker image installed Chromium but no `fontconfig` and no
+  fonts, so the renderer died the moment it first laid out a page and
+  `POST /sessions` answered an unhandled HTTP 500 (`TargetClosedError:
+  Browser.new_context: Target page, context or browser has been closed`) — for
+  the rest of the process's life, because the dead `self._browser` was cached.
+  The image now installs `fontconfig`, `fonts-liberation` and
+  `fonts-dejavu-core` and puts Chromium at `PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`
+  (outside the production container's read-only tmpfs).  Independently, the
+  worker now checks `browser.is_connected()`: a dead browser is dropped together
+  with its sessions and relaunched on the next call, a crash mid-verb becomes a
+  structured 503 `browser_crashed` (the hub keeps that code instead of
+  flattening it into `browser_worker_unavailable`), and a rejected request body
+  (HTTP 422) is reported as `invalid_request`.
+- **An interactive browser action no longer breaks the chat turn's
+  transaction (Issue #783).**  The audit row was written on the turn's own DB
+  session with `target_id = "{tenant_id}:{session_id}"` — 73 characters against
+  an `audit_logs.target_id CHAR(36)` column.  MySQL rejected the insert with
+  `DataError (1406, "Data too long for column 'target_id'")`, and because
+  `write_audit_log()` commits the session it is handed, the failed flush left
+  the whole turn needing `Session.rollback()`: every `browser_navigate` died
+  with *"This Session's transaction has been rolled back due to a previous
+  exception during flush"*.  The row now goes through its own short-lived
+  session (like the workspace audit writer) and `target_id` is the 36-character
+  chat session id, with the tenant and session id carried in the payload.
+
 ## [4.9.0] — 2026-12-24
 
 Image input for vision-capable models (Issue #791).

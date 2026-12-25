@@ -86,6 +86,35 @@ services:
       traefik.http.routers.phagent-files-https.tls.certresolver: le
       traefik.http.services.phagent-files.loadbalancer.server.port: "9000"
 
+  # ── Browser worker (Issue #783) ──────────────────────────────────────────
+  # Stateful headless-Chromium contexts for the interactive browser tool.
+  # No published port, no Traefik router: only the backend reaches it, over
+  # browser-net.  It is NOT on phagent-network, so a page running in it has no
+  # route to mariadb, redis or minio.
+  browser-worker:
+    image: ${BROWSER_WORKER_IMAGE:-phalouvas/ph-agent-hub-browser-worker}:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    env_file: ./env
+    environment:
+      SESSION_TTL_SECONDS: "300"
+      SNAPSHOT_MAX_CHARS: "8000"
+      MAX_SESSIONS: "8"
+    # Chromium needs more than the 64 MB default /dev/shm.
+    shm_size: "512m"
+    # Nothing in the worker writes outside Chromium's scratch dirs.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /root/.cache
+    mem_limit: 1500m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8100/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - browser-net
+
   # ── Backend ──────────────────────────────────────────────────────────────
   backend:
     image: ${BACKEND_IMAGE:-phalouvas/ph-agent-hub-backend}:${IMAGE_TAG:-latest}
@@ -103,6 +132,8 @@ services:
     networks:
       - phagent-network
       - traefik-public
+      # Issue #783 — reaches the browser worker at BROWSER_WORKER_URL.
+      - browser-net
     labels:
       traefik.enable: "true"
       traefik.docker.network: traefik-public
@@ -189,3 +220,8 @@ networks:
   traefik-public:
     name: traefik-public
     external: true
+  # Issue #783 — created by compose (not external), so a fresh deployment needs
+  # no manual `docker network create`.
+  browser-net:
+    name: phagent-browser-net
+    driver: bridge

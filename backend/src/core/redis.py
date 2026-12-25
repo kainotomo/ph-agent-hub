@@ -604,3 +604,69 @@ async def clear_live_usage(session_id: str) -> None:
     """Remove the in-flight usage payload for *session_id*."""
     r = await get_redis()
     await r.delete(f"{LIVE_USAGE_PREFIX}{session_id}")
+
+
+# ---------------------------------------------------------------------------
+# Interactive browser state (Issue #783)
+# ---------------------------------------------------------------------------
+# The browser worker owns the Chromium contexts; Redis owns the mapping from
+# a chat session to its worker session plus the per-run action counter.  The
+# keys are documented in docs/browser-tool.md.
+BROWSER_SESSION_PREFIX = "browser:sess:"
+BROWSER_ACTIONS_PREFIX = "browser:actions:"
+
+
+def browser_session_key(tenant_id: str, session_id: str) -> str:
+    """Redis key of the browser session bound to a chat session."""
+    return f"{BROWSER_SESSION_PREFIX}{tenant_id}:{session_id}"
+
+
+def browser_actions_key(run_id: str) -> str:
+    """Redis key of the per-run interactive-browser action counter."""
+    return f"{BROWSER_ACTIONS_PREFIX}{run_id}"
+
+
+async def kv_set_json(key: str, value: dict, ttl: int) -> None:
+    """Store *value* as JSON at *key* with a TTL in seconds."""
+    import json
+
+    r = await get_redis()
+    await r.setex(key, max(1, int(ttl)), json.dumps(value))
+
+
+async def kv_get_json(key: str) -> dict | None:
+    """Return the JSON object at *key*, or ``None``."""
+    import json
+
+    r = await get_redis()
+    raw = await r.get(key)
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+async def kv_delete(key: str) -> None:
+    """Delete *key* (no-op when absent)."""
+    r = await get_redis()
+    await r.delete(key)
+
+
+async def kv_scan_count(prefix: str) -> int:
+    """Count the keys that start with *prefix* (never loads them)."""
+    r = await get_redis()
+    total = 0
+    async for _ in r.scan_iter(match=f"{prefix}*", count=200):
+        total += 1
+    return total
+
+
+async def kv_incr(key: str, ttl: int) -> int:
+    """Increment *key* and (re)set its TTL; return the new counter value."""
+    r = await get_redis()
+    value = int(await r.incr(key))
+    await r.expire(key, max(1, int(ttl)))
+    return value

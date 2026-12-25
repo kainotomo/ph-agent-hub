@@ -44,6 +44,52 @@ const DEFAULT_CODE_TEMPLATE = `async def execute(**kwargs) -> dict:
     return {"result": "Hello from custom tool!", "input": kwargs}
 `;
 
+// Issue #783 — the browser tool's structured config fields.  `mode` selects
+// the read-only verb set (the default) or the interactive, session-scoped one.
+function browserConfigFields(config?: Record<string, unknown>) {
+  const cfg = (config || {}) as Record<string, unknown>;
+  return {
+    browser_mode: (cfg.mode as string) || "read_only",
+    browser_allowed_domains: Array.isArray(cfg.allowed_domains)
+      ? (cfg.allowed_domains as string[]).join(", ")
+      : "",
+    browser_max_actions_per_run: cfg.max_actions_per_run ?? 30,
+    browser_session_ttl: cfg.session_ttl ?? 300,
+    browser_snapshot_max_chars: cfg.snapshot_max_chars ?? 8000,
+  };
+}
+
+function browserConfigFromForm(data: Record<string, unknown>) {
+  const domains =
+    typeof data.browser_allowed_domains === "string"
+      ? (data.browser_allowed_domains as string)
+          .split(",")
+          .map((d) => d.trim())
+          .filter(Boolean)
+      : Array.isArray(data.browser_allowed_domains)
+        ? (data.browser_allowed_domains as string[])
+        : [];
+  const toInt = (value: unknown, fallback: number) => {
+    const parsed = parseInt(String(value ?? ""), 10);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
+  const config: Record<string, unknown> = {
+    mode: (data.browser_mode as string) || "read_only",
+  };
+  if (domains.length) {
+    config.allowed_domains = domains;
+  }
+  config.max_actions_per_run = toInt(data.browser_max_actions_per_run, 30);
+  config.session_ttl = toInt(data.browser_session_ttl, 300);
+  config.snapshot_max_chars = toInt(data.browser_snapshot_max_chars, 8000);
+  delete data.browser_mode;
+  delete data.browser_allowed_domains;
+  delete data.browser_max_actions_per_run;
+  delete data.browser_session_ttl;
+  delete data.browser_snapshot_max_chars;
+  return config;
+}
+
 export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) {
   const [form] = Form.useForm();
   const queryClient = useQueryClient();
@@ -102,6 +148,10 @@ export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) 
         if (duplicateFrom.type === "document_generation" && duplicateFrom.config) {
           fields.doc_company_logo_url = duplicateFrom.config.company_logo_url || "";
         }
+        // Issue #783 — the browser tool's structured config fields.
+        if (duplicateFrom.type === "browser") {
+          Object.assign(fields, browserConfigFields(duplicateFrom.config));
+        }
         if (duplicateFrom.type === "custom") {
           fields.code = duplicateFrom.code || "";
         }
@@ -154,6 +204,10 @@ export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) 
         if (tool.type === "document_generation" && tool.config) {
           fields.doc_company_logo_url = tool.config.company_logo_url || "";
         }
+        // Issue #783 — populate the browser tool's structured fields.
+        if (tool.type === "browser") {
+          Object.assign(fields, browserConfigFields(tool.config));
+        }
         // Populate config_json and code for custom type
         if (tool.type === "custom") {
           fields.code = tool.code || "";
@@ -203,6 +257,9 @@ export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) 
           company_logo_url: data.doc_company_logo_url || "",
         };
         delete data.doc_company_logo_url;
+      } else if (data.type === "browser") {
+        // Issue #783 — the browser tool's config (mode + caps).
+        data.config = browserConfigFromForm(data);
       } else if (data.type === "a2a") {
         data.config = {
           a2a_server_id: data.a2a_server_id || "",
@@ -277,6 +334,9 @@ export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) 
           company_logo_url: data.doc_company_logo_url || "",
         };
         delete data.doc_company_logo_url;
+      } else if (data.type === "browser") {
+        // Issue #783 — the browser tool's config (mode + caps).
+        data.config = browserConfigFromForm(data);
       } else if (data.type === "a2a") {
         data.config = {
           a2a_server_id: data.a2a_server_id || "",
@@ -418,6 +478,10 @@ export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) 
               if (!isEdit && !duplicateFrom && value === "subagent") {
                 form.setFieldValue("is_public", true);
               }
+              // Issue #783 — a new browser tool starts in read_only mode.
+              if (!isEdit && !duplicateFrom && value === "browser") {
+                form.setFieldsValue(browserConfigFields());
+              }
             }}
           />
         </Form.Item>
@@ -524,6 +588,52 @@ export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) 
           </>
         )}
 
+        {/* Browser-specific structured fields (Issue #783) */}
+        {toolType === "browser" && (
+          <>
+            <Form.Item
+              name="browser_mode"
+              label="Mode"
+              extra="read_only exposes the three original verbs (screenshot, extract text, extract table). interactive adds the session-scoped verbs (navigate, snapshot, click, type, …) and requires the browser worker."
+            >
+              <Select
+                options={[
+                  { label: "Read only (default)", value: "read_only" },
+                  { label: "Interactive", value: "interactive" },
+                ]}
+              />
+            </Form.Item>
+            <Form.Item
+              name="browser_allowed_domains"
+              label="Allowed domains"
+              extra="Comma-separated host suffixes the interactive verbs may navigate to (e.g. example.com, docs.example.com). Empty allows any public host; internal/private addresses are always blocked."
+            >
+              <Input placeholder="example.com, docs.example.com" />
+            </Form.Item>
+            <Form.Item
+              name="browser_max_actions_per_run"
+              label="Max actions per run"
+              extra="Interactive browser actions one run may spend before the agent is told to stop (default 30)."
+            >
+              <Input type="number" placeholder="30" />
+            </Form.Item>
+            <Form.Item
+              name="browser_session_ttl"
+              label="Session idle TTL (seconds)"
+              extra="How long an idle interactive browser session is kept before it is closed (default 300)."
+            >
+              <Input type="number" placeholder="300" />
+            </Form.Item>
+            <Form.Item
+              name="browser_snapshot_max_chars"
+              label="Snapshot max characters"
+              extra="Cap on the text one page snapshot may return (default 8000)."
+            >
+              <Input type="number" placeholder="8000" />
+            </Form.Item>
+          </>
+        )}
+
         {/* Document Generation-specific structured fields */}
         {toolType === "document_generation" && (
           <>
@@ -538,7 +648,7 @@ export function ToolForm({ open, tool, duplicateFrom, onClose }: ToolFormProps) 
         )}
 
         {/* Generic config JSON for tools without structured fields */}
-        {!["erpnext", "sql_query", "document_generation", "custom", "a2a"].includes(toolType) && (
+        {!["erpnext", "sql_query", "document_generation", "custom", "a2a", "browser"].includes(toolType) && (
           <Form.Item
             name="config_json"
             label="Configuration (JSON)"

@@ -25,6 +25,8 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 REGISTRY="phalouvas"           # Docker Hub user or full registry URL
 BACKEND_IMAGE="${REGISTRY}/ph-agent-hub-backend"
 FRONTEND_IMAGE="${REGISTRY}/ph-agent-hub-frontend"
+# Issue #783 — the browser worker image (interactive browser tool).
+BROWSER_WORKER_IMAGE="${REGISTRY}/ph-agent-hub-browser-worker"
 
 # ── Auto-detect version from package.json ──────────────────────────────────
 APP_VERSION="$(grep '"version"' "${PROJECT_DIR}/frontend/package.json" | head -1 | sed 's/.*"version": *"\(.*\)".*/\1/')"
@@ -158,6 +160,17 @@ docker build ${NO_CACHE} \
   -f "${PROJECT_DIR}/frontend/Dockerfile.prod" \
   "${PROJECT_DIR}/frontend"
 
+# ── Build browser worker (Issue #783) ───────────────────────────────
+echo ""
+echo "========================================"
+echo " Building browser worker: ${BROWSER_WORKER_IMAGE}:${TAG}"
+echo "========================================"
+docker build ${NO_CACHE} \
+  -t "${BROWSER_WORKER_IMAGE}:${TAG}" \
+  -t "${BROWSER_WORKER_IMAGE}:latest" \
+  -f "${PROJECT_DIR}/browser_worker/Dockerfile" \
+  "${PROJECT_DIR}/browser_worker"
+
 # ── Push ───────────────────────────────────────────────────────────────────
 if $PUSH; then
   echo ""
@@ -166,9 +179,11 @@ if $PUSH; then
   echo "========================================"
   docker push "${BACKEND_IMAGE}:${TAG}"
   docker push "${FRONTEND_IMAGE}:${TAG}"
+  docker push "${BROWSER_WORKER_IMAGE}:${TAG}"
   if [ "${TAG}" != "latest" ]; then
     docker push "${BACKEND_IMAGE}:latest"
     docker push "${FRONTEND_IMAGE}:latest"
+    docker push "${BROWSER_WORKER_IMAGE}:latest"
     echo ""
     echo "Done — pushed tags '${TAG}' and 'latest' (app version: ${APP_VERSION})."
   else

@@ -620,6 +620,29 @@ class Settings(BaseSettings):
     A2A_DEFAULT_CIRCUIT_BREAKER_COOLDOWN_SECONDS: int = 300
     """Default cooldown before probe attempt."""
 
+    # --- Interactive browser (Issue #783) ---
+    BROWSER_WORKER_URL: str = ""
+    """Base URL of the browser worker service, e.g.
+    ``http://browser-worker:8100``.  Empty disables the interactive browser
+    verbs; the read-only browser tools keep working."""
+
+    BROWSER_WORKER_TOKEN: str = ""
+    """Shared bearer token the hub presents to the browser worker.  Must match
+    the worker's ``BROWSER_WORKER_TOKEN``."""
+
+    BROWSER_SESSION_TTL_SECONDS: int = 300
+    """How long a browser session survives without an action before the worker
+    closes its Chromium context."""
+
+    BROWSER_MAX_SESSIONS_PER_TENANT: int = 3
+    """Maximum live interactive browser sessions one tenant may hold at once."""
+
+    BROWSER_MAX_ACTIONS_PER_RUN: int = 30
+    """Maximum interactive browser actions one agent run may perform."""
+
+    BROWSER_SNAPSHOT_MAX_CHARS: int = 8000
+    """Character cap on a returned DOM snapshot."""
+
     model_config = {"env_file": ".env", "extra": "ignore"}
 
     def __init__(self, **kwargs):

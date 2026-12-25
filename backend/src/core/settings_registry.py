@@ -152,6 +152,13 @@ CATEGORIES: tuple[CategorySpec, ...] = (
         "Size limit and MIME allowlist enforced by the upload service.",
     ),
     CategorySpec(
+        "browser",
+        "Interactive browser",
+        "Endpoint, session lifetime and action budget of the interactive "
+        "browser worker (Issue #783).  An empty worker URL disables the "
+        "interactive verbs and leaves the read-only browser tools working.",
+    ),
+    CategorySpec(
         "workspace",
         "Remote workspaces",
         "SSH/SFTP timeouts, file API page sizes, helper install/update "
@@ -1054,6 +1061,77 @@ _SPECS: list[SettingSpec] = [
         minimum=0,
         maximum=5,
         unit="turns",
+    ),
+    # =====================================================================
+    # Interactive browser (Issue #783)
+    # =====================================================================
+    ui(
+        "BROWSER_WORKER_URL",
+        "browser",
+        "Browser worker URL",
+        "Base URL of the browser worker service (for example "
+        "http://browser-worker:8100).  Empty disables the interactive browser "
+        "verbs; the read-only browser tools keep working.",
+        TYPE_STR,
+        "",
+    ),
+    env_only(
+        "BROWSER_WORKER_TOKEN",
+        "browser",
+        "Browser worker token",
+        "Shared bearer token the hub presents to the browser worker.  Must "
+        "match the worker's own BROWSER_WORKER_TOKEN.",
+        TYPE_STR,
+        "",
+        reason=_SECRET_REASON,
+        sensitive=True,
+    ),
+    ui(
+        "BROWSER_SESSION_TTL_SECONDS",
+        "browser",
+        "Browser session TTL",
+        "How long a browser session survives without an action before the "
+        "worker closes its Chromium context.",
+        TYPE_INT,
+        300,
+        minimum=30,
+        unit="seconds",
+    ),
+    ui(
+        "BROWSER_MAX_SESSIONS_PER_TENANT",
+        "browser",
+        "Max browser sessions per tenant",
+        "Maximum live interactive browser sessions one tenant may hold at "
+        "once.",
+        TYPE_INT,
+        3,
+        minimum=1,
+        maximum=100,
+        unit="sessions",
+    ),
+    ui(
+        "BROWSER_MAX_ACTIONS_PER_RUN",
+        "browser",
+        "Max browser actions per run",
+        "Maximum interactive browser actions one agent run may perform before "
+        "further actions are refused.",
+        TYPE_INT,
+        30,
+        minimum=1,
+        maximum=500,
+        unit="actions",
+    ),
+    ui(
+        "BROWSER_SNAPSHOT_MAX_CHARS",
+        "browser",
+        "Snapshot character cap",
+        "Character cap on a returned DOM snapshot.  Snapshots are the biggest "
+        "token sink of a browser loop, so keep it small.",
+        TYPE_INT,
+        8000,
+        minimum=500,
+        maximum=100000,
+        unit="characters",
     ),
     # =====================================================================
     # Remote workspaces

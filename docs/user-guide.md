@@ -222,7 +222,7 @@ Tools let the AI interact with external systems — query databases, call APIs, 
 
 | Category | Tools | What the AI can do |
 |---|---|---|
-| **Web** | Web Search, Fetch URL, Browser, RSS Feed, Wikipedia, RAG Search | Search the internet, read web pages, take screenshots, extract tables, search your uploaded documents |
+| **Web** | Web Search, Fetch URL, Browser, RSS Feed, Wikipedia, RAG Search | Search the internet, read web pages, take screenshots, extract tables, search your uploaded documents. A browser tool with `mode: interactive` can also open a page, list its clickable elements and click / type / select them across the turns of one chat |
 | **Financial** | Stock Data, Stock Screener, Market Overview, ETF Data, Currency Exchange, Portfolio, SEC Filings | Get stock quotes, screen stocks by custom criteria, analyze portfolios, check exchange rates, read SEC filings |
 | **Enterprise** | ERPNext, SQL Query | Query your ERP system, create and manage documents. Connect your own ERPNext account via **Settings → Account Settings**. |
 | **Utility** | Calculator, Code Interpreter, Datetime, Document Generation, Weather | Do math, run Python code, check dates/times, generate PDFs/Excel/CSV, check weather |

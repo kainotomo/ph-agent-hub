@@ -9,6 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.10.0] — 2026-12-25
+
+Interactive browser tool (Issue #783).
+
+### Added
+
+- **The browser tool can now interact with a page, not just read it (Issue #783).**
+  `config.mode = "interactive"` adds 13 session-scoped verbs to the existing
+  `browser` tool type — `browser_navigate`, `browser_snapshot`, `browser_click`,
+  `browser_type`, `browser_select`, `browser_press`, `browser_scroll`,
+  `browser_wait_for`, `browser_back`, `browser_screenshot`, `browser_tabs_list`,
+  `browser_tab_select`, `browser_close`.  `browser_snapshot` hands the model
+  stable element refs (`e1…eN`) instead of asking it to invent CSS selectors, and
+  the page state survives across the turns of one chat session (idle TTL, default
+  300 s).  The default mode, `read_only`, is byte-for-byte the previous tool: the
+  three original verbs, unchanged, first in the returned list.
+- **New `browser_worker/` service** — FastAPI + Playwright, owning the stateful
+  headless-Chromium contexts.  It is attached only to its own `browser-net`
+  Docker network (no route to mariadb, redis or minio) and protected by a shared
+  bearer token.  Added to both compose files and to `infrastructure/build.sh`
+  (`phalouvas/ph-agent-hub-browser-worker`).
+- **New settings** — `BROWSER_WORKER_URL`, `BROWSER_WORKER_TOKEN` (secret),
+  `BROWSER_SESSION_TTL_SECONDS`, `BROWSER_MAX_SESSIONS_PER_TENANT`,
+  `BROWSER_MAX_ACTIONS_PER_RUN`, `BROWSER_SNAPSHOT_MAX_CHARS`, all registered in
+  the settings registry (so they appear in `/admin/settings`,
+  `docs/configuration.md` and `infrastructure/env.example`).
+- **Structured browser config in the admin tool form** — mode, allowed domains,
+  action budget, session TTL and snapshot cap, plus `docs/browser-tool.md`
+  describing the verbs, the config and the security model.
+
+### Security
+
+- **The URL guard now resolves DNS and checks every address (Issue #783).**
+  `backend/src/tools/_url_safety.py` replaces the old string-prefix host check:
+  it rejects any resolved address that is private, loopback, link-local,
+  reserved, multicast, unspecified or non-global — which closes DNS rebinding and
+  `nip.io`-style names, and covers IPv6-mapped IPv4.  The browser worker mirrors
+  the rule in its `context.route` handler, so redirects, subresources and
+  `fetch()` from page JS are blocked too, not only the first URL.
+- **The interactive verbs only run in a live chat turn.**  Every one of them
+  refuses with `interactive_unavailable` in a temporary session, a delegated
+  child, an unattended run (autopilot, scheduled task, embed widget, demo) or a
+  read-only / plan run — the same condition the workspace approval gate uses.
+  Each run also has an action budget (`max_actions_per_run`, default 30), and
+  mutating verbs write an audit row.
+- **No real-Chrome / browser-extension bridge** — that is a deliberate non-goal;
+  authenticated content stays with the connected-account tools.
+
 ## [4.9.0] — 2026-12-24
 
 Image input for vision-capable models (Issue #791).

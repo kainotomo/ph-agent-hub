@@ -39,6 +39,7 @@ This folder contains role-based and architecture-focused documentation for PH Ag
 - [agent-framework-integration.md](agent-framework-integration.md)
 - [architecture-overview.md](architecture-overview.md)
 - [backend-architecture.md](backend-architecture.md)
+- [browser-tool.md](browser-tool.md) — the interactive browser tool (#783): read-only vs interactive mode, the 13 session-scoped verbs, the browser worker service, the three-layer egress/live-run security model and the tool-config keys
 - [CHANGELOG.md](../CHANGELOG.md) — release history
 - [configuration.md](configuration.md) — every environment variable and `/admin/settings` knob, generated from the settings registry (#765)
 - [data-model.md](data-model.md)

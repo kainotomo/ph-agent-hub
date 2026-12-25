@@ -385,7 +385,7 @@ Tools extend agent capabilities — they can call external APIs, query ERPNext i
 
 | Type | Category | Description | Configuration |
 |---|---|---|---|
-| **browser** | Web | Playwright headless Chromium — screenshot pages, extract text, extract tables | `timeout`, `viewport_width`, `viewport_height` |
+| **browser** | Web | Playwright headless Chromium — screenshot pages, extract text, extract tables. `mode: interactive` adds 13 session-scoped verbs (navigate, snapshot, click, type, …) driven by the browser worker | `timeout`, `viewport_width`, `viewport_height`, `mode`, `allowed_domains`, `max_actions_per_run`, `session_ttl`, `snapshot_max_chars` |
 | **calculator** | Utility | Safe AST expression evaluator | None |
 | **calendar** | Productivity | Google Calendar or Microsoft Outlook — list/create events, find free slots. Supports tenant-level service accounts and per-user OAuth. | `provider`, `credentials`, `calendar_id`, `timezone` |
 | **code_interpreter** | Utility | Docker-sandboxed Python execution (pandas, numpy, matplotlib, plotly) | `timeout`, `allow_network` |
@@ -498,7 +498,7 @@ Tools extend agent capabilities — they can call external APIs, query ERPNext i
 
 **Code Interpreter**: Executes user-submitted Python code in a subprocess. AST-validated for safety — blocks `os`, `sys`, `subprocess`, `eval`, `exec`. Configurable timeout (default 60s) and network access (default off).
 
-**Browser**: Uses Playwright with headless Chromium. Blocks internal/private IPs for security. Screenshots stored in MinIO/S3.
+**Browser**: Uses Playwright with headless Chromium. Blocks internal/private IPs for security. Screenshots stored in MinIO/S3. In `mode: read_only` (the default) it exposes only the three original verbs and runs in-process. In `mode: interactive` it adds 13 session-scoped verbs (`browser_navigate`, `browser_snapshot`, `browser_click`, …) which are executed by the **browser worker** service — set `BROWSER_WORKER_URL` (e.g. `http://browser-worker:8100`) and the same `BROWSER_WORKER_TOKEN` on both services. Without them the interactive verbs answer `browser_worker_unavailable` and the read-only verbs keep working. The interactive verbs additionally refuse to run outside a live chat turn (no autopilot, scheduled task, embed widget, temporary session, delegated child or plan/read-only run). Full reference: [browser-tool.md](browser-tool.md).
 
 **RAG Search**: By default, the system attempts to use an OpenAI-compatible
 embedding API (`text-embedding-3-small`) to generate vector embeddings for

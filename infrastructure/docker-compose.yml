@@ -70,6 +70,29 @@ services:
     networks:
       - phagent-network
 
+  # ── Browser worker (Issue #783) ──────────────────────────────────────────
+  # Owns the stateful headless-Chromium contexts behind the interactive browser
+  # tool.  Attached ONLY to browser-net: it has no route to mariadb, redis or
+  # minio.  Without it the browser tool still works in read_only mode.
+  browser-worker:
+    build: ../browser_worker
+    env_file: ./env
+    environment:
+      SESSION_TTL_SECONDS: "300"
+      SNAPSHOT_MAX_CHARS: "8000"
+      MAX_SESSIONS: "8"
+    # Chromium needs more than the 64 MB default /dev/shm.
+    shm_size: "512m"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8100/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    ports:
+      - "8100:8100"  # dev only — the worker is never published in production
+    networks:
+      - browser-net
+
   # ── Backend ──────────────────────────────────────────────────────────────
   backend:
     build: ../backend
@@ -95,6 +118,8 @@ services:
       - "5678:5678"  # debugpy (VS Code remote attach)
     networks:
       - phagent-network
+      # Issue #783 — reaches the browser worker at BROWSER_WORKER_URL.
+      - browser-net
 
   # ── Frontend ─────────────────────────────────────────────────────────────
   frontend:
@@ -146,5 +171,10 @@ volumes:
 
 networks:
   phagent-network:
+    driver: bridge
+  # Issue #783 — the only segment the browser worker is attached to.  The
+  # backend joins it too, so the hub can reach the worker while the worker has
+  # no route to mariadb / redis / minio (they are not on this network).
+  browser-net:
     driver: bridge
 

@@ -274,7 +274,6 @@ Two path-filtered workflows run **automatically** on every pull request to `main
 | **PR Backend** (`.github/workflows/pr-backend.yml`) | `pull_request` / `push` to `main`, `backend/**` or `browser_worker/**` | a five-file unit subset (`test_browser_interactive`, `test_url_safety`, `test_tools_integration`, `test_settings_registry`, `test_build_info`), no service containers |
 
 A pull request that touches neither path (docs only, for example) triggers no run at all.
-Three vitest files are excluded from the PR Frontend gate until they are repaired — see Issue #803; delete the matching `--exclude` flag as each one is fixed.
 
 The full pipeline in `.github/workflows/ci.yml` runs **only when dispatched by hand** (Actions → CI → Run workflow):
 

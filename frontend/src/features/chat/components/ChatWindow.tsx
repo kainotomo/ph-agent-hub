@@ -3857,9 +3857,20 @@ export const ChatWindow = React.memo(function ChatWindow({
               <Spin size="small" />
             </Space>
           ) : (
+            // Issue #803 — the send glyph is decorative.  An Ant Design icon
+            // renders its own aria-label (`send`), which the accessible-name
+            // computation concatenated with the button text (`send Send`).
             <Button
               type="primary"
-              icon={editingMsgId ? <EditOutlined /> : isAutopilotMode ? <RobotOutlined /> : <SendOutlined />}
+              icon={
+                editingMsgId ? (
+                  <EditOutlined aria-hidden="true" />
+                ) : isAutopilotMode ? (
+                  <RobotOutlined aria-hidden="true" />
+                ) : (
+                  <SendOutlined aria-hidden="true" />
+                )
+              }
               onClick={handleSend}
               disabled={!inputValue.trim()}
               aria-label={isMobile ? sendLabel : undefined}

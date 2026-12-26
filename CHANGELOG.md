@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.11.1] — 2026-12-26
+
+### Fixed
+
+- **The frontend test suite is green again, so the PR gate no longer needs a
+  carve-out (Issue #803).**  Three vitest failures that pre-dated the CI work
+  are repaired and the matching `--exclude` flags are gone from
+  `.github/workflows/pr-frontend.yml`:
+  - `ChatWindow.test.tsx` (send button) — the Ant Design send/edit/autopilot
+    glyphs carried their own `aria-label`, which the accessible-name
+    computation concatenated with the button text, so the desktop send button
+    was named `send Send`.  The icons are now `aria-hidden="true"`; the
+    button's name is `Send` again.
+  - `useWorkspaceMentions.test.tsx` (caret) — the harness's detached textarea
+    never received the draft, and jsdom clamps `setSelectionRange` to
+    `value.length`, so the caret could only be reported as 0.  The harness now
+    mirrors the value write React performs for the real controlled textarea.
+  - `EnvironmentSettings.test.tsx` (partial save) — the module mock forwarded
+    TanStack Query's second `mutationFn` argument (the client context) to the
+    spy; it now mirrors the real single-argument `updateSettings(payload)`.
+- `.github/CONTRIBUTING.md` drops the note about the three excluded files.
+
 ## [4.11.0] — 2026-12-26
 
 ### Added

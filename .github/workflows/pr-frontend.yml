@@ -54,17 +54,9 @@ jobs:
         working-directory: frontend
         run: npx tsc --noEmit
 
-      # Three vitest files are known to fail on main (tracked in Issue #803).
-      # They are excluded so this gate is usable today; delete each --exclude
-      # flag as its file is repaired.  --exclude ADDS to vitest's configured
-      # excludes, it does not replace them.
       - name: Unit tests
         working-directory: frontend
-        run: |
-          npm test -- \
-            --exclude '**/useWorkspaceMentions.test.tsx' \
-            --exclude '**/ChatWindow.test.tsx' \
-            --exclude '**/EnvironmentSettings.test.tsx'
+        run: npm test
 
       - name: Type-check and build
         working-directory: frontend

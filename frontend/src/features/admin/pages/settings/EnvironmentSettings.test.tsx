@@ -20,7 +20,10 @@ const { mockGetSchema, mockUpdateSettings } = vi.hoisted(() => ({
 
 vi.mock("../../services/admin", () => ({
   getSettingsSchema: (...args: unknown[]) => mockGetSchema(...args),
-  updateSettings: (...args: unknown[]) => mockUpdateSettings(...args),
+  // Issue #803 — TanStack Query calls mutationFn(variables, context); the
+  // real updateSettings takes one argument, so the spy mirrors that.
+  updateSettings: (settings: Record<string, string>) =>
+    mockUpdateSettings(settings),
 }));
 
 const SCHEMA: SettingsSchema = {

@@ -8,7 +8,7 @@
 // =============================================================================
 
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   RefObject,
@@ -72,6 +72,13 @@ function setup(initial = "", enabled = true) {
   const view = renderHook(() => {
     const [value, setValue] = useState(initial);
     setter.current = setValue;
+    // Issue #803 — a controlled textarea receives `value` from React during
+    // the commit, before the hook's passive effect runs.  This element is not
+    // rendered by React, and jsdom clamps setSelectionRange to
+    // textarea.value.length, so mirror the value write here.
+    useLayoutEffect(() => {
+      textarea.value = value;
+    }, [value]);
     const api = useWorkspaceMentions({
       sessionId: "sess-1",
       enabled,

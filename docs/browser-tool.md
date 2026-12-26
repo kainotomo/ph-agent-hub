@@ -157,18 +157,22 @@ Environment (`settings_registry.py` → `/admin/settings`, `docs/configuration.m
 |---|---|---|
 | `BROWSER_WORKER_URL` | *(empty)* | e.g. `http://browser-worker:8100`. Empty disables interactive mode |
 | `BROWSER_WORKER_TOKEN` | *(empty)* | shared bearer secret; **environment only** (never settable from `/admin/settings`); must be identical on the backend and the worker |
-| `BROWSER_SESSION_TTL_SECONDS` | `300` | also passed to the worker as `SESSION_TTL_SECONDS` |
+| `BROWSER_SESSION_TTL_SECONDS` | `300` | the worker reads this same name from the env file (Issue #801) |
 | `BROWSER_MAX_SESSIONS_PER_TENANT` | `3` | enforced by the hub |
 | `BROWSER_MAX_ACTIONS_PER_RUN` | `30` | enforced by the hub (Redis counter) |
-| `BROWSER_SNAPSHOT_MAX_CHARS` | `8000` | also passed to the worker as `SNAPSHOT_MAX_CHARS` |
+| `BROWSER_SNAPSHOT_MAX_CHARS` | `8000` | the worker reads this same name from the env file (Issue #801) |
 
 The hub-side limits (`BROWSER_MAX_SESSIONS_PER_TENANT`,
 `BROWSER_MAX_ACTIONS_PER_RUN`) can be changed live from `/admin/settings`.  The
-worker's own `SESSION_TTL_SECONDS` / `SNAPSHOT_MAX_CHARS` come from the compose
-`environment` block interpolating the two `BROWSER_*` names, so they follow the
-**env file** only — a value saved in `/admin/settings` lives in the database and
-cannot reach the worker container.  Set them in `env` (or leave the defaults)
-when you need the worker side changed.
+worker reads `BROWSER_SESSION_TTL_SECONDS` and `BROWSER_SNAPSHOT_MAX_CHARS`
+straight from its `env_file` (they are no longer routed through compose
+interpolation): the documented name wins, and the suffix-less
+`SESSION_TTL_SECONDS` / `SNAPSHOT_MAX_CHARS` are still accepted as a fallback.
+`MAX_SESSIONS` (8) and `REAP_INTERVAL_SECONDS` (30) are worker-local.  A value
+saved in `/admin/settings` lives in the database and never reaches the worker
+container, so set the two values in `env` when you need the worker side
+changed.  The worker logs its effective values at startup
+(`browser worker settings: ttl=… snapshot_max_chars=… max_sessions=…`).
 
 The worker image must carry `fontconfig`, `fonts-liberation` and
 `fonts-dejavu-core`: without a font at all, Chromium's renderer dies the first

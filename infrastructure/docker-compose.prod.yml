@@ -96,12 +96,13 @@ services:
     restart: unless-stopped
     env_file: ./env
     environment:
-      # The worker reads its own (suffix-less) names; interpolate the
-      # documented BROWSER_* settings so one env value drives both sides.
+      # Issue #801 — the worker reads BROWSER_SESSION_TTL_SECONDS /
+      # BROWSER_SNAPSHOT_MAX_CHARS straight from env_file.  They are
+      # deliberately NOT interpolated here: compose interpolation reads the
+      # shell env and the project .env only, not env_file, so a ${...} line
+      # would pin the literal default on any host without the .env symlink.
       # A value saved in /admin/settings lives in the DB and cannot reach the
       # worker — the worker's TTL/snapshot cap therefore only follows the env.
-      SESSION_TTL_SECONDS: "${BROWSER_SESSION_TTL_SECONDS:-300}"
-      SNAPSHOT_MAX_CHARS: "${BROWSER_SNAPSHOT_MAX_CHARS:-8000}"
       MAX_SESSIONS: "8"
     # Chromium needs more than the 64 MB default /dev/shm.
     shm_size: "512m"

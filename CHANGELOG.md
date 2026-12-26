@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.11.3] — 2026-12-26
+
+### Fixed
+
+- **The browser worker now honours `BROWSER_SESSION_TTL_SECONDS` /
+  `BROWSER_SNAPSHOT_MAX_CHARS` from `env_file` (Issue #801).**  Compose
+  interpolation reads the shell env and the project `.env` only — never
+  `env_file` — so on any host without the `infrastructure/.env → env` symlink
+  (a fresh clone, a CI checkout) the `SESSION_TTL_SECONDS` /
+  `SNAPSHOT_MAX_CHARS` lines in the `browser-worker` service pinned the literal
+  defaults and the documented knobs moved only the hub side.  The worker's
+  `_env_int` now accepts aliases and the documented `BROWSER_*` name wins, with
+  the suffix-less name kept as a fallback; both compose files drop the two
+  interpolated lines (`MAX_SESSIONS: "8"` stays).  The worker logs its
+  effective `ttl` / `snapshot_max_chars` / `max_sessions` at startup, and the
+  `browser_worker` unit tests now run in the PR backend gate.
+  `docs/browser-tool.md` and `browser_worker/README.md` describe the new
+  resolution.
+
 ## [4.11.2] — 2026-12-26
 
 ### Fixed

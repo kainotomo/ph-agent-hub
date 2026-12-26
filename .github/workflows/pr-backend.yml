@@ -82,3 +82,10 @@ jobs:
             tests/test_settings_registry.py \
             tests/test_build_info.py \
             -v --tb=short
+
+      # Issue #801 — the worker suite is unit-level too (it never launches
+      # Chromium) and the locked backend requirements already carry fastapi,
+      # starlette, httpx, pytest and pytest-asyncio.
+      - name: Run browser_worker unit tests
+        working-directory: browser_worker
+        run: python -m pytest -q

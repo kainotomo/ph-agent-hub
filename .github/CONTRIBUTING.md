@@ -259,21 +259,35 @@ When adding or modifying backend code:
 
 ### Frontend
 
-The frontend currently has no formal test framework configured. When contributing frontend changes:
+The frontend is tested with **Vitest** (`frontend/vitest.config.ts`, jsdom environment). When contributing frontend changes:
+- Run the suite: `cd frontend && npm test` (`vitest run`).
+- Type-check and build: `npm run build` (`tsc && vite build`) — `tsc` runs with `strict` and also type-checks the test files.
 - Manually verify the UI works in the dev environment.
-- Ensure the project builds without errors: `npm run build`.
 
 ### CI Pipeline
 
-A GitHub Actions workflow runs on every pull request to `main`:
+Two path-filtered workflows run **automatically** on every pull request to `main`:
+
+| Workflow | Trigger | What it validates |
+|----------|---------|------------------|
+| **PR Frontend** (`.github/workflows/pr-frontend.yml`) | `pull_request` / `push` to `main`, `frontend/**` | `tsc --noEmit`, the vitest suite, `vite build` |
+| **PR Backend** (`.github/workflows/pr-backend.yml`) | `pull_request` / `push` to `main`, `backend/**` or `browser_worker/**` | a five-file unit subset (`test_browser_interactive`, `test_url_safety`, `test_tools_integration`, `test_settings_registry`, `test_build_info`), no service containers |
+
+A pull request that touches neither path (docs only, for example) triggers no run at all.
+Three vitest files are excluded from the PR Frontend gate until they are repaired — see Issue #803; delete the matching `--exclude` flag as each one is fixed.
+
+The full pipeline in `.github/workflows/ci.yml` runs **only when dispatched by hand** (Actions → CI → Run workflow):
 
 | Job | What it validates |
 |-----|------------------|
 | **Backend Tests** | `pytest tests/ -m "not e2e and not slow"` with coverage |
+| **Security Tests** | the `security`, `tenant_isolation` and `regression` markers |
 | **Migration Tests** | DAG integrity, single head, no orphan migrations |
-| **Frontend Build** | `tsc` type-check + `vite build` |
+| **Frontend Build** | `npm ci` → `npm test` → `tsc` type-check + `vite build` |
+| **E2E Tests** | `pytest tests/ -m "e2e"` (Tier 3) |
+| **Remote Helper** | `gofmt`, `go vet`, `go test -race` and the static amd64/arm64 build |
 
-CI uses MariaDB and Redis as service containers — no Docker Compose or API keys needed. See `.github/workflows/ci.yml` for details.
+That manual run uses MariaDB, Redis and MinIO as service containers — no Docker Compose or API keys needed. See `.github/workflows/ci.yml` for details.
 
 ### Migration Safety
 

@@ -9,6 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.11.0] — 2026-12-26
+
+### Added
+
+- **Pull requests are type-checked and tested automatically (Issue #802).**
+  `.github/workflows/ci.yml` is `workflow_dispatch`-only, so nothing checked a
+  pull request before it was merged — which is how 4.10.0 and 4.10.1 shipped a
+  frontend image that `tsc` rejects.  Two new path-filtered workflows close
+  that gap; a docs-only PR still triggers nothing:
+  - **PR Frontend** (`.github/workflows/pr-frontend.yml`) — `npm ci` →
+    `tsc --noEmit` → vitest → `vite build`, on any PR that touches
+    `frontend/**` or the workflow itself.
+  - **PR Backend** (`.github/workflows/pr-backend.yml`) — a five-file,
+    service-free pytest subset (`test_browser_interactive`, `test_url_safety`,
+    `test_tools_integration`, `test_settings_registry`, `test_build_info`) on
+    any PR that touches `backend/**`, `browser_worker/**` or the workflow.
+
+  The full manual pipeline in `ci.yml` is unchanged.
+- **Three vitest files are excluded from the PR Frontend gate for now
+  (Issue #803)** — `useWorkspaceMentions.test.tsx`, `ChatWindow.test.tsx` and
+  `EnvironmentSettings.test.tsx` already fail on `main` (974 passed / 3
+  failed).  Each `--exclude` flag is deleted in the commit that repairs its
+  file.
+- **`.github/CONTRIBUTING.md` now describes the real triggers** — it claimed
+  CI "runs on every pull request" (it does not) and that the frontend has no
+  test framework (it has vitest).
+
 ## [4.10.2] — 2026-12-25
 
 ### Fixed

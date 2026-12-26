@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.11.2] — 2026-12-26
+
+### Fixed
+
+- **The composer's desktop Stop button is announced as "Stop", not "stop Stop"
+  (Issue #808).**  `StopOutlined` renders its own `aria-label`, which the
+  accessible-name computation concatenated with the button text — the same
+  defect #803 fixed on the send button.  The glyph is now `aria-hidden="true"`.
+  The same pass marks the other composer glyphs decorative and gives the
+  icon-only ones a label: the attach button reads "Attach files" (was
+  "paper-clip"), the edit-mode cancel and plan-ready dismiss buttons read
+  "Cancel edit" / "Dismiss" (were "close"), and "Use as goal" no longer
+  prefixes "robot".  Two new tests assert the Stop name in mobile and desktop
+  mode.
+
 ## [4.11.1] — 2026-12-26
 
 ### Fixed

@@ -2861,10 +2861,11 @@ export const ChatWindow = React.memo(function ChatWindow({
     >
       <Button
         size={isMobile ? "small" : undefined}
-        icon={<PaperClipOutlined />}
+        icon={<PaperClipOutlined aria-hidden="true" />}
         disabled={streaming || !!editingMsgId}
         loading={uploading}
         title="Attach files"
+        aria-label="Attach files"
       />
     </Upload>
   ) : null;
@@ -3734,8 +3735,9 @@ export const ChatWindow = React.memo(function ChatWindow({
             <Button
               type="text"
               size="small"
-              icon={<CloseOutlined />}
+              icon={<CloseOutlined aria-hidden="true" />}
               onClick={handleCancelEdit}
+              aria-label="Cancel edit"
             />
           </div>
         )}
@@ -3836,9 +3838,13 @@ export const ChatWindow = React.memo(function ChatWindow({
           {streaming ? (
             <Space size={4}>
               {streaming ? (
+                // Issue #808 — the stop glyph is decorative, like the send
+                // glyph below.  An Ant Design icon renders its own aria-label
+                // (`stop`), which the accessible-name computation concatenated
+                // with the button text (`stop Stop`).
                 <Button
                   danger
-                  icon={<StopOutlined />}
+                  icon={<StopOutlined aria-hidden="true" />}
                   onClick={handleStop}
                   aria-label={isMobile ? "Stop" : undefined}
                   title={isMobile ? "Stop" : undefined}
@@ -3902,7 +3908,7 @@ export const ChatWindow = React.memo(function ChatWindow({
             <Button
               size="small"
               type="primary"
-              icon={<RobotOutlined />}
+              icon={<RobotOutlined aria-hidden="true" />}
               onClick={() => {
                 setInputValue(planReady);
                 setComposerMode("goal");
@@ -3914,9 +3920,10 @@ export const ChatWindow = React.memo(function ChatWindow({
             <Button
               size="small"
               type="text"
-              icon={<CloseOutlined />}
+              icon={<CloseOutlined aria-hidden="true" />}
               onClick={() => setPlanReady(null)}
               title="Dismiss"
+              aria-label="Dismiss"
             />
           </div>
         )}

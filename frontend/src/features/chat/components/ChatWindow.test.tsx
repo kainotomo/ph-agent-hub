@@ -2450,3 +2450,50 @@ describe("ChatWindow — workspace file references (Issue #754)", () => {
     );
   });
 });
+
+// =============================================================================
+// Issue #808 — composer glyph buttons carry a decorative icon
+// =============================================================================
+
+describe("ChatWindow — composer Stop button accessible name (Issue #808)", () => {
+  beforeEach(() => {
+    mockApi.mockReset();
+    mockApi.mockImplementation((url: string) => {
+      if (url === "/models") return Promise.resolve(FAKE_MODELS);
+      return Promise.resolve([]);
+    });
+    mockGetStreamStatus.mockReset();
+    mockGetStreamStatus.mockResolvedValue({ active: false });
+    // The composer renders the Stop branch only while the transport streams.
+    mockStreamState.streaming = true;
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+    breakpointMock.md = true;
+    mockStreamState.streaming = false;
+  });
+
+  it("names the desktop Stop button 'Stop', not 'stop Stop'", async () => {
+    breakpointMock.md = true;
+    renderChatWindow({ isPending: false, sessionId: "test-session-1" });
+    await settle();
+
+    const stop = screen.getByRole("button", { name: /^stop$/i });
+    expect(stop).toHaveTextContent("Stop");
+    expect(screen.queryByRole("button", { name: /stop stop/i })).toBeNull();
+    // Sweep guard: the attach button reads its label, not "paper-clip".
+    expect(
+      screen.getByRole("button", { name: /attach files/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("names the mobile Stop button 'Stop' and keeps it icon-only", async () => {
+    breakpointMock.md = false;
+    renderChatWindow({ isPending: false, sessionId: "test-session-1" });
+    await settle();
+
+    expect(screen.getByRole("button", { name: /^stop$/i }).textContent).toBe("");
+  });
+});

@@ -1,0 +1,71 @@
+# =============================================================================
+# PH Agent Hub — PR frontend gate (Issue #802)
+# =============================================================================
+# Runs on every pull request that touches the frontend: type-check, vitest and
+# the production bundle.  This is the check that would have caught the
+# ToolForm.tsx type error that shipped in 4.10.0 / 4.10.1 (Issue #783).
+#
+# Path-filtered: a docs-only PR triggers nothing.  The full manual pipeline
+# (all tiers, E2E, coverage) stays in .github/workflows/ci.yml, unchanged and
+# still workflow_dispatch-only.
+# =============================================================================
+
+name: PR Frontend
+
+on:
+  pull_request:
+    paths:
+      - "frontend/**"
+      - ".github/workflows/pr-frontend.yml"
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/pr-frontend.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-check:
+    name: Frontend type-check + tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Type-check
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      # Three vitest files are known to fail on main (tracked in Issue #803).
+      # They are excluded so this gate is usable today; delete each --exclude
+      # flag as its file is repaired.  --exclude ADDS to vitest's configured
+      # excludes, it does not replace them.
+      - name: Unit tests
+        working-directory: frontend
+        run: |
+          npm test -- \
+            --exclude '**/useWorkspaceMentions.test.tsx' \
+            --exclude '**/ChatWindow.test.tsx' \
+            --exclude '**/EnvironmentSettings.test.tsx'
+
+      - name: Type-check and build
+        working-directory: frontend
+        run: npm run build

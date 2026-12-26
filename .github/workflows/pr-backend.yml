@@ -1,0 +1,84 @@
+# =============================================================================
+# PH Agent Hub — PR backend gate (Issue #802)
+# =============================================================================
+# A fast, service-free subset of the backend suite on every pull request that
+# touches backend/ or browser_worker/ (test_browser_interactive.py asserts on
+# browser_worker/app/*.py).  No MariaDB/Redis/MinIO containers: every test
+# listed below is unit-level and mocks its boundaries.
+#
+# The full suite (services + migrations + coverage + E2E) stays in
+# .github/workflows/ci.yml, triggered by workflow_dispatch only.
+# =============================================================================
+
+name: PR Backend
+
+on:
+  pull_request:
+    paths:
+      - "backend/**"
+      - "browser_worker/**"
+      - ".github/workflows/pr-backend.yml"
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "browser_worker/**"
+      - ".github/workflows/pr-backend.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same test-only values as ci.yml — src.core.config is constructed at import
+  # time, so the shape must match.  Nothing is listening on these ports here.
+  DATABASE_URL: mysql+aiomysql://root:root@127.0.0.1:3306/phagent_hub?charset=utf8mb4
+  REDIS_URL: redis://localhost:6379/0
+  MINIO_ENDPOINT: http://localhost:9000
+  MINIO_ACCESS_KEY: minioaccess
+  MINIO_SECRET_KEY: miniosecret
+  MINIO_BUCKET_PREFIX: phub-ci
+  JWT_SECRET: testonly
+  EMBED_GUEST_TOKEN_SECRET: testonly
+  LOG_LEVEL: WARNING
+
+jobs:
+  backend-fast-tests:
+    name: Backend unit subset
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.lock
+
+      - name: Generate Fernet key for encryption module
+        id: gen-key
+        run: |
+          echo "fernet=$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')" >> $GITHUB_OUTPUT
+
+      - name: Run the fast backend subset
+        env:
+          ENCRYPTION_KEY: ${{ steps.gen-key.outputs.fernet }}
+        run: |
+          cd backend
+          pytest \
+            tests/test_browser_interactive.py \
+            tests/test_url_safety.py \
+            tests/test_tools_integration.py \
+            tests/test_settings_registry.py \
+            tests/test_build_info.py \
+            -v --tb=short

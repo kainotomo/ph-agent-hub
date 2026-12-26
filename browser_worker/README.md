@@ -8,6 +8,9 @@ Internal service behind the hub's interactive browser tool (Issue #783).
 * Every request the browser makes passes the `context.route` egress guard in
   `app/guard.py` — the same rules the hub applies in
   `backend/src/tools/_url_safety.py`. **Keep the two files in sync.**
+* Reads `BROWSER_SESSION_TTL_SECONDS` / `BROWSER_SNAPSHOT_MAX_CHARS` from the
+  environment (the suffix-less `SESSION_TTL_SECONDS` / `SNAPSHOT_MAX_CHARS` are
+  accepted as a fallback) — Issue #801.
 
 Run the tests (no Chromium needed — nothing launches a browser):
 

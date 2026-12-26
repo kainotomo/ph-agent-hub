@@ -25,11 +25,21 @@ from .sessions import DEFAULT_TIMEOUT_MS, SessionManager, WorkerError
 logger = logging.getLogger(__name__)
 
 
-def _env_int(name: str, default: int) -> int:
-    try:
-        return int(os.environ.get(name, "") or default)
-    except ValueError:
-        return default
+def _env_int(name: str, default: int, *aliases: str) -> int:
+    """First candidate in ``(name, *aliases)`` that parses as an int wins.
+
+    Blank values are skipped silently; a non-integer logs a warning and is
+    skipped so the next alias (then ``default``) still applies.
+    """
+    for candidate in (name, *aliases):
+        raw = (os.environ.get(candidate) or "").strip()
+        if not raw:
+            continue
+        try:
+            return int(raw)
+        except ValueError:
+            logger.warning("%s=%r is not an integer; ignoring", candidate, raw)
+    return default
 
 
 class CreateSessionBody(BaseModel):
@@ -88,12 +98,25 @@ def create_app(manager: SessionManager | None = None, token: str | None = None) 
     with a fake manager and a known token.
     """
     resolved_token = os.environ.get("BROWSER_WORKER_TOKEN", "") if token is None else token
+    built_from_env = manager is None
     mgr = manager or SessionManager(
-        ttl_seconds=_env_int("SESSION_TTL_SECONDS", 300),
-        snapshot_max_chars=_env_int("SNAPSHOT_MAX_CHARS", 8000),
+        # Issue #801 — the documented BROWSER_* names win, the suffix-less
+        # names stay accepted as a fallback (the image ENV / a host that
+        # still routes them through compose interpolation).
+        ttl_seconds=_env_int("BROWSER_SESSION_TTL_SECONDS", 300, "SESSION_TTL_SECONDS"),
+        snapshot_max_chars=_env_int(
+            "BROWSER_SNAPSHOT_MAX_CHARS", 8000, "SNAPSHOT_MAX_CHARS"
+        ),
         max_sessions=_env_int("MAX_SESSIONS", 8),
         reap_interval_seconds=float(_env_int("REAP_INTERVAL_SECONDS", 30)),
     )
+    if built_from_env:
+        logger.info(
+            "browser worker settings: ttl=%ss snapshot_max_chars=%s max_sessions=%s",
+            mgr.ttl_seconds,
+            mgr.snapshot_max_chars,
+            mgr.max_sessions,
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
